@@ -149,6 +149,12 @@ pub fn generate_token(prefix: &str, bytes: usize) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(random_bytes(bytes)))
 }
 
+/// Hex-encoded SHA-256 of a high-entropy token, stored instead of the raw
+/// value so tokens can be verified without keeping recoverable plaintext.
+pub fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 /// HMAC-style fingerprint for tokens kept in logs (never the raw token).
 pub fn token_hint(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());

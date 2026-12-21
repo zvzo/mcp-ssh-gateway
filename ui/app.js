@@ -79,7 +79,13 @@
     'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
-    'settings.updated': '更新系统设置', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+    'settings.updated': '更新系统设置', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+  };
+
+  const TOKEN_STATUS = {
+    active: { label: '生效中', cls: 'success' },
+    disabled: { label: '已停用', cls: 'neutral' },
+    expired: { label: '已过期', cls: 'danger' }
   };
 
   const CATEGORY_ICON = { ssh: 'terminal', approval: 'approval', policy: 'shield', mcp: 'zap', config: 'settings', auth: 'lock', security: 'alert', system: 'info' };
@@ -94,6 +100,7 @@
     overview: null,
     rules: null,
     settings: null,
+    tokens: null,
     approvals: { filter: 'pending', items: [], total: 0, pending_count: 0, limit: 30, offset: 0, loaded: false },
     lastPendingCount: null,
     hostFilters: { q: '', env: '', status: '' },
@@ -740,9 +747,10 @@
         await fetchAudit();
         if (state.route !== route) return;
       } else if (route === 'settings') {
-        const data = await api('/settings');
+        const results = await Promise.all([api('/settings'), api('/tokens')]);
         if (state.route !== route) return;
-        state.settings = data;
+        state.settings = results[0];
+        state.tokens = results[1];
       }
       state.loading = false;
       state.loadError = null;
@@ -1479,16 +1487,13 @@
   function renderSettings() {
     const s = state.settings;
     if (!s) return loadingHtml();
-    const head = pageHead('设置', '接入凭据、审计保留策略、审批超时时间与管理员密码。');
+    const head = pageHead('设置', 'MCP 令牌、接入方式、审计保留策略、审批超时时间与管理员密码。');
     const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + s.mcp_url + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
     const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + s.mcp_url + ' --token <MCP_TOKEN>';
     const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' MCP 接入</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div></div>' +
       '<div class="card-body form-stack">' +
         '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="copy-row"><code>' + esc(s.mcp_url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(s.mcp_url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
-        '<div><div class="field-label" style="margin-bottom:6px">MCP 访问令牌</div><div class="token-box"><code>' + esc(s.mcp_token_hint) + '</code><span class="badge ' + (s.token_mode === 'stored' ? 'success' : 'warn') + '">' + (s.token_mode === 'stored' ? '已加密存储' : '由启动参数 / 环境变量覆盖') + '</span>' +
-          '<button class="btn btn-sm ' + (s.token_rotatable ? '' : 'btn-ghost') + '" type="button" data-action="rotate-token"' + (s.token_rotatable ? '' : ' disabled') + ' title="' + (s.token_rotatable ? '轮换后旧令牌立即失效' : '当前由 --mcp-token / SSH_MCP_TOKEN 覆盖，无法在界面轮换') + '">' + icon('refresh', 14) + ' 轮换令牌</button></div>' +
-          '<div class="hint" style="margin-top:7px">令牌仅显示指纹（前缀 + 哈希），明文不会通过接口返回。' + (s.token_rotatable ? '轮换后旧令牌立即失效，新令牌明文只显示一次。' : '移除启动参数 / 环境变量覆盖并重启后，才可在界面轮换令牌。') + '</div></div>' +
-        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre><div class="hint" style="margin-top:6px">把 <code class="inline-code">&lt;MCP_TOKEN&gt;</code> 替换为下方「MCP 令牌管理」中为对应客户端创建的令牌。</div></div>' +
         '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div>' +
           '<div class="hint" style="margin-top:6px">用于只支持 stdio 的 MCP 客户端：本机启动桥接进程，把 stdin/stdout 上的 JSON-RPC 转发到网关。</div></div>' +
       '</div></div>';
@@ -1507,7 +1512,7 @@
       '<div class="kv-list-row"><span class="k">已运行</span><span class="v">' + esc(fmtUptime(s.uptime_secs)) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">数据目录</span><span class="v mono" style="font-size:11.5px">' + esc(s.data_dir) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">凭据文件</span><span class="v mono" style="font-size:11.5px">' + esc(s.credentials_file) + '</span></div>' +
-      '<div class="kv-list-row"><span class="k">令牌模式</span><span class="v">' + (s.token_mode === 'stored' ? '数据库加密存储（可在界面轮换）' : '启动参数 / 环境变量覆盖') + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">令牌模式</span><span class="v">' + (s.token_mode === 'stored' ? '数据库哈希存储（可在界面管理多令牌）' : '启动参数 / 环境变量覆盖') + '</span></div>' +
       '</div></div></div>';
     const passwordCard = '<div class="card"><div class="card-head"><div><h2>' + icon('lock', 17) + ' 修改管理员密码</h2><p>修改后其他所有登录会话立即失效</p></div></div><div class="card-body">' +
       '<form data-form="password-form" id="password-form" autocomplete="off"><div class="form-stack">' +
@@ -1516,7 +1521,51 @@
         '<div class="field"><label>确认新密码</label><input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="再次输入新密码" /></div></div>' +
         '<div class="form-error hidden"></div><div style="display:flex;justify-content:flex-end"><button class="btn btn-dark" type="submit">' + icon('check', 15) + ' 更新密码</button></div>' +
       '</div></form></div></div>';
-    return head + '<div class="settings-grid"><div class="stack">' + mcpCard + policyCard + '</div><div class="stack">' + runtimeCard + passwordCard + '</div></div>';
+    return head + '<div class="settings-grid"><div class="stack">' + renderTokensCard() + mcpCard + policyCard + '</div><div class="stack">' + runtimeCard + passwordCard + '</div></div>';
+  }
+
+  /* ======================================================================
+   * MCP token management
+   * ==================================================================== */
+
+  function renderTokensCard() {
+    const t = state.tokens || { tokens: [], editable: false, token_mode: 'stored', max_tokens: 50 };
+    const items = t.tokens || [];
+    const editable = !!t.editable;
+    let rows = '';
+    if (!items.length) {
+      rows = '<div class="empty compact"><b>' + (editable ? '还没有 MCP 令牌' : '没有数据库令牌') + '</b><p>' + (editable ? '新建令牌后即可接入 MCP 客户端；至少需要保留一个启用的令牌。' : '当前 MCP 访问令牌来自启动参数或环境变量；移除覆盖并重启后可在此创建和管理令牌。') + '</p></div>';
+    } else {
+      rows = items.map(function (tk) {
+        const st = TOKEN_STATUS[tk.status] || { label: tk.status, cls: 'neutral' };
+        const actions = editable
+          ? '<button class="btn btn-sm" type="button" data-action="token-rotate" data-id="' + esc(tk.id) + '">' + icon('refresh', 14) + ' 轮换</button>' +
+            '<button class="btn btn-sm" type="button" data-action="token-toggle" data-id="' + esc(tk.id) + '" data-enabled="' + (tk.enabled ? '1' : '0') + '">' + (tk.enabled ? '停用' : '启用') + '</button>' +
+            '<button class="btn btn-sm btn-danger" type="button" data-action="token-delete" data-id="' + esc(tk.id) + '">' + icon('trash', 14) + ' 删除</button>'
+          : '<span class="hint">由启动参数覆盖，暂不可管理</span>';
+        const usage = tk.last_used_at
+          ? ('最近使用 ' + esc(timeAgo(tk.last_used_at)) + (tk.last_used_ip ? ' · ' + esc(tk.last_used_ip) : ''))
+          : '尚未使用';
+        return '<div class="token-item" data-key="token-' + esc(tk.id) + '">' +
+          '<div class="token-item-main">' +
+            '<div class="token-item-title"><b class="token-name">' + esc(tk.name) + '</b><span class="badge ' + st.cls + '"><span class="dot"></span>' + st.label + '</span>' + (tk.is_default ? '<span class="badge outline">默认</span>' : '') + '</div>' +
+            '<div class="token-item-hint"><code class="mono-sm">' + esc(tk.hint) + '</code>' + (tk.note ? '<span class="token-item-note" title="' + esc(tk.note) + '">' + esc(tk.note) + '</span>' : '') + '</div>' +
+            '<div class="token-item-meta">' +
+              '<span title="最近一次使用时间">' + icon('clock', 12) + esc(usage) + '</span>' +
+              '<span>创建于 ' + esc(fmtTime(tk.created_at)) + '</span>' +
+              (tk.expires_at ? '<span' + (tk.status === 'expired' ? ' class="overdue"' : '') + '>过期时间 ' + esc(fmtFull(tk.expires_at)) + '</span>' : '<span>永不过期</span>') +
+            '</div>' +
+          '</div>' +
+          '<div class="token-item-actions">' + actions + '</div>' +
+        '</div>';
+      }).join('');
+    }
+    const banner = editable ? '' : '<div class="form-note warn" style="margin-bottom:14px">' + icon('alert', 15) + '<span>当前 MCP 访问令牌由启动参数或环境变量 <code class="inline-code">--mcp-token</code> / <code class="inline-code">SSH_MCP_TOKEN</code> 覆盖，下列令牌不会生效；移除覆盖并重启后可在此管理。</span></div>';
+    return '<div class="card"><div class="card-head"><div><h2>' + icon('key', 17) + ' MCP 令牌管理</h2><p>为不同 AI 客户端分配独立令牌；审计日志的操作者与审批申请人会显示令牌名称（如 <code class="inline-code">mcp:Cursor</code>）。</p></div>' +
+      '<button class="btn btn-primary btn-sm" type="button" data-action="open-add-token"' + (editable ? '' : ' disabled title="当前由启动参数 / 环境变量覆盖，无法新建"') + '>' + icon('plus', 14) + ' 新建令牌</button></div>' +
+      '<div class="card-body">' + banner + '<div class="token-list">' + rows + '</div>' +
+      '<div class="hint" style="margin-top:12px">令牌明文只在创建或轮换时显示一次，之后仅保留前缀指纹与哈希；停用、轮换或删除后对应客户端立即失效。最多 ' + esc(t.max_tokens || 50) + ' 个令牌，且至少保留一个启用的令牌。</div>' +
+      '</div></div>';
   }
 
   /* ======================================================================
@@ -1860,44 +1909,93 @@
     });
   }
 
-  function openRotateModal() {
-    const rotatable = state.settings && state.settings.token_rotatable;
+  function showNewTokenModal(token, item, title, subtitle) {
+    const name = item ? item.name : '';
+    const expiry = item && item.expires_at ? '过期时间 ' + fmtFull(item.expires_at) : '永不过期';
     openModal({
-      title: '轮换 MCP 访问令牌？',
-      subtitle: '旧令牌会立即失效，所有使用旧令牌的 MCP 客户端需要更新配置',
-      size: 'modal-sm',
+      title: title || '新的 MCP 访问令牌',
+      subtitle: subtitle || '请立即复制保存；关闭后将不再显示完整明文',
       noAutoFocus: true,
-      body: '<p class="confirm-text">轮换后，新令牌明文<b>只显示一次</b>，请立即复制并更新到 MCP 客户端配置中；本地 <code class="inline-code">credentials.txt</code> 会同步更新。此操作不可撤销。</p><div class="form-error hidden" id="rotate-error"></div>',
-      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="button" data-action="confirm-rotate-token"' + (rotatable ? '' : ' disabled') + '>' + icon('refresh', 15) + ' 确认轮换</button>'
+      body: '<div class="form-stack">' +
+        '<div class="exec-notice warn">' + icon('alert', 18) + '<div><b>此令牌明文只显示这一次</b><div>令牌「' + esc(name) + '」' + esc(expiry) + '。关闭弹窗后无法再次查看，请立即复制并填入对应 MCP 客户端配置。</div></div></div>' +
+        '<div class="copy-row"><code>' + esc(token) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(token) + '" title="复制令牌">' + icon('copy', 16) + '</button></div>' +
+        '<div class="hint">在 MCP 客户端中配置请求头 <code class="inline-code">Authorization: Bearer &lt;令牌&gt;</code>；审计日志的「操作者」将显示为 <code class="inline-code">mcp:' + esc(name) + '</code>。</div>' +
+        '</div>',
+      footer: '<button class="btn btn-primary" type="button" data-modal-close>我已保存，关闭</button>',
+      onMount: function () {
+        state.modalOnClose = function () { refreshRoute(true); };
+      }
     });
   }
 
-  async function confirmRotateToken(btn) {
-    const errEl = document.getElementById('rotate-error');
+  function openAddTokenModal() {
+    const editable = state.tokens && state.tokens.editable;
+    if (!editable) { toast('当前由启动参数 / 环境变量覆盖 MCP 令牌，无法新建', 'warning'); return; }
+    openModal({
+      title: '新建 MCP 令牌',
+      subtitle: '为某个 AI 客户端创建独立令牌，便于区分审计记录与审批申请人',
+      noAutoFocus: true,
+      body: '<form data-form="token-form" id="token-form" autocomplete="off"><div class="form-stack">' +
+        '<div class="field"><label>令牌名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="48" placeholder="例如：Cursor / Claude Desktop / CI-Bot" /><div class="hint">用于标识调用来源，审计日志「操作者」会显示为 <code class="inline-code">mcp:名称</code>；名称唯一（不区分大小写）。</div></div>' +
+        '<div class="field"><label>备注</label><input class="input" name="note" maxlength="200" placeholder="可选，例如：张三开发机上的 Cursor" /></div>' +
+        '<div class="field"><label>有效期</label><div class="input-affix"><input class="input" type="number" name="expires_in_days" min="0" max="3650" placeholder="留空或 0 表示永不过期" /><span class="affix">天</span></div><div class="hint">超过有效期后该令牌自动失效（1–3650 天），之后可在列表中修改或清除有效期。</div></div>' +
+        '<div class="form-error hidden"></div>' +
+        '</div></form>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-form">' + icon('key', 15) + ' 创建令牌</button>',
+      onMount: function (root) { const i = root.querySelector('input[name=name]'); if (i) setTimeout(function () { i.focus(); }, 40); }
+    });
+  }
+
+  async function handleTokenForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    const note = String(fd.get('note') || '').trim();
+    const daysRaw = String(fd.get('expires_in_days') || '').trim();
+    if (!name) { showFormError(form, '请输入令牌名称'); return; }
+    let days = null;
+    if (daysRaw !== '') {
+      days = Number(daysRaw);
+      if (!(Number.isInteger(days) && days >= 0 && days <= 3650)) {
+        showFormError(form, '有效期必须是 0–3650 的整数（留空或 0 表示永不过期）');
+        return;
+      }
+    }
+    const btn = form.querySelector('button[type=submit]');
+    setBtnLoading(btn, true, '创建中…');
+    try {
+      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days } });
+      showNewTokenModal(res.token, res.item, 'MCP 访问令牌已创建', '请立即复制保存；关闭后将不再显示完整明文');
+      toast('令牌「' + ((res.item && res.item.name) || name) + '」已创建', 'success');
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '创建失败');
+    }
+  }
+
+  function openTokenRotateModal(id) {
+    const tk = ((state.tokens && state.tokens.tokens) || []).find(function (t) { return t.id === id; });
+    if (!tk) return;
+    openModal({
+      title: '轮换令牌「' + tk.name + '」？',
+      subtitle: '旧令牌立即失效，使用该令牌的 AI 客户端需要更新配置',
+      size: 'modal-sm',
+      noAutoFocus: true,
+      body: '<p class="confirm-text">轮换后，新令牌明文<b>只显示一次</b>，请立即复制并更新到对应 MCP 客户端配置中；当前令牌 <code class="inline-code">' + esc(tk.hint) + '</code> 会立即失效。此操作不可撤销。</p><div class="form-error hidden" id="token-rotate-error"></div>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="button" data-action="confirm-token-rotate" data-id="' + esc(tk.id) + '">' + icon('refresh', 15) + ' 确认轮换</button>'
+    });
+  }
+
+  async function confirmTokenRotate(btn, id) {
+    const errEl = document.getElementById('token-rotate-error');
     const footBtns = document.querySelectorAll('#modal-root .modal-foot .btn');
     footBtns.forEach(function (b) { b.disabled = true; });
     setBtnLoading(btn, true, '轮换中…');
     try {
-      const res = await api('/settings/rotate-mcp-token', { method: 'POST' });
-      try { state.settings = await api('/settings'); } catch (e) { /* keep */ }
-      const token = res.token;
-      const cred = state.settings ? state.settings.credentials_file : '';
-      openModal({
-        title: '新的 MCP 访问令牌',
-        subtitle: '请立即复制保存；关闭后将不再显示完整明文',
-        size: '',
-        noAutoFocus: true,
-        body: '<div class="form-stack">' +
-          '<div class="exec-notice warn">' + icon('alert', 18) + '<div><b>此令牌明文只显示这一次</b><div>旧令牌已立即失效。请更新所有 MCP 客户端配置后再继续使用。</div></div></div>' +
-          '<div class="copy-row"><code>' + esc(token) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(token) + '" title="复制令牌">' + icon('copy', 16) + '</button></div>' +
-          (cred ? '<div class="hint">本地凭据文件已同步更新：<code class="inline-code">' + esc(cred) + '</code></div>' : '') +
-          '</div>',
-        footer: '<button class="btn btn-primary" type="button" data-modal-close>我已保存，关闭</button>',
-        onMount: function () {
-          state.modalOnClose = function () { refreshRoute(true); };
-        }
-      });
-      toast('MCP 令牌已轮换，旧令牌立即失效', 'success');
+      const res = await api('/tokens/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
+      showNewTokenModal(res.token, res.item, '新的 MCP 访问令牌', '请立即复制保存；关闭后将不再显示完整明文');
+      toast('令牌已轮换，旧令牌立即失效', 'success');
     } catch (err) {
       if (err && err.status === 401) return;
       footBtns.forEach(function (b) { b.disabled = false; });
@@ -1909,6 +2007,37 @@
         toast(err.message || '轮换失败', 'error');
       }
     }
+  }
+
+  async function toggleToken(id, currentlyEnabled, btn) {
+    iconLoading(btn, true);
+    try {
+      const res = await api('/tokens/' + encodeURIComponent(id), { method: 'PUT', body: { enabled: !currentlyEnabled } });
+      const tk = res.item || {};
+      toast('令牌「' + (tk.name || '') + '」已' + (tk.enabled ? '启用' : '停用'), 'success');
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      iconLoading(btn, false);
+      toast(err.message || '操作失败', 'error');
+    }
+  }
+
+  function handleDeleteToken(id) {
+    const tk = ((state.tokens && state.tokens.tokens) || []).find(function (t) { return t.id === id; });
+    if (!tk) return;
+    openConfirm({
+      title: '删除令牌「' + tk.name + '」？',
+      message: '删除后使用该令牌（<code class="inline-code">' + esc(tk.hint) + '</code>）的 AI 客户端将立即失去访问权限，且无法恢复。',
+      body: '<p class="confirm-text" style="margin-top:8px">如只是临时暂停访问，可以改用「停用」；至少需保留一个启用的令牌。</p>',
+      confirmLabel: '删除令牌',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/tokens/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('令牌「' + tk.name + '」已删除', 'success');
+      }
+    });
   }
 
   /* ======================================================================
@@ -2332,7 +2461,7 @@
       return;
     }
     if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
-    if (action === 'confirm-rotate-token') { e.preventDefault(); await confirmRotateToken(el); return; }
+    if (action === 'confirm-token-rotate') { e.preventDefault(); await confirmTokenRotate(el, el.dataset.id); return; }
 
     // If the click is inside a modal, only handle specific modal-related actions above.
     if (el.closest('#modal-root')) return;
@@ -2341,7 +2470,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null;
+        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null;
         renderLogin();
         break;
       }
@@ -2431,7 +2560,10 @@
         await fetchAuditAndRender();
         break;
       }
-      case 'rotate-token': openRotateModal(); break;
+      case 'open-add-token': openAddTokenModal(); break;
+      case 'token-rotate': openTokenRotateModal(id); break;
+      case 'token-toggle': await toggleToken(id, el.dataset.enabled === '1', el); break;
+      case 'token-delete': handleDeleteToken(id); break;
       default: break;
     }
 
@@ -2474,6 +2606,7 @@
         case 'settings-form': await handleSettingsForm(form); break;
         case 'password-form': await handlePasswordForm(form); break;
         case 'prune-form': await handlePruneForm(form); break;
+        case 'token-form': await handleTokenForm(form); break;
         default: break;
       }
     } catch (err) {

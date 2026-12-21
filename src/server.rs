@@ -108,10 +108,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/settings",
             get(api::get_settings).put(api::update_settings),
         )
+        // MCP access tokens (one named token per AI client)
+        .route("/api/tokens", get(api::list_tokens).post(api::create_token))
         .route(
-            "/api/settings/rotate-mcp-token",
-            post(api::rotate_mcp_token),
-        );
+            "/api/tokens/{id}",
+            put(api::update_token).delete(api::delete_token),
+        )
+        .route("/api/tokens/{id}/rotate", post(api::rotate_token));
 
     if state.runtime().ui_enabled {
         router = router

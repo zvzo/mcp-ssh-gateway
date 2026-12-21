@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use crate::audit::{preview, truncate_chars, AuditEvent};
 use crate::crypto::{
     constant_time_eq, generate_token, hash_password, restrict_dir_permissions,
-    restrict_file_permissions, verify_password, Crypto,
+    restrict_file_permissions, token_hash, token_hint, verify_password, Crypto,
 };
 use crate::db::{
     format_iso, new_id, now_iso, Db, HostRow, DEFAULT_APPROVAL_TIMEOUT_SECS,
@@ -22,12 +22,44 @@ use crate::db::{
     SETTING_AUDIT_RETENTION_DAYS, SETTING_MCP_TOKEN_ENC,
 };
 use crate::models::{
-    ApprovalPage, ApprovalRow, ApprovalStatus, ApprovalView, ExecOutcome, ExecRequest, RuleMatch,
+    token_expiry_from_days, validate_token_name, validate_token_note, ApprovalPage, ApprovalRow,
+    ApprovalStatus, ApprovalView, ExecOutcome, ExecRequest, McpTokenRow, McpTokenView, RuleMatch,
+    DEFAULT_TOKEN_NAME, MAX_MCP_TOKENS,
 };
 use crate::ssh::{SshError, SshErrorKind, SshManager};
 
 pub const CREDENTIALS_FILE: &str = "credentials.txt";
 pub const SESSION_TTL_SECONDS: i64 = 12 * 3600;
+/// How often `last_used_at` / `last_used_ip` of an MCP token are persisted.
+const TOKEN_TOUCH_INTERVAL_SECS: i64 = 60;
+
+/// Identity of the MCP client behind a request, derived from the bearer token
+/// used to authenticate. Recorded as audit actor and approval requester.
+#[derive(Debug, Clone)]
+pub struct McpAuth {
+    /// Display name of the token, e.g. "Cursor" or "默认令牌".
+    pub token_name: String,
+    /// Value recorded as audit actor / approval requester, e.g. "mcp:Cursor".
+    pub actor: String,
+}
+
+/// Partial update for an MCP token (`None` keeps the current value).
+#[derive(Debug, Default, Clone)]
+pub struct TokenUpdate {
+    pub name: Option<String>,
+    pub note: Option<String>,
+    pub enabled: Option<bool>,
+    /// `Some(0)` clears the expiry, `Some(n)` sets now + n days.
+    pub expires_in_days: Option<i64>,
+}
+
+#[derive(Debug)]
+pub enum TokenError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -83,7 +115,8 @@ pub struct AppInner {
     pub manager: Arc<SshManager>,
     pub runtime: RuntimeConfig,
     pub mcp_token_mode: TokenMode,
-    mcp_token: RwLock<String>,
+    /// Token supplied via CLI flag / environment; only set in `Override` mode.
+    mcp_token_override: Option<String>,
     pub sessions: RwLock<HashMap<String, DateTime<Utc>>>,
     pub started_at: DateTime<Utc>,
     login_failures: Mutex<HashMap<String, (u32, DateTime<Utc>)>>,
@@ -134,12 +167,276 @@ impl AppState {
         &self.inner.crypto
     }
 
-    pub fn current_mcp_token(&self) -> String {
-        self.inner.mcp_token.read().clone()
+    /// The token supplied via `--mcp-token` / `SSH_MCP_TOKEN`, if any.
+    pub fn override_token(&self) -> Option<String> {
+        self.inner.mcp_token_override.clone()
     }
 
+    /// Authenticate a bearer token presented to `/mcp` and return the client
+    /// identity it belongs to. Failed attempts are rejected with a short reason
+    /// that is safe to record in the audit log.
+    pub fn authenticate_mcp_token(
+        &self,
+        candidate: &str,
+        source_ip: Option<&str>,
+    ) -> Result<McpAuth, &'static str> {
+        self.check_mcp_token(candidate, source_ip, true)
+    }
+
+    /// Side-effect free boolean check (tests / internal callers).
     pub fn verify_mcp_token(&self, candidate: &str) -> bool {
-        constant_time_eq(&self.current_mcp_token(), candidate)
+        self.check_mcp_token(candidate, None, false).is_ok()
+    }
+
+    fn check_mcp_token(
+        &self,
+        candidate: &str,
+        source_ip: Option<&str>,
+        record_usage: bool,
+    ) -> Result<McpAuth, &'static str> {
+        if candidate.is_empty() {
+            return Err("missing bearer token");
+        }
+        match self.inner.mcp_token_mode {
+            TokenMode::Override => {
+                let expected = self.inner.mcp_token_override.as_deref().unwrap_or("");
+                if !expected.is_empty() && constant_time_eq(expected, candidate) {
+                    Ok(McpAuth {
+                        token_name: "启动参数".into(),
+                        actor: "mcp:启动参数".into(),
+                    })
+                } else {
+                    Err("invalid bearer token")
+                }
+            }
+            TokenMode::Stored => {
+                let hash = token_hash(candidate);
+                let Ok(Some(row)) = self.db().find_mcp_token_by_hash(&hash) else {
+                    return Err("invalid bearer token");
+                };
+                if !constant_time_eq(&row.token_hash, &hash) {
+                    return Err("invalid bearer token");
+                }
+                if !row.enabled {
+                    return Err("token disabled");
+                }
+                let now = Utc::now();
+                if row.is_expired(now) {
+                    return Err("token expired");
+                }
+                if record_usage {
+                    self.touch_token_usage(&row, source_ip, now);
+                }
+                Ok(McpAuth {
+                    token_name: row.name.clone(),
+                    actor: format!("mcp:{}", row.name),
+                })
+            }
+        }
+    }
+
+    fn touch_token_usage(&self, row: &McpTokenRow, source_ip: Option<&str>, now: DateTime<Utc>) {
+        let stale = match row.last_used_at.as_deref() {
+            Some(ts) => DateTime::parse_from_rfc3339(ts)
+                .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= TOKEN_TOUCH_INTERVAL_SECS)
+                .unwrap_or(true),
+            None => true,
+        };
+        let ip_changed = row.last_used_ip.as_deref() != source_ip;
+        if stale || ip_changed {
+            if let Err(e) = self.db().touch_mcp_token(&row.id, source_ip, &format_iso(now)) {
+                tracing::warn!("failed to update MCP token usage metadata: {e}");
+            }
+        }
+    }
+
+    // ---- MCP token management ----
+
+    fn ensure_tokens_editable(&self) -> Result<(), TokenError> {
+        if self.inner.mcp_token_mode == TokenMode::Override {
+            return Err(TokenError::Conflict(
+                "MCP 令牌当前由启动参数或环境变量（--mcp-token / SSH_MCP_TOKEN）覆盖；请移除覆盖并重启后再管理令牌"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn list_mcp_tokens(&self) -> Vec<McpTokenView> {
+        let now = Utc::now();
+        match self.db().list_mcp_tokens() {
+            Ok(rows) => rows.iter().map(|r| r.to_view(now)).collect(),
+            Err(e) => {
+                tracing::error!("failed to list MCP tokens: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Create a new named token. Returns `(plaintext, view)`; the plaintext is
+    /// only ever available here, right after creation.
+    pub fn create_mcp_token(
+        &self,
+        name: &str,
+        note: Option<&str>,
+        expires_in_days: Option<i64>,
+    ) -> Result<(String, McpTokenView), TokenError> {
+        self.ensure_tokens_editable()?;
+        let name = validate_token_name(name).map_err(TokenError::BadRequest)?;
+        let note = validate_token_note(note).map_err(TokenError::BadRequest)?;
+        let now = Utc::now();
+        let expires_at =
+            token_expiry_from_days(expires_in_days, now).map_err(TokenError::BadRequest)?;
+        let existing = self
+            .db()
+            .list_mcp_tokens()
+            .map_err(|e| TokenError::Internal(e.to_string()))?;
+        if existing.len() >= MAX_MCP_TOKENS {
+            return Err(TokenError::BadRequest(format!(
+                "最多只能创建 {MAX_MCP_TOKENS} 个令牌"
+            )));
+        }
+        if existing.iter().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+            return Err(TokenError::Conflict(format!("已存在同名令牌：{name}")));
+        }
+        let token = generate_token("smg_", 32);
+        let row = McpTokenRow {
+            id: new_id(),
+            name,
+            note,
+            hint: token_hint(&token),
+            token_hash: token_hash(&token),
+            enabled: true,
+            is_default: false,
+            created_at: format_iso(now),
+            updated_at: format_iso(now),
+            last_used_at: None,
+            last_used_ip: None,
+            expires_at,
+        };
+        self.db()
+            .insert_mcp_token(&row)
+            .map_err(|e| TokenError::Conflict(format!("保存令牌失败：{e}")))?;
+        let view = row.to_view(now);
+        Ok((token, view))
+    }
+
+    /// Update name / note / enabled state / expiry of an existing token.
+    pub fn update_mcp_token(
+        &self,
+        id: &str,
+        input: TokenUpdate,
+    ) -> Result<McpTokenView, TokenError> {
+        self.ensure_tokens_editable()?;
+        let row = self
+            .db()
+            .get_mcp_token(id)
+            .map_err(|e| TokenError::Internal(e.to_string()))?
+            .ok_or_else(|| TokenError::NotFound("令牌不存在".into()))?;
+        let all = self
+            .db()
+            .list_mcp_tokens()
+            .map_err(|e| TokenError::Internal(e.to_string()))?;
+        let now = Utc::now();
+        let name = match input.name.as_deref() {
+            Some(raw) => validate_token_name(raw).map_err(TokenError::BadRequest)?,
+            None => row.name.clone(),
+        };
+        if all
+            .iter()
+            .any(|t| t.id != id && t.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(TokenError::Conflict(format!("已存在同名令牌：{name}")));
+        }
+        let note = match input.note.as_deref() {
+            Some(raw) => validate_token_note(Some(raw)).map_err(TokenError::BadRequest)?,
+            None => row.note.clone(),
+        };
+        let enabled = input.enabled.unwrap_or(row.enabled);
+        if row.enabled && !enabled && !all.iter().any(|t| t.id != id && t.enabled) {
+            return Err(TokenError::Conflict(
+                "至少保留一个启用的 MCP 令牌，请先新建另一个令牌再停用此令牌".into(),
+            ));
+        }
+        let expires_at = match input.expires_in_days {
+            Some(days) => {
+                token_expiry_from_days(Some(days), now).map_err(TokenError::BadRequest)?
+            }
+            None => row.expires_at.clone(),
+        };
+        let updated = self
+            .db()
+            .update_mcp_token(
+                id,
+                &name,
+                note.as_deref(),
+                enabled,
+                expires_at.as_deref(),
+                &format_iso(now),
+            )
+            .map_err(|e| TokenError::Conflict(format!("更新令牌失败：{e}")))?;
+        if !updated {
+            return Err(TokenError::NotFound("令牌不存在".into()));
+        }
+        let mut fresh = row;
+        fresh.name = name;
+        fresh.note = note;
+        fresh.enabled = enabled;
+        fresh.expires_at = expires_at;
+        fresh.updated_at = format_iso(now);
+        Ok(fresh.to_view(now))
+    }
+
+    /// Rotate a token's secret (old value stops working immediately).
+    pub fn rotate_mcp_token(&self, id: &str) -> Result<(String, McpTokenView), TokenError> {
+        self.ensure_tokens_editable()?;
+        let row = self
+            .db()
+            .get_mcp_token(id)
+            .map_err(|e| TokenError::Internal(e.to_string()))?
+            .ok_or_else(|| TokenError::NotFound("令牌不存在".into()))?;
+        let token = generate_token("smg_", 32);
+        let hash = token_hash(&token);
+        let hint = token_hint(&token);
+        let now = Utc::now();
+        let changed = self
+            .db()
+            .rotate_mcp_token_secret(id, &hash, &hint, &format_iso(now))
+            .map_err(|e| TokenError::Conflict(format!("轮换令牌失败：{e}")))?;
+        if !changed {
+            return Err(TokenError::NotFound("令牌不存在".into()));
+        }
+        let mut fresh = row;
+        fresh.token_hash = hash;
+        fresh.hint = hint;
+        fresh.updated_at = format_iso(now);
+        Ok((token, fresh.to_view(now)))
+    }
+
+    pub fn delete_mcp_token(&self, id: &str) -> Result<McpTokenView, TokenError> {
+        self.ensure_tokens_editable()?;
+        let row = self
+            .db()
+            .get_mcp_token(id)
+            .map_err(|e| TokenError::Internal(e.to_string()))?
+            .ok_or_else(|| TokenError::NotFound("令牌不存在".into()))?;
+        let all = self
+            .db()
+            .list_mcp_tokens()
+            .map_err(|e| TokenError::Internal(e.to_string()))?;
+        if row.enabled && !all.iter().any(|t| t.id != id && t.enabled) {
+            return Err(TokenError::Conflict(
+                "至少保留一个启用的 MCP 令牌，请先新建另一个令牌再删除此令牌".into(),
+            ));
+        }
+        let deleted = self
+            .db()
+            .delete_mcp_token(id)
+            .map_err(|e| TokenError::Internal(e.to_string()))?;
+        if !deleted {
+            return Err(TokenError::NotFound("令牌不存在".into()));
+        }
+        Ok(row.to_view(Utc::now()))
     }
 
     // ---- sessions ----
@@ -223,26 +520,6 @@ impl AppState {
         }
     }
 
-    /// Rotate the stored MCP token. Not allowed while a startup override is active.
-    pub fn rotate_mcp_token(&self) -> Result<String, String> {
-        if self.inner.mcp_token_mode == TokenMode::Override {
-            return Err(
-                "MCP 令牌当前由启动参数或环境变量（--mcp-token / SSH_MCP_TOKEN）覆盖，无法在界面轮换；请移除覆盖后重启再试"
-                    .into(),
-            );
-        }
-        let token = generate_token("smg_", 32);
-        let enc = self
-            .crypto()
-            .encrypt(&token)
-            .map_err(|e| format!("加密令牌失败：{e}"))?;
-        self.db()
-            .set_setting(SETTING_MCP_TOKEN_ENC, &enc)
-            .map_err(|e| format!("保存令牌失败：{e}"))?;
-        *self.inner.mcp_token.write() = token.clone();
-        Ok(token)
-    }
-
     /// Rewrite the local credentials helper file (0600) with freshly known secrets.
     pub fn write_credentials(&self, admin_password: Option<&str>, mcp_token: Option<&str>) {
         let _ = write_credentials_file(
@@ -323,50 +600,30 @@ impl Gateway {
             admin_password_for_console = Some(pw);
         }
 
-        // Effective MCP token.
+        // MCP tokens. In Override mode the startup token wins and database
+        // tokens are ignored; otherwise seed the mcp_tokens table (migrating
+        // the legacy single-token setting when present).
         let mut token_for_file: Option<String> = None;
         let mut token_for_console: Option<String> = None;
         let token_mode;
-        let effective_token = if let Some(token) = opts.mcp_token_override.as_deref() {
+        let override_token: Option<String>;
+        if let Some(token) = opts.mcp_token_override.as_deref() {
             let token = token.trim();
             if token.len() < 8 {
                 anyhow::bail!("MCP 令牌过短，至少需要 8 个字符");
             }
             token_mode = TokenMode::Override;
+            override_token = Some(token.to_string());
             token_for_file = Some(token.to_string());
             token_for_console = Some(token.to_string());
-            token.to_string()
         } else {
             token_mode = TokenMode::Stored;
-            match db.get_setting(SETTING_MCP_TOKEN_ENC)? {
-                Some(enc) => match crypto.decrypt(&enc) {
-                    Ok(token) => token,
-                    Err(_) => {
-                        tracing::warn!(
-                            "stored MCP token could not be decrypted (master key changed?); generating a new token"
-                        );
-                        let token = generate_token("smg_", 32);
-                        let new_enc = crypto
-                            .encrypt(&token)
-                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                        db.set_setting(SETTING_MCP_TOKEN_ENC, &new_enc)?;
-                        token_for_file = Some(token.clone());
-                        token_for_console = Some(token.clone());
-                        token
-                    }
-                },
-                None => {
-                    let token = generate_token("smg_", 32);
-                    let enc = crypto
-                        .encrypt(&token)
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                    db.set_setting(SETTING_MCP_TOKEN_ENC, &enc)?;
-                    token_for_file = Some(token.clone());
-                    token_for_console = Some(token.clone());
-                    token
-                }
+            override_token = None;
+            if let Some(token) = seed_mcp_tokens(&db, &crypto)? {
+                token_for_file = Some(token.clone());
+                token_for_console = Some(token);
             }
-        };
+        }
 
         let credentials_path = data_dir.join(CREDENTIALS_FILE);
         if admin_password_for_file.is_some() || token_for_file.is_some() {
@@ -386,7 +643,7 @@ impl Gateway {
             manager: Arc::clone(&manager),
             runtime: opts.runtime,
             mcp_token_mode: token_mode,
-            mcp_token: RwLock::new(effective_token),
+            mcp_token_override: override_token,
             sessions: RwLock::new(HashMap::new()),
             started_at: Utc::now(),
             login_failures: Mutex::new(HashMap::new()),
@@ -408,6 +665,52 @@ impl Gateway {
             master_key_source,
         };
         Ok(Self { state, report })
+    }
+}
+
+/// Ensure the `mcp_tokens` table has at least one row. When the legacy
+/// single-token setting exists it is migrated into a default token named
+/// "默认令牌"; otherwise a fresh default token is generated and returned so it
+/// can be printed / written to `credentials.txt`.
+fn seed_mcp_tokens(db: &Db, crypto: &Crypto) -> anyhow::Result<Option<String>> {
+    if !db.list_mcp_tokens()?.is_empty() {
+        return Ok(None);
+    }
+    let legacy = db.get_setting(SETTING_MCP_TOKEN_ENC)?;
+    let (token, freshly_generated) = match legacy {
+        Some(enc) => match crypto.decrypt(&enc) {
+            Ok(token) => (token, false),
+            Err(_) => {
+                tracing::warn!(
+                    "stored MCP token could not be decrypted (master key changed?); generating a new token"
+                );
+                (generate_token("smg_", 32), true)
+            }
+        },
+        None => (generate_token("smg_", 32), true),
+    };
+    let now = Utc::now();
+    let row = McpTokenRow {
+        id: new_id(),
+        name: DEFAULT_TOKEN_NAME.to_string(),
+        note: None,
+        hint: token_hint(&token),
+        token_hash: token_hash(&token),
+        enabled: true,
+        is_default: true,
+        created_at: format_iso(now),
+        updated_at: format_iso(now),
+        last_used_at: None,
+        last_used_ip: None,
+        expires_at: None,
+    };
+    db.insert_mcp_token(&row)?;
+    // The legacy settings row is superseded by the mcp_tokens table.
+    let _ = db.delete_setting(SETTING_MCP_TOKEN_ENC);
+    if freshly_generated {
+        Ok(Some(token))
+    } else {
+        Ok(None)
     }
 }
 
@@ -441,11 +744,13 @@ fn write_credentials_file(
         None => content.push_str("管理员密码: （本次未变更，请使用你设置/上次生成的密码）\n"),
     }
     match mcp_token {
-        Some(token) => content.push_str(&format!("MCP 令牌（本次生效）: {token}\n")),
-        None => content.push_str("MCP 令牌: （本次未变更；如已丢失请在管理界面轮换）\n"),
+        Some(token) => content.push_str(&format!("默认 MCP 令牌（本次生效）: {token}\n")),
+        None => content.push_str(
+            "MCP 令牌: （本次未变更；可在管理界面「设置 → MCP 令牌管理」查看指纹或轮换）\n",
+        ),
     }
     content.push_str("------------------------------------------------------------\n");
-    content.push_str("提示: 在管理界面的「设置」中可修改密码、轮换 MCP 令牌与查看接入命令。\n");
+    content.push_str("提示: 在管理界面的「设置」中可修改密码、管理多个 MCP 令牌（按 AI 客户端区分）与查看接入命令。\n");
     std::fs::write(&path, content)?;
     restrict_file_permissions(&path);
     Ok(path)
@@ -1121,25 +1426,325 @@ mod tests {
         assert!(token.starts_with("smg_"));
         assert!(gw.state.verify_admin_password(&admin_pw));
         assert!(gw.state.verify_mcp_token(&token));
+        assert!(!gw.state.verify_mcp_token("smg_definitely-not-the-token"));
         assert!(gw.report.credentials_path.exists());
         let content = std::fs::read_to_string(&gw.report.credentials_path).unwrap();
         assert!(content.contains(&admin_pw));
         assert!(content.contains(&token));
         assert!(gw.state.db().get_setting(SETTING_ADMIN_PASSWORD_HASH).unwrap().is_some());
-        // Token is stored encrypted, never in plaintext.
-        let stored = gw.state.db().get_setting(SETTING_MCP_TOKEN_ENC).unwrap().unwrap();
-        assert!(stored.starts_with("v1:"));
-        assert!(!stored.contains(&token));
+        // The token is stored hashed (never plaintext) as the default named token.
+        let rows = gw.state.db().list_mcp_tokens().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, DEFAULT_TOKEN_NAME);
+        assert!(rows[0].is_default);
+        assert_eq!(rows[0].hint, token_hint(&token));
+        assert_eq!(rows[0].token_hash, token_hash(&token));
+        assert!(!rows[0].token_hash.contains(&token));
+        assert!(gw.state.db().get_setting(SETTING_MCP_TOKEN_ENC).unwrap().is_none());
+        rt.block_on(gw.state.shutdown());
+
+        // Restarting on the same data dir keeps the token instead of regenerating.
+        let runtime2 = RuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            bind: "127.0.0.1:8787".into(),
+            ui_enabled: true,
+            public_url: None,
+            cookie_secure: false,
+        };
+        let gw2 = rt
+            .block_on(Gateway::init(InitOptions {
+                runtime: runtime2,
+                startup_admin_password: None,
+                mcp_token_override: None,
+            }))
+            .unwrap();
+        assert!(!gw2.report.first_run);
+        assert!(gw2.report.mcp_token.is_none(), "restart must not regenerate the default token");
+        assert!(gw2.state.verify_mcp_token(&token));
+        rt.block_on(gw2.state.shutdown());
+    }
+
+    #[test]
+    fn legacy_single_token_is_migrated_to_default_token() {
+        let dir = TempDir::new().unwrap();
+        // Simulate a v0.0.1 data dir: legacy encrypted token setting, no token rows.
+        let (crypto, _) = Crypto::load_or_create(dir.path()).unwrap();
+        let legacy = "smg_legacy_token_1234567890";
+        let db = Db::open(&dir.path().join("gateway.db")).unwrap();
+        db.set_setting(SETTING_MCP_TOKEN_ENC, &crypto.encrypt(legacy).unwrap())
+            .unwrap();
+        drop(db);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runtime = RuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            ui_enabled: false,
+            public_url: None,
+            cookie_secure: false,
+        };
+        let gw = rt
+            .block_on(Gateway::init(InitOptions {
+                runtime,
+                startup_admin_password: Some("test-password-123".into()),
+                mcp_token_override: None,
+            }))
+            .unwrap();
+        assert!(gw.report.mcp_token.is_none(), "migrated token must not be regenerated");
+        assert!(gw.state.verify_mcp_token(legacy));
+        let rows = gw.state.list_mcp_tokens();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, DEFAULT_TOKEN_NAME);
+        assert!(rows[0].is_default);
+        assert_eq!(rows[0].hint, token_hint(legacy));
+        assert!(gw.state.db().get_setting(SETTING_MCP_TOKEN_ENC).unwrap().is_none());
         rt.block_on(gw.state.shutdown());
     }
 
     #[test]
-    fn token_rotation_respects_override_mode() {
+    fn mcp_token_lifecycle_and_attribution() {
+        let dir = TempDir::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let runtime = RuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            ui_enabled: true,
+            public_url: None,
+            cookie_secure: false,
+        };
+        let gw = rt
+            .block_on(Gateway::init(InitOptions {
+                runtime,
+                startup_admin_password: Some("test-password-123".into()),
+                mcp_token_override: None,
+            }))
+            .unwrap();
+        let state = gw.state;
+        let default_token = gw.report.mcp_token.clone().unwrap();
+
+        // Default token authenticates, maps to its name and records last use.
+        let auth = state
+            .authenticate_mcp_token(&default_token, Some("10.0.0.5"))
+            .unwrap();
+        assert_eq!(auth.actor, format!("mcp:{DEFAULT_TOKEN_NAME}"));
+        let rows = state.list_mcp_tokens();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "active");
+        assert!(rows[0].last_used_at.is_some());
+        assert_eq!(rows[0].last_used_ip.as_deref(), Some("10.0.0.5"));
+
+        // Create a named token for another client.
+        let (cursor_token, cursor) = state
+            .create_mcp_token("Cursor", Some("IDE 插件"), Some(30))
+            .unwrap();
+        assert!(cursor_token.starts_with("smg_"));
+        assert_eq!(cursor.name, "Cursor");
+        assert_eq!(cursor.note.as_deref(), Some("IDE 插件"));
+        assert_eq!(cursor.status, "active");
+        assert!(cursor.expires_at.is_some());
+        assert!(cursor.hint.starts_with("smg_"));
+        assert_ne!(cursor.hint, cursor_token);
+        assert_eq!(
+            state.authenticate_mcp_token(&cursor_token, None).unwrap().actor,
+            "mcp:Cursor"
+        );
+
+        // Duplicate names (case-insensitive) and bad input are rejected.
+        match state.create_mcp_token("cursor", None, None) {
+            Err(TokenError::Conflict(_)) => {}
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        assert!(matches!(
+            state.create_mcp_token("  ", None, None),
+            Err(TokenError::BadRequest(_))
+        ));
+        assert!(matches!(
+            state.create_mcp_token("X", None, Some(-1)),
+            Err(TokenError::BadRequest(_))
+        ));
+        assert!(matches!(
+            state.create_mcp_token("X", None, Some(99_999)),
+            Err(TokenError::BadRequest(_))
+        ));
+
+        // Rotation invalidates the old secret immediately.
+        let (rotated, rotated_view) = state.rotate_mcp_token(&cursor.id).unwrap();
+        assert_ne!(rotated, cursor_token);
+        assert_eq!(rotated_view.name, "Cursor");
+        assert_eq!(
+            state.authenticate_mcp_token(&cursor_token, None).unwrap_err(),
+            "invalid bearer token"
+        );
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap().actor,
+            "mcp:Cursor"
+        );
+
+        // Disabling blocks authentication with a specific reason.
+        let disabled = state
+            .update_mcp_token(
+                &cursor.id,
+                TokenUpdate {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(disabled.status, "disabled");
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap_err(),
+            "token disabled"
+        );
+
+        // Re-enable and set an expiry; then force the stored expiry into the past.
+        let expiring = state
+            .update_mcp_token(
+                &cursor.id,
+                TokenUpdate {
+                    enabled: Some(true),
+                    expires_in_days: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(expiring.expires_at.is_some());
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap().actor,
+            "mcp:Cursor"
+        );
+        let past = format_iso(Utc::now() - chrono::Duration::seconds(5));
+        {
+            let mut row = state.db().get_mcp_token(&cursor.id).unwrap().unwrap();
+            row.expires_at = Some(past);
+            assert!(state
+                .db()
+                .update_mcp_token(
+                    &row.id,
+                    &row.name,
+                    row.note.as_deref(),
+                    row.enabled,
+                    row.expires_at.as_deref(),
+                    &now_iso(),
+                )
+                .unwrap());
+        }
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap_err(),
+            "token expired"
+        );
+        let view = state
+            .list_mcp_tokens()
+            .into_iter()
+            .find(|t| t.id == cursor.id)
+            .unwrap();
+        assert_eq!(view.status, "expired");
+
+        // Clearing the expiry (0) makes the token usable again.
+        let cleared = state
+            .update_mcp_token(
+                &cursor.id,
+                TokenUpdate {
+                    expires_in_days: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.expires_at.is_none());
+        assert_eq!(cleared.status, "active");
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap().actor,
+            "mcp:Cursor"
+        );
+
+        // Renaming works and duplicate names are still rejected.
+        let renamed = state
+            .update_mcp_token(
+                &cursor.id,
+                TokenUpdate {
+                    name: Some("Claude Desktop".into()),
+                    note: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "Claude Desktop");
+        assert!(renamed.note.is_none());
+        assert_eq!(
+            state.authenticate_mcp_token(&rotated, None).unwrap().actor,
+            "mcp:Claude Desktop"
+        );
+
+        // The last enabled token can neither be disabled nor deleted.
+        state.delete_mcp_token(&cursor.id).unwrap();
+        assert_eq!(state.list_mcp_tokens().len(), 1);
+        match state.update_mcp_token(
+            &rows[0].id,
+            TokenUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        ) {
+            Err(TokenError::Conflict(_)) => {}
+            other => panic!("expected conflict disabling last token, got {other:?}"),
+        }
+        match state.delete_mcp_token(&rows[0].id) {
+            Err(TokenError::Conflict(_)) => {}
+            other => panic!("expected conflict deleting last token, got {other:?}"),
+        }
+        assert!(matches!(
+            state.delete_mcp_token("missing"),
+            Err(TokenError::NotFound(_))
+        ));
+        assert!(matches!(
+            state.update_mcp_token(
+                "missing",
+                TokenUpdate {
+                    name: Some("x".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(TokenError::NotFound(_))
+        ));
+        assert!(matches!(
+            state.rotate_mcp_token("missing"),
+            Err(TokenError::NotFound(_))
+        ));
+
+        rt.block_on(state.shutdown());
+    }
+
+    #[test]
+    fn override_mode_token_wins_and_blocks_management() {
         let (_dir, state) = tokio::runtime::Runtime::new().unwrap().block_on(test_state());
         assert_eq!(state.inner.mcp_token_mode, TokenMode::Override);
-        assert!(state.rotate_mcp_token().is_err());
-        let old = state.current_mcp_token();
-        assert!(state.verify_mcp_token(&old));
+        let auth = state
+            .authenticate_mcp_token("test-token-1234567890", Some("127.0.0.1"))
+            .unwrap();
+        assert_eq!(auth.actor, "mcp:启动参数");
+        assert_eq!(
+            state
+                .authenticate_mcp_token("wrong-token-000000", None)
+                .unwrap_err(),
+            "invalid bearer token"
+        );
+        // Token management is read-only while a startup override is active.
+        assert!(matches!(
+            state.create_mcp_token("Cursor", None, None),
+            Err(TokenError::Conflict(_))
+        ));
+        assert!(matches!(
+            state.update_mcp_token("x", TokenUpdate::default()),
+            Err(TokenError::Conflict(_))
+        ));
+        assert!(matches!(
+            state.rotate_mcp_token("x"),
+            Err(TokenError::Conflict(_))
+        ));
+        assert!(matches!(
+            state.delete_mcp_token("x"),
+            Err(TokenError::Conflict(_))
+        ));
+        assert!(state.list_mcp_tokens().is_empty());
     }
 
     #[test]

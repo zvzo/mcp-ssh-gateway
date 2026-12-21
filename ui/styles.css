@@ -543,6 +543,24 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 18px; align-items: start; }
 .token-box { display: flex; align-items: center; gap: 10px; padding: 11px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px; flex-wrap: wrap; }
 .token-box code { flex: 1; min-width: 140px; font-family: var(--mono); font-size: 12.5px; color: var(--text); }
+/* MCP token list */
+.token-list { display: flex; flex-direction: column; gap: 10px; }
+.token-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 13px 14px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
+.token-item-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.token-item-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.token-item-title .token-name { font-size: 14px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.token-item-hint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.token-item-hint code { font-family: var(--mono); font-size: 12px; color: var(--text-2); background: var(--surface-3); padding: 2px 7px; border-radius: 6px; }
+.token-item-note { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; min-width: 0; }
+.token-item-meta { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
+.token-item-meta span { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.token-item-meta .overdue { color: var(--red); font-weight: 600; }
+.token-item-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 250px; }
+.token-item-actions .btn { padding: 5px 9px; font-size: 12px; }
+.token-item-actions .btn .ico { width: 13px; height: 13px; }
+.form-note.warn { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber); }
+.form-note.warn .ico { color: var(--amber); }
+.empty.compact { padding: 26px 16px; }
 .kv-list { display: flex; flex-direction: column; }
 .kv-list-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 10px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .kv-list-row:first-child { border-top: none; }
@@ -651,5 +669,7 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
   .host-tiles { grid-template-columns: 1fr; }
   .cmd-block { font-size: 12px; }
   .drawer-head, .drawer-body { padding-left: 16px; padding-right: 16px; }
+  .token-item { flex-direction: column; align-items: stretch; }
+  .token-item-actions { max-width: none; justify-content: flex-start; }
   .modal-foot .foot-left { display: none; }
 }

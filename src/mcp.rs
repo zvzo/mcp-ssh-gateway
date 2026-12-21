@@ -1382,9 +1382,11 @@ pub async fn mcp_post(
     let Some(token) = bearer_token(&headers) else {
         return unauthorized_response(&state, source_ip.as_deref(), "missing bearer token");
     };
-    if !state.verify_mcp_token(token) {
-        return unauthorized_response(&state, source_ip.as_deref(), "invalid bearer token");
-    }
+    let auth = match state.authenticate_mcp_token(token, source_ip.as_deref()) {
+        Ok(auth) => auth,
+        Err(reason) => return unauthorized_response(&state, source_ip.as_deref(), reason),
+    };
+    tracing::debug!(token = %auth.token_name, actor = %auth.actor, "authenticated MCP request");
 
     if let Some(ct) = headers.get(CONTENT_TYPE) {
         let ct = ct.to_str().unwrap_or("").to_ascii_lowercase();
@@ -1459,7 +1461,10 @@ pub async fn mcp_post(
     }
 
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
-    let response = match dispatch_request(&state, "mcp", source_ip.as_deref(), method, &params).await {
+    // Attribute the call to the token's client (e.g. `mcp:Cursor`) so audit
+    // records and approval requests show which AI client performed the action.
+    let response =
+        match dispatch_request(&state, &auth.actor, source_ip.as_deref(), method, &params).await {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(e) => rpc_error_body(id, e.code, e.message),
     };
@@ -1470,10 +1475,10 @@ fn require_bearer(state: &AppState, headers: &HeaderMap, source_ip: Option<&str>
     let Some(token) = bearer_token(headers) else {
         return Err(unauthorized_response(state, source_ip, "missing bearer token"));
     };
-    if !state.verify_mcp_token(token) {
-        return Err(unauthorized_response(state, source_ip, "invalid bearer token"));
-    }
-    Ok(())
+    state
+        .authenticate_mcp_token(token, source_ip)
+        .map(|_| ())
+        .map_err(|reason| unauthorized_response(state, source_ip, reason))
 }
 
 /// GET /mcp — this server is stateless and offers no standalone SSE stream.
