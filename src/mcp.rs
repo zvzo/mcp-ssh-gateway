@@ -376,6 +376,61 @@ fn sanitize_arguments(args: &Value) -> Value {
     out
 }
 
+/// Build a short, human readable description of an MCP tool call so the audit
+/// log list shows what the call was about instead of a blank dash.
+fn mcp_tool_summary(tool: &str, args: &Value) -> String {
+    let get = |key: &str| -> Option<String> {
+        match args.get(key) {
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::Bool(b)) => Some(b.to_string()),
+            _ => None,
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(env) = get("environment") {
+        parts.push(format!("environment={env}"));
+    }
+    if let Some(host) = get("host") {
+        parts.push(format!("host={host}"));
+    }
+    if let Some(cmd) = get("command") {
+        parts.push(format!("command={}", truncate_chars(&cmd, 120)));
+    }
+    if let Some(id) = get("approval_id") {
+        parts.push(format!("approval_id={id}"));
+    }
+    for key in ["category", "status", "level", "q", "since"] {
+        if let Some(v) = get(key) {
+            parts.push(format!("{key}={v}"));
+        }
+    }
+    if tool == "list_audit_logs" {
+        for key in ["limit", "offset"] {
+            if let Some(v) = get(key) {
+                parts.push(format!("{key}={v}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        match tool {
+            "list_environments" => "列出全部环境".to_string(),
+            "list_hosts" => "列出全部主机".to_string(),
+            "list_audit_logs" => "查询审计日志".to_string(),
+            other => other.to_string(),
+        }
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn audit_tool_call(
     state: &AppState,
     actor: &str,
@@ -431,12 +486,56 @@ fn audit_tool_call(
         }
     };
     detail["result"] = json!(outcome);
-    let ev = AuditEvent::new("mcp", "tools/call", actor)
+
+    // Human readable one-line summary for the audit list / detail drawer.
+    let mut summary = mcp_tool_summary(tool, args);
+    if let Some(err_text) = detail.get("error").and_then(Value::as_str) {
+        if !err_text.is_empty() {
+            summary = format!("{summary} · 失败：{}", truncate_chars(err_text, 80));
+        }
+    }
+    detail["summary"] = json!(summary);
+
+    let mut ev = AuditEvent::new("mcp", "tools/call", actor)
         .level(level)
         .status(status)
         .source_ip(source_ip.map(str::to_string))
-        .duration_ms(duration_ms)
-        .detail(detail);
+        .duration_ms(duration_ms);
+    // Resolve target host / environment for tools that reference a host, so the
+    // "对象" column is filled in (falls back to the requested names).
+    let host_arg = args
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let env_arg = args
+        .get("environment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(host_arg) = host_arg {
+        match state.db().find_host(host_arg, env_arg) {
+            Ok(row) => {
+                ev = ev.host(&row.id, &row.name, &row.environment_id, &row.environment_name);
+            }
+            Err(_) => {
+                ev.host_name = Some(host_arg.to_string());
+                if let Some(env) = env_arg {
+                    ev.environment_name = Some(env.to_string());
+                }
+            }
+        }
+    } else if let Some(env) = env_arg {
+        ev.environment_name = Some(env.to_string());
+    }
+    if tool == "ssh_exec" {
+        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+            if !cmd.trim().is_empty() {
+                ev = ev.command(cmd);
+            }
+        }
+    }
+    ev = ev.detail(detail);
     if let Err(e) = state.db().insert_audit(&ev) {
         tracing::error!("failed to write mcp audit log: {e}");
     }
@@ -451,21 +550,28 @@ fn lookup_error_text(err: crate::db::HostLookupError) -> String {
     }
 }
 
+/// Dispatch a tool call. The boolean in the result is `true` when the tool
+/// already wrote its own dedicated audit record (for example `ssh.exec`,
+/// `policy.blocked` or `approval.requested`), in which case the generic
+/// `mcp / tools/call` record is skipped so a single command does not appear
+/// twice in the audit log.
 async fn dispatch_tool(
     state: &AppState,
     actor: &str,
     source_ip: Option<&str>,
     name: &str,
     args: &Value,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, bool), RpcError> {
     match name {
-        "list_environments" => tool_list_environments(state),
-        "list_hosts" => tool_list_hosts(state, args),
-        "host_status" => tool_host_status(state, args),
+        "list_environments" => tool_list_environments(state).map(|v| (v, false)),
+        "list_hosts" => tool_list_hosts(state, args).map(|v| (v, false)),
+        "host_status" => tool_host_status(state, args).map(|v| (v, false)),
         "ssh_exec" => tool_ssh_exec(state, actor, source_ip, args).await,
-        "get_approval" => tool_get_approval(state, args),
-        "reconnect_host" => tool_reconnect_host(state, actor, source_ip, args).await,
-        "list_audit_logs" => tool_list_audit_logs(state, args),
+        "get_approval" => tool_get_approval(state, args).map(|v| (v, false)),
+        "reconnect_host" => tool_reconnect_host(state, actor, source_ip, args)
+            .await
+            .map(|v| (v, false)),
+        "list_audit_logs" => tool_list_audit_logs(state, args).map(|v| (v, false)),
         other => Err(RpcError::invalid(format!("未知工具：{other}"))),
     }
 }
@@ -608,7 +714,7 @@ async fn tool_ssh_exec(
     actor: &str,
     source_ip: Option<&str>,
     args: &Value,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, bool), RpcError> {
     let host_ident = required_string(args, "host")?;
     let env = optional_string(args, "environment")?;
     let command = required_string(args, "command")?;
@@ -631,17 +737,23 @@ async fn tool_ssh_exec(
         Ok(h) => h,
         Err(e) => {
             let msg = lookup_error_text(e);
-            return Ok(tool_err(
-                &msg,
-                json!({"status": "error", "error": msg, "executed": false}),
+            return Ok((
+                tool_err(
+                    &msg,
+                    json!({"status": "error", "error": msg, "executed": false}),
+                ),
+                false,
             ));
         }
     };
     if !host.enabled {
         let msg = format!("主机 {}/{} 已停用，无法执行命令", host.environment_name, host.name);
-        return Ok(tool_err(
-            &msg,
-            json!({"status": "error", "error": msg, "executed": false, "host": host_brief(&host)}),
+        return Ok((
+            tool_err(
+                &msg,
+                json!({"status": "error", "error": msg, "executed": false, "host": host_brief(&host)}),
+            ),
+            false,
         ));
     }
     if command.trim().is_empty() {
@@ -671,7 +783,14 @@ async fn tool_ssh_exec(
         timeout_secs,
         max_output_bytes,
     };
-    match execute_and_audit(state, &host, &req, actor, source_ip, json!({})).await {
+    // Provenance recorded on the ssh.exec audit record (the generic mcp
+    // tools/call record is skipped for ssh_exec to avoid one command showing
+    // up twice in the audit log).
+    let extra = json!({
+        "via": "mcp",
+        "justification": justification,
+    });
+    match execute_and_audit(state, &host, &req, actor, source_ip, extra).await {
         Ok(outcome) => {
             let structured = json!({
                 "status": "executed",
@@ -694,23 +813,28 @@ async fn tool_ssh_exec(
                 host.name,
                 format_exec_text(&outcome)
             );
-            Ok(tool_ok(text, structured))
+            // execute_and_audit already wrote the ssh.exec record.
+            Ok((tool_ok(text, structured), true))
         }
         Err(e) => {
             let msg = format!(
                 "在 {}/{} 上执行命令失败：{}",
                 host.environment_name, host.name, e.message
             );
-            Ok(tool_err(
-                &msg,
-                json!({
-                    "status": "error",
-                    "executed": false,
-                    "error": e.message,
-                    "error_kind": format!("{:?}", e.kind).to_lowercase(),
-                    "host": host_brief(&host),
-                    "command": command,
-                }),
+            // execute_and_audit wrote an ssh.exec failure record.
+            Ok((
+                tool_err(
+                    &msg,
+                    json!({
+                        "status": "error",
+                        "executed": false,
+                        "error": e.message,
+                        "error_kind": format!("{:?}", e.kind).to_lowercase(),
+                        "host": host_brief(&host),
+                        "command": command,
+                    }),
+                ),
+                true,
             ))
         }
     }
@@ -727,7 +851,7 @@ fn handle_dangerous_match(
     max_output_bytes: usize,
     justification: Option<&str>,
     matches: Vec<RuleMatch>,
-) -> Value {
+) -> (Value, bool) {
     let block_rules: Vec<&RuleMatch> = matches
         .iter()
         .filter(|m| m.action == RuleAction::Block)
@@ -756,22 +880,25 @@ fn handle_dangerous_match(
             .command(command)
             .detail(detail);
         let _ = state.db().insert_audit(&ev);
-        return tool_err(
-            format!(
-                "未执行（已阻止）：在 {}/{} 上运行该命令命中直接阻止规则：{}。请改用安全的替代方案，不要尝试绕过规则。",
-                host.environment_name,
-                host.name,
-                rule_names.join("、")
+        return (
+            tool_err(
+                format!(
+                    "未执行（已阻止）：在 {}/{} 上运行该命令命中直接阻止规则：{}。请改用安全的替代方案，不要尝试绕过规则。",
+                    host.environment_name,
+                    host.name,
+                    rule_names.join("、")
+                ),
+                json!({
+                    "status": "blocked",
+                    "executed": false,
+                    "approval_allowed": false,
+                    "host": host_brief(host),
+                    "command": command,
+                    "matches": matches,
+                    "message": message,
+                }),
             ),
-            json!({
-                "status": "blocked",
-                "executed": false,
-                "approval_allowed": false,
-                "host": host_brief(host),
-                "command": command,
-                "matches": matches,
-                "message": message,
-            }),
+            true,
         );
     }
 
@@ -803,33 +930,39 @@ fn handle_dangerous_match(
                 view.timeout_secs,
                 view.id
             );
-            tool_ok(
-                text,
-                json!({
-                    "status": "approval_required",
-                    "executed": false,
-                    "approval_required": true,
-                    "approval_id": view.id,
-                    "expires_at": view.expires_at,
-                    "timeout_secs": view.timeout_secs,
-                    "host": host_brief(host),
-                    "command": command,
-                    "justification": view.justification,
-                    "matches": matches,
-                    "message": "命中危险指令规则，命令未执行；等待人工在管理界面批准后由网关自动执行，超时未处理自动拒绝。",
-                }),
+            (
+                tool_ok(
+                    text,
+                    json!({
+                        "status": "approval_required",
+                        "executed": false,
+                        "approval_required": true,
+                        "approval_id": view.id,
+                        "expires_at": view.expires_at,
+                        "timeout_secs": view.timeout_secs,
+                        "host": host_brief(host),
+                        "command": command,
+                        "justification": view.justification,
+                        "matches": matches,
+                        "message": "命中危险指令规则，命令未执行；等待人工在管理界面批准后由网关自动执行，超时未处理自动拒绝。",
+                    }),
+                ),
+                true,
             )
         }
-        Err(e) => tool_err(
-            format!("创建审批单失败，命令未执行：{e}"),
-            json!({
-                "status": "error",
-                "executed": false,
-                "error": e,
-                "host": host_brief(host),
-                "command": command,
-                "matches": matches,
-            }),
+        Err(e) => (
+            tool_err(
+                format!("创建审批单失败，命令未执行：{e}"),
+                json!({
+                    "status": "error",
+                    "executed": false,
+                    "error": e,
+                    "host": host_brief(host),
+                    "command": command,
+                    "matches": matches,
+                }),
+            ),
+            false,
         ),
     }
 }
@@ -1153,16 +1286,22 @@ pub async fn dispatch_request(
                 Some(v) if v.is_object() => v.clone(),
                 Some(_) => return Err(RpcError::invalid("tools/call 的 arguments 必须是对象")),
             };
-            let result = dispatch_tool(state, actor, source_ip, &tool_name, &args).await;
-            audit_tool_call(
-                state,
-                actor,
-                source_ip,
-                &tool_name,
-                &args,
-                &result,
-                started.elapsed().as_millis() as u64,
-            );
+            let (result, already_audited) =
+                match dispatch_tool(state, actor, source_ip, &tool_name, &args).await {
+                    Ok((value, audited)) => (Ok(value), audited),
+                    Err(e) => (Err(e), false),
+                };
+            if !already_audited {
+                audit_tool_call(
+                    state,
+                    actor,
+                    source_ip,
+                    &tool_name,
+                    &args,
+                    &result,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
             result
         }
         "notifications/initialized" | "notifications/cancelled" => Ok(json!({})),
@@ -1492,6 +1631,143 @@ mod tests {
         let bad = json!({"timeout_secs": "30"});
         assert!(optional_u64(&bad, "timeout_secs", 60, 1, 600).is_err());
         assert!(required_string(&json!({"host":"  "}), "host").is_err());
+    }
+
+    fn sample_host(env_id: &str) -> HostRow {
+        HostRow {
+            id: crate::db::new_id(),
+            environment_id: env_id.into(),
+            environment_name: "prod".into(),
+            name: "web-1".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: "root".into(),
+            auth_type: "password".into(),
+            password_enc: None,
+            private_key_enc: None,
+            passphrase_enc: None,
+            host_key_policy: "accept_new".into(),
+            host_key_fingerprint: None,
+            keepalive_interval_secs: 30,
+            keepalive_max_missed: 3,
+            connect_timeout_secs: 1,
+            max_sessions: 4,
+            auto_connect: false,
+            enabled: true,
+            description: None,
+            created_at: crate::db::now_iso(),
+            updated_at: crate::db::now_iso(),
+        }
+    }
+
+    fn audit_page(state: &AppState, category: &str) -> crate::audit::AuditPage {
+        state
+            .db()
+            .query_audit(&AuditFilter {
+                category: Some(category.into()),
+                limit: Some(100),
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn tool_summary_describes_arguments() {
+        assert_eq!(
+            mcp_tool_summary("host_status", &json!({"environment": "uat", "host": "app-1"})),
+            "environment=uat host=app-1"
+        );
+        assert_eq!(
+            mcp_tool_summary("list_hosts", &json!({"environment": "uat"})),
+            "environment=uat"
+        );
+        assert_eq!(mcp_tool_summary("list_environments", &json!({})), "列出全部环境");
+        assert_eq!(
+            mcp_tool_summary("get_approval", &json!({"approval_id": "apr_123"})),
+            "approval_id=apr_123"
+        );
+        assert_eq!(mcp_tool_summary("list_audit_logs", &json!({})), "查询审计日志");
+        let with_cmd = mcp_tool_summary("ssh_exec", &json!({"host": "app-1", "command": "uname -a"}));
+        assert_eq!(with_cmd, "host=app-1 command=uname -a");
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_calls_are_audited_with_meaningful_summary_and_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runtime = crate::gateway::RuntimeConfig {
+            data_dir: dir.path().to_path_buf(),
+            bind: "127.0.0.1:0".into(),
+            ui_enabled: true,
+            public_url: None,
+            cookie_secure: false,
+        };
+        let gw = crate::gateway::Gateway::init(crate::gateway::InitOptions {
+            runtime,
+            startup_admin_password: Some("test-password-123".into()),
+            mcp_token_override: Some("test-token-1234567890".into()),
+        })
+        .await
+        .unwrap();
+        let state = gw.state;
+        let env = state.db().create_environment("UAT", None).unwrap();
+        let host = sample_host(&env.id);
+        state.db().insert_host(&host).unwrap();
+
+        // Read-only tool: one mcp/tools/call record with tool, summary and resolved target.
+        let params = json!({"name": "host_status", "arguments": {"host": "web-1"}});
+        dispatch_request(&state, "mcp", Some("127.0.0.1"), "tools/call", &params)
+            .await
+            .unwrap();
+        let page = audit_page(&state, "mcp");
+        assert_eq!(page.total, 1, "expected exactly one mcp audit record");
+        let item = &page.items[0];
+        assert_eq!(item.action, "tools/call");
+        assert_eq!(item.category, "mcp");
+        assert_eq!(item.host_name.as_deref(), Some("web-1"));
+        assert_eq!(item.environment_name.as_deref(), Some("UAT"));
+        let detail = item.detail.as_ref().unwrap();
+        assert_eq!(detail["tool"], json!("host_status"));
+        assert_eq!(detail["summary"], json!("host=web-1"));
+
+        // ssh_exec that hits a dangerous-rule (approval flow): only the dedicated
+        // approval record is written, no duplicate generic tools/call record.
+        let params = json!({
+            "name": "ssh_exec",
+            "arguments": {"host": "web-1", "command": "rm -rf /"}
+        });
+        dispatch_request(&state, "mcp", Some("127.0.0.1"), "tools/call", &params)
+            .await
+            .unwrap();
+        assert_eq!(
+            audit_page(&state, "mcp").total,
+            1,
+            "ssh_exec must not add a duplicate mcp tools/call record"
+        );
+        let approvals = audit_page(&state, "approval");
+        assert_eq!(approvals.total, 1);
+        assert_eq!(approvals.items[0].action, "requested");
+        assert_eq!(approvals.items[0].command.as_deref(), Some("rm -rf /"));
+
+        // ssh_exec targeting an unknown host: no ssh.exec record exists, so the
+        // generic record is kept and filled with tool/command/target/summary.
+        let params = json!({
+            "name": "ssh_exec",
+            "arguments": {"host": "ghost-host", "command": "uptime"}
+        });
+        dispatch_request(&state, "mcp", Some("127.0.0.1"), "tools/call", &params)
+            .await
+            .unwrap();
+        let page = audit_page(&state, "mcp");
+        assert_eq!(page.total, 2);
+        let latest = &page.items[0];
+        assert_eq!(latest.host_name.as_deref(), Some("ghost-host"));
+        assert_eq!(latest.command.as_deref(), Some("uptime"));
+        let detail = latest.detail.as_ref().unwrap();
+        assert_eq!(detail["tool"], json!("ssh_exec"));
+        assert!(detail["summary"].as_str().unwrap().contains("uptime"));
+        assert!(detail["summary"].as_str().unwrap().contains("失败"));
+
+        state.shutdown().await;
     }
 }
 

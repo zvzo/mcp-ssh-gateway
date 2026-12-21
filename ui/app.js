@@ -1354,10 +1354,14 @@
       table = '<div class="table-wrap"><table class="data"><thead><tr><th>时间</th><th>类型 / 动作</th><th>对象</th><th>命令 / 详情摘要</th><th>操作者</th><th>状态</th><th>耗时</th></tr></thead><tbody>';
       items.forEach(function (log) {
         const d = log.detail || {};
-        const summary = log.command ? shortText(log.command, 70) : (d.message ? shortText(d.message, 60) : (d.error ? shortText(d.error, 60) : '—'));
+        const toolName = (log.category === 'mcp' && d.tool) ? String(d.tool) : '';
+        const summary = log.command
+          ? shortText(log.command, 70)
+          : (d.summary ? shortText(d.summary, 70) : (d.message ? shortText(d.message, 60) : (d.error ? shortText(d.error, 60) : '—')));
+        const actionSub = actionLabel(log.action) + (toolName ? ' · ' + toolName : '');
         table += '<tr class="clickable" data-key="audit-' + esc(log.id) + '" data-action="audit-detail" data-id="' + esc(log.id) + '">' +
           '<td class="nowrap"><span class="mono-sm">' + esc(fmtTime(log.ts)) + '</span></td>' +
-          '<td><div class="cell-main"><b><span class="level-dot ' + esc(log.level) + '"></span>' + esc(categoryLabel(log.category)) + '</b><span class="cell-sub">' + esc(actionLabel(log.action)) + '</span></div></td>' +
+          '<td><div class="cell-main"><b><span class="level-dot ' + esc(log.level) + '"></span>' + esc(categoryLabel(log.category)) + '</b><span class="cell-sub">' + esc(actionSub) + '</span></div></td>' +
           '<td><span class="cell-sub" style="font-size:12.5px;color:var(--text-2)">' + esc(fmtTarget(log)) + '</span></td>' +
           '<td><div class="cmd-cell" title="' + esc(log.command || summary) + '">' + esc(summary) + '</div></td>' +
           '<td><span class="badge outline">' + esc(log.actor) + '</span></td>' +
@@ -1397,7 +1401,7 @@
         '<div class="detail-badges">' + statusBadge(log.status) + '<span class="badge ' + (log.level === 'error' ? 'danger' : log.level === 'warn' ? 'warn' : 'info') + '">' + esc(log.level === 'warn' ? '警告' : log.level === 'error' ? '错误' : '信息') + '</span><span class="badge outline">' + esc(categoryLabel(log.category)) + '</span><span class="badge outline">' + esc(log.actor) + '</span></div>' +
         '<div class="kv-grid">' +
           '<div class="kv"><span class="k">时间</span><span class="v">' + esc(fmtFull(log.ts)) + '</span></div>' +
-          '<div class="kv"><span class="k">类型 / 动作</span><span class="v">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + '</span></div>' +
+          '<div class="kv"><span class="k">类型 / 动作</span><span class="v">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + ((log.category === 'mcp' && d.tool) ? ' · ' + esc(d.tool) : '') + '</span></div>' +
           '<div class="kv"><span class="k">环境 / 主机</span><span class="v">' + esc(fmtTarget(log)) + '</span></div>' +
           '<div class="kv"><span class="k">操作者</span><span class="v">' + esc(log.actor) + (log.source_ip ? '（' + esc(log.source_ip) + '）' : '') + '</span></div>' +
           '<div class="kv"><span class="k">耗时 / 退出码</span><span class="v">' + esc(fmtDuration(log.duration_ms)) + (log.exit_code !== null && log.exit_code !== undefined ? ' · exit ' + esc(log.exit_code) : '') + '</span></div>' +
@@ -1421,8 +1425,9 @@
         '<span class="term-stat' + (log.exit_code !== 0 && log.exit_code !== null && log.exit_code !== undefined ? ' bad' : '') + '">exit ' + esc(log.exit_code === null || log.exit_code === undefined ? '-' : log.exit_code) + '</span><span class="term-stat">' + esc(fmtDuration(log.duration_ms)) + '</span></div>' +
         '<div class="terminal-body">' + termBody + '</div></div></div>';
     }
-    if (d.message || d.reason) {
-      html += '<div><div class="detail-section-title">说明</div><div class="outcome-note">' + esc(d.message || d.reason) + '</div></div>';
+    if (d.message || d.reason || d.summary) {
+      const noteTitle = (d.message || d.reason) ? '说明' : '操作摘要';
+      html += '<div><div class="detail-section-title">' + noteTitle + '</div><div class="outcome-note">' + esc(d.message || d.reason || d.summary) + '</div></div>';
     }
     html += '<details class="json-details"><summary>完整事件 JSON</summary><pre class="json-block">' + esc(JSON.stringify(log, null, 2)) + '</pre></details>' +
       '</div></aside>';

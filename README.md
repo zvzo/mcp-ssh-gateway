@@ -281,6 +281,8 @@ MCP 客户端随后调用 `get_approval(approval_id=…)` 轮询，直到状态�
 - 分类：`ssh`、`approval`、`policy`、`mcp`、`config`、`auth`、`security`、`system`。
 - 级别：`info` / `warn` / `error`；状态：`success` / `denied` / `error` / `pending` 等。
 - 典型动作：`exec`（含 stdout/stderr 前 2000 字符预览、截断标记、退出码、耗时）、`connect` / `disconnect` / `disconnected` / `keepalive` / `test` / `reconnect`、`host_key`、`tools/call`（包含被拒绝的未授权调用 `mcp.unauthorized`）、`requested` / `approved` / `rejected` / `expired` / `blocked`、`host.*` / `environment.*` / `rule.*` / `settings.updated` / `mcp_token.rotated` / `password.change` / `audit.pruned` / `audit.exported` 等。
+- 一次命令执行只记一条 `ssh / exec`（无论来源是 MCP 的 `ssh_exec` 还是界面 / REST 执行，来源写入 `detail.via`），不会再额外写一条通用的 `mcp / tools/call`，避免同一条命令在列表里出现两次；命中拦截规则时记 `policy / blocked`，需要审批时记 `approval / requested`（批准的后续执行再记一条 `ssh / exec`）。
+- `mcp / tools/call` 仅用于没有专用事件的工具调用（`list_hosts`、`host_status`、`get_approval`、`reconnect_host`、`list_audit_logs` 等读操作或参数错误）：记录 `detail.tool`、`detail.arguments`（敏感字段打码）、`detail.summary`，并解析出目标环境 / 主机，列表直接显示「工具名 + 操作摘要」，如 `tools/call · host_status` → `host=app-1`。
 - 命令字段最大保存 16384 字符，超长截断。
 - 查询：`GET /api/audit?q=&category=&status=&level=&environment_id=&host_id=&since=&limit=&offset=`；MCP 工具 `list_audit_logs`。
 - 导出：`GET /api/audit/export`（同样过滤条件），返回带 BOM 的 UTF-8 CSV。
