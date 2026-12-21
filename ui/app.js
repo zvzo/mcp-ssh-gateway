@@ -3,6 +3,58 @@
   'use strict';
 
   /* ======================================================================
+   * Theme (light / dark, persisted in localStorage)
+   * ==================================================================== */
+
+  const THEME_KEY = 'smg-theme';
+
+  function currentTheme() {
+    return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  }
+
+  function updateThemeButtons() {
+    const dark = currentTheme() === 'dark';
+    document.querySelectorAll('[data-theme-btn="side"]').forEach(function (b) {
+      b.innerHTML = icon(dark ? 'sun' : 'moon', 16) + ' ' + (dark ? '浅色模式' : '深色模式');
+    });
+    document.querySelectorAll('[data-theme-btn="mobile"], [data-theme-btn="fab"]').forEach(function (b) {
+      b.innerHTML = icon(dark ? 'sun' : 'moon', dark ? 20 : 18);
+      b.setAttribute('aria-label', dark ? '切换到浅色模式' : '切换到深色模式');
+      b.setAttribute('title', dark ? '切换到浅色模式' : '切换到深色模式');
+    });
+  }
+
+  function applyTheme(theme, persist) {
+    const dark = theme === 'dark';
+    if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#0b1220' : '#0b1626');
+    if (persist) { try { localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light'); } catch (e) { /* ignore */ } }
+    updateThemeButtons();
+  }
+
+  function toggleTheme() {
+    applyTheme(currentTheme() === 'dark' ? 'light' : 'dark', true);
+  }
+
+  (function initTheme() {
+    let saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (e) { /* ignore */ }
+    const prefersDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    applyTheme((saved === 'dark' || saved === 'light') ? saved : (prefersDark ? 'dark' : 'light'), false);
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onChange = function (ev) {
+        let cur = null;
+        try { cur = localStorage.getItem(THEME_KEY); } catch (e) { /* ignore */ }
+        if (cur !== 'dark' && cur !== 'light') applyTheme(ev.matches ? 'dark' : 'light', false);
+      };
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+    }
+  })();
+
+  /* ======================================================================
    * Constants & helpers
    * ==================================================================== */
 
@@ -42,7 +94,9 @@
     folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
     zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
-    chevron: '<polyline points="9 6 15 12 9 18"/>'
+    chevron: '<polyline points="9 6 15 12 9 18"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>'
   };
 
   function icon(name, size) {
@@ -410,6 +464,7 @@
     state.authenticated = false;
     const app = document.getElementById('app');
     app.innerHTML =
+      '<button class="theme-fab" type="button" data-action="toggle-theme" data-theme-btn="fab" aria-label="切换明暗主题"></button>' +
       '<div class="login">' +
         '<section class="login-hero">' +
           '<div class="login-brand">' + BRAND_MARK + '<div><div class="login-brand-name">SSH MCP Gateway</div><div class="login-brand-sub">Auditable SSH Control Plane</div></div></div>' +
@@ -501,12 +556,13 @@
           '</nav>' +
           '<div class="sidebar-foot">' +
             '<div class="side-status"><span class="status-dot online"></span><div><b>Gateway 运行中</b><span>MCP · 持久 SSH 连接池</span></div></div>' +
+            '<button class="side-theme" type="button" data-action="toggle-theme" data-theme-btn="side">' + icon(currentTheme() === 'dark' ? 'sun' : 'moon', 16) + ' ' + (currentTheme() === 'dark' ? '浅色模式' : '深色模式') + '</button>' +
             '<button class="side-logout" type="button" data-action="logout">' + icon('logout', 16) + ' 退出登录</button>' +
           '</div>' +
         '</aside>' +
         '<div class="nav-backdrop" id="nav-backdrop" data-action="close-nav"></div>' +
         '<div class="main">' +
-          '<header class="mobile-top"><button class="icon-btn" type="button" data-action="toggle-nav" aria-label="打开菜单">' + icon('menu', 20) + '</button><span class="brand-name">SSH MCP Gateway</span><span class="status-dot online"></span></header>' +
+          '<header class="mobile-top"><button class="icon-btn" type="button" data-action="toggle-nav" aria-label="打开菜单">' + icon('menu', 20) + '</button><span class="brand-name">SSH MCP Gateway</span><button class="icon-btn" type="button" data-action="toggle-theme" data-theme-btn="mobile" aria-label="切换明暗主题">' + icon(currentTheme() === 'dark' ? 'sun' : 'moon', 20) + '</button><span class="status-dot online"></span></header>' +
           '<div id="page"></div>' +
         '</div>' +
       '</div>';
@@ -692,6 +748,7 @@
     state.pageRoute = null;
     state.pageRendered = null;
     renderShell();
+    updateThemeButtons();
     startPolling();
     updateActiveNav();
     const hash = location.hash;
@@ -2719,6 +2776,7 @@
     if (el.closest('#modal-root')) return;
 
     switch (action) {
+      case 'toggle-theme': toggleTheme(); break;
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
