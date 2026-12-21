@@ -1,0 +1,2503 @@
+/* SSH MCP Gateway — embedded admin console (vanilla JS, no external dependencies) */
+(function () {
+  'use strict';
+
+  /* ======================================================================
+   * Constants & helpers
+   * ==================================================================== */
+
+  const ICONS = {
+    overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+    hosts: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/>',
+    env: '<path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>',
+    approval: '<path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.7 7.5 9.5 4.4-1.8 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/>',
+    rules: '<path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.7 7.5 9.5 4.4-1.8 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="M12 8v4"/><path d="M12 15.5h.01"/>',
+    audit: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/>',
+    settings: '<line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="10" cy="18" r="2.2"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/>',
+    play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
+    x: '<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>',
+    check: '<polyline points="4 12 9 17 20 6"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    menu: '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>',
+    alert: '<path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+    arrow: '<line x1="4" y1="12" x2="20" y2="12"/><polyline points="14 6 20 12 14 18"/>',
+    key: '<circle cx="7.5" cy="15.5" r="4"/><path d="m10.5 12.5 8-8"/><path d="m15 8 3 3"/><path d="m18 5 2 2"/>',
+    lock: '<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+    activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    shield: '<path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.7 7.5 9.5 4.4-1.8 7.5-5.1 7.5-9.5V6L12 3Z"/>',
+    server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/>',
+    plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/>',
+    filter: '<polygon points="22 3 2 3 10 12.5 10 19 14 21 14 12.5 22 3"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+    zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    chevron: '<polyline points="9 6 15 12 9 18"/>'
+  };
+
+  function icon(name, size) {
+    const s = size || 18;
+    return '<svg class="ico" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';
+  }
+
+  const BRAND_MARK = '<span class="brand-mark"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="2.4" fill="#fff"/><circle cx="17" cy="7" r="2.4" fill="#fff" fill-opacity=".7"/><circle cx="12" cy="17" r="2.4" fill="#fff" fill-opacity=".88"/><path d="M8.8 8.6 10.8 15.2M15.2 8.6 13.2 15.2M9.4 7h5.2" stroke="#fff" stroke-width="1.5" stroke-linecap="round" opacity=".85"/></svg></span>';
+
+  const HOST_STATES = {
+    online: { label: '在线', cls: 'success' },
+    degraded: { label: '保活异常', cls: 'warn' },
+    connecting: { label: '连接中', cls: 'info' },
+    reconnecting: { label: '重连中', cls: 'warn' },
+    offline: { label: '离线', cls: 'danger' },
+    disconnected: { label: '未连接', cls: 'neutral' },
+    disabled: { label: '已停用', cls: 'neutral' }
+  };
+
+  const APPROVAL_STATUS = {
+    pending: { label: '待审批', cls: 'warn' },
+    approving: { label: '执行中', cls: 'info' },
+    approved: { label: '已批准并执行', cls: 'success' },
+    failed: { label: '执行失败', cls: 'danger' },
+    rejected: { label: '已拒绝', cls: 'danger' },
+    expired: { label: '超时自动拒绝', cls: 'neutral' }
+  };
+
+  const CATEGORY_LABELS = { ssh: 'SSH', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
+  const ACTION_LABELS = {
+    exec: '执行命令', connect: '建立连接', disconnect: '断开连接', disconnected: '连接失效', reconnect: '重新连接', keepalive: '保活探测', test: '测试连接', host_key: '主机密钥',
+    'tools/call': 'MCP 工具调用', requested: '发起审批申请', approved: '批准并执行', rejected: '拒绝审批', expired: '超时自动拒绝', blocked: '拦截危险命令',
+    login: '管理员登录', logout: '退出登录', 'password.change': '修改密码', 'password.changed': '修改密码',
+    'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境',
+    'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
+    'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
+    'settings.updated': '更新系统设置', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+  };
+
+  const CATEGORY_ICON = { ssh: 'terminal', approval: 'approval', policy: 'shield', mcp: 'zap', config: 'settings', auth: 'lock', security: 'alert', system: 'info' };
+
+  const state = {
+    authenticated: false,
+    route: 'overview',
+    modalOpen: false,
+    modalOnClose: null,
+    environments: [],
+    hosts: [],
+    overview: null,
+    rules: null,
+    settings: null,
+    approvals: { filter: 'pending', items: [], total: 0, pending_count: 0, limit: 30, offset: 0, loaded: false },
+    lastPendingCount: null,
+    hostFilters: { q: '', env: '', status: '' },
+    auditFilters: { q: '', category: '', status: '', level: '', environment_id: '', since: 'all' },
+    audit: { items: [], total: 0, limit: 25, offset: 0, loaded: false, environments: [] },
+    pendingAuditOpen: null,
+    loading: false,
+    loadError: null,
+    pageRoute: null,
+    pageRendered: null,
+    pageError: null,
+    pollTimer: null,
+    tickTimer: null,
+    expireTimer: null
+  };
+
+  function esc(v) {
+    return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function shortText(s, n) {
+    s = String(s === null || s === undefined ? '' : s);
+    return s.length > n ? s.slice(0, n) + '…' : s;
+  }
+
+  function statusBadge(st) {
+    const map = { success: ['success', '成功'], error: ['danger', '失败'], denied: ['danger', '已拒绝'], pending: ['warn', '待处理'] };
+    const item = map[st] || ['neutral', st || '—'];
+    return '<span class="badge ' + item[0] + '"><span class="dot"></span>' + esc(item[1]) + '</span>';
+  }
+
+  function hostStatusBadge(st) {
+    const item = HOST_STATES[st] || { label: st || '未知', cls: 'neutral' };
+    return '<span class="badge ' + item.cls + '"><span class="dot"></span>' + esc(item.label) + '</span>';
+  }
+
+  function approvalBadge(st) {
+    const item = APPROVAL_STATUS[st] || { label: st || '未知', cls: 'neutral' };
+    return '<span class="badge ' + item.cls + '"><span class="dot"></span>' + esc(item.label) + '</span>';
+  }
+
+  function severityBadge(sev) {
+    const map = { critical: ['danger', '严重'], high: ['warn', '高危'], medium: ['info', '中危'], low: ['neutral', '低危'] };
+    const item = map[sev] || ['neutral', sev || '—'];
+    return '<span class="badge ' + item[0] + '">' + item[1] + '</span>';
+  }
+
+  function actionBadge(action) {
+    return action === 'block' ? '<span class="badge danger">直接阻止</span>' : '<span class="badge purple">人工审批</span>';
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }
+
+  function fmtFull(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }
+
+  function timeAgo(iso) {
+    if (!iso) return '—';
+    const t = new Date(iso).getTime();
+    if (isNaN(t)) return '—';
+    const diff = Math.max(0, Date.now() - t);
+    if (diff < 5000) return '刚刚';
+    if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+    return Math.floor(diff / 86400000) + ' 天前';
+  }
+
+  function fmtDuration(ms) {
+    if (ms === null || ms === undefined) return '—';
+    if (ms < 1000) return ms + ' ms';
+    if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+    const m = Math.floor(ms / 60000);
+    const s = Math.floor((ms % 60000) / 1000);
+    return m + ' 分 ' + s + ' 秒';
+  }
+
+  function fmtUptime(sec) {
+    if (sec === null || sec === undefined) return '—';
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return d + ' 天 ' + h + ' 小时';
+    if (h > 0) return h + ' 小时 ' + m + ' 分钟';
+    return m + ' 分钟';
+  }
+
+  function actionLabel(a) { return ACTION_LABELS[a] || a || '事件'; }
+  function categoryLabel(c) { return CATEGORY_LABELS[c] || c || '—'; }
+  function fmtTarget(log) {
+    const env = log.environment_name || '';
+    const host = log.host_name || '';
+    if (env && host) return env + ' / ' + host;
+    return host || env || '—';
+  }
+
+  function opts(map, selected) {
+    return Object.keys(map).map(function (k) {
+      return '<option value="' + esc(k) + '"' + (String(selected) === String(k) ? ' selected' : '') + '>' + esc(map[k]) + '</option>';
+    }).join('');
+  }
+
+  /* ======================================================================
+   * API wrapper
+   * ==================================================================== */
+
+  class ApiError extends Error {
+    constructor(message, status, code) {
+      super(message);
+      this.status = status || 0;
+      this.code = code || 'error';
+    }
+  }
+
+  async function api(path, options) {
+    const opts = Object.assign({ credentials: 'same-origin', headers: {} }, options || {});
+    opts.headers = Object.assign({}, opts.headers || {});
+    if (opts.body !== undefined && typeof opts.body !== 'string') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    let res;
+    try {
+      res = await fetch('/api' + path, opts);
+    } catch (e) {
+      throw new ApiError('无法连接网关服务，请确认服务正在运行', 0, 'network_error');
+    }
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+    if (res.status === 401 && path !== '/auth/login' && path !== '/auth/me') {
+      state.authenticated = false;
+      stopPolling();
+      renderLogin((data && data.error && data.error.message) || '会话已过期，请重新登录');
+      throw new ApiError((data && data.error && data.error.message) || '未登录或会话已过期', 401, 'unauthorized');
+    }
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）');
+      throw new ApiError(msg, res.status, (data && data.error && data.error.code) || 'error');
+    }
+    return data;
+  }
+
+  /* ======================================================================
+   * Toast / modal / confirm
+   * ==================================================================== */
+
+  function toast(message, type) {
+    const kind = type || 'info';
+    const root = document.getElementById('toast-root');
+    if (!root) return;
+    const el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    const ic = kind === 'success' ? 'check' : kind === 'error' ? 'alert' : kind === 'warning' ? 'alert' : 'info';
+    el.innerHTML = '<span class="toast-icon">' + icon(ic, 16) + '</span><span>' + esc(message) + '</span>';
+    root.appendChild(el);
+    setTimeout(function () {
+      el.classList.add('leaving');
+      setTimeout(function () { el.remove(); }, 230);
+    }, 3800);
+  }
+
+  function setBtnLoading(btn, loading, loadingText) {
+    if (!btn) return;
+    if (loading) {
+      if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="btn-spinner"></span>' + esc(loadingText || '处理中…');
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origHtml) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+    }
+  }
+
+  function iconLoading(btn, loading) {
+    if (!btn) return;
+    btn.classList.toggle('is-loading', !!loading);
+    btn.disabled = !!loading;
+  }
+
+  function showFormError(form, message) {
+    if (!form) return;
+    const el = form.querySelector('.form-error');
+    if (el) {
+      el.innerHTML = icon('alert', 15) + '<span>' + esc(message) + '</span>';
+      el.classList.remove('hidden');
+    } else {
+      toast(message, 'error');
+    }
+  }
+
+  function clearFormError(form) {
+    if (!form) return;
+    const el = form.querySelector('.form-error');
+    if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
+  }
+
+  function openModal(opts) {
+    state.modalOpen = true;
+    state.modalOnClose = null;
+    const root = document.getElementById('modal-root');
+    root.innerHTML =
+      '<div class="modal-backdrop" data-modal-backdrop>' +
+        '<div class="modal ' + (opts.size || '') + '" role="dialog" aria-modal="true" aria-label="' + esc(opts.title || '对话框') + '">' +
+          '<div class="modal-head"><div><h3>' + esc(opts.title || '') + '</h3>' + (opts.subtitle ? '<p>' + esc(opts.subtitle) + '</p>' : '') + '</div>' +
+            '<button class="icon-btn" type="button" data-modal-close aria-label="关闭">' + icon('x', 18) + '</button></div>' +
+          '<div class="modal-body">' + (opts.body || '') + '</div>' +
+          (opts.footer ? '<div class="modal-foot">' + opts.footer + '</div>' : '') +
+        '</div>' +
+      '</div>';
+    document.body.classList.add('modal-open');
+    const backdrop = root.querySelector('[data-modal-backdrop]');
+    backdrop.addEventListener('mousedown', function (e) { if (e.target === e.currentTarget) closeModal(); });
+    root.querySelectorAll('[data-modal-close]').forEach(function (b) { b.addEventListener('click', closeModal); });
+    if (typeof opts.onMount === 'function') opts.onMount(root);
+    const first = root.querySelector('.modal-body input:not([type=hidden]):not([type=checkbox]):not([type=radio]), .modal-body textarea, .modal-body select');
+    if (first && !opts.noAutoFocus) setTimeout(function () { try { first.focus(); } catch (e) { /* ignore */ } }, 40);
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    root.innerHTML = '';
+    state.modalOpen = false;
+    const cb = state.modalOnClose;
+    state.modalOnClose = null;
+    if (!document.getElementById('drawer-root').innerHTML) document.body.classList.remove('modal-open');
+    if (cb) setTimeout(cb, 0);
+  }
+
+  function openConfirm(cfg) {
+    const confirmCls = cfg.danger ? 'btn-danger-solid' : 'btn-primary';
+    const body = '<p class="confirm-text">' + cfg.message + '</p>' + (cfg.body || '') + '<div class="form-error hidden" id="confirm-error"></div>';
+    openModal({
+      title: cfg.title,
+      size: 'modal-sm',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button>' +
+        '<button class="btn ' + confirmCls + '" type="button" id="confirm-dialog-btn">' + esc(cfg.confirmLabel || '确认') + '</button>',
+      onMount: function (root) {
+        const btn = root.querySelector('#confirm-dialog-btn');
+        btn.addEventListener('click', async function () {
+          setBtnLoading(btn, true, '处理中…');
+          try {
+            await cfg.onConfirm();
+            closeModal();
+            if (cfg.refresh) await refreshRoute(true);
+            if (typeof cfg.onDone === 'function') await cfg.onDone();
+          } catch (err) {
+            if (err && err.status === 401) return;
+            setBtnLoading(btn, false);
+            const el = document.getElementById('confirm-error');
+            if (el) {
+              el.innerHTML = icon('alert', 15) + '<span>' + esc(err.message || '操作失败') + '</span>';
+              el.classList.remove('hidden');
+            } else {
+              toast(err.message || '操作失败', 'error');
+            }
+          }
+        });
+      }
+    });
+  }
+
+  /* ======================================================================
+   * Login
+   * ==================================================================== */
+
+  async function checkAuth() {
+    try {
+      const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+      return res.ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function renderLogin(errorMessage) {
+    stopPolling();
+    closeModal();
+    closeDrawer();
+    state.authenticated = false;
+    const app = document.getElementById('app');
+    app.innerHTML =
+      '<div class="login">' +
+        '<section class="login-hero">' +
+          '<div class="login-brand">' + BRAND_MARK + '<div><div class="login-brand-name">SSH MCP Gateway</div><div class="login-brand-sub">Auditable SSH Control Plane</div></div></div>' +
+          '<div>' +
+            '<div class="hero-eyebrow">Multi-Environment · MCP Native</div>' +
+            '<h1 class="hero-title">把所有环境的 SSH，<br/>收进一个<em>可审计</em>的入口。</h1>' +
+            '<p class="hero-text">为 AI Agent 提供受控的远程执行能力：多环境主机池、心跳保活与自动重连、常见及自定义危险指令拦截、人工审批与超时自动拒绝，每一步都有据可查。</p>' +
+            '<div class="hero-points">' +
+              '<div class="hero-point">' + icon('activity', 17) + '<div><b>持久连接 + 保活</b><span>独立心跳探测，连续失败自动重连</span></div></div>' +
+              '<div class="hero-point">' + icon('shield', 17) + '<div><b>危险指令拦截</b><span>内置规则 + 自定义关键字 / 正则</span></div></div>' +
+              '<div class="hero-point">' + icon('approval', 17) + '<div><b>先审批，后执行</b><span>人工确认执行，超时未处理自动拒绝</span></div></div>' +
+              '<div class="hero-point">' + icon('audit', 17) + '<div><b>全链路审计</b><span>命令、结果、审批与配置变更全量落库</span></div></div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="hero-topo">' +
+            '<span class="topo-chip"><i></i>MCP Client</span><span class="topo-arrow">→</span>' +
+            '<span class="topo-chip"><i></i>Gateway /mcp</span><span class="topo-arrow">→</span>' +
+            '<span class="topo-chip"><i></i>prod / web-1</span><span class="topo-arrow">→</span>' +
+            '<span class="topo-chip"><i></i>audit_logs</span>' +
+          '</div>' +
+        '</section>' +
+        '<section class="login-panel">' +
+          '<div class="login-card">' +
+            '<div class="eyebrow">Admin Console</div>' +
+            '<h2>登录管理控制台</h2>' +
+            '<p class="lead">管理主机、拦截规则与审批，查看完整的操作审计记录。</p>' +
+            '<form data-form="login" id="login-form" autocomplete="off" novalidate>' +
+              '<div class="field"><label for="login-password">管理员密码</label>' +
+                '<div class="input-affix">' + icon('lock', 17) + '<input class="input" id="login-password" name="password" type="password" placeholder="输入管理员密码" autocomplete="current-password" /></div>' +
+              '</div>' +
+              '<button class="btn btn-primary btn-block" type="submit"><span class="btn-label">进入控制台</span></button>' +
+              '<div class="login-error' + (errorMessage ? '' : ' hidden') + '" id="login-error">' + (errorMessage ? icon('alert', 16) + '<span>' + esc(errorMessage) + '</span>' : '') + '</div>' +
+            '</form>' +
+            '<div class="login-hint">首次启动时，管理员密码与 MCP 令牌会打印在终端，并保存到数据目录下的 <code>credentials.txt</code>（权限 0600）。登录后可在「设置」中修改密码或轮换令牌。</div>' +
+            '<div class="login-foot">' + icon('shield', 14) + ' <span>会话 Cookie 仅 HttpOnly · 主机凭据加密存储</span></div>' +
+          '</div>' +
+        '</section>' +
+      '</div>';
+    const input = document.getElementById('login-password');
+    if (input) setTimeout(function () { try { input.focus(); } catch (e) { /* ignore */ } }, 50);
+  }
+
+  function showLoginError(message) {
+    const el = document.getElementById('login-error');
+    if (!el) { toast(message, 'error'); return; }
+    el.innerHTML = icon('alert', 16) + '<span>' + esc(message) + '</span>';
+    el.classList.remove('hidden');
+  }
+
+  async function handleLogin(form) {
+    const input = form.querySelector('input[name=password]');
+    const btn = form.querySelector('button[type=submit]');
+    const pw = input ? input.value : '';
+    if (!pw) { showLoginError('请输入管理员密码'); if (input) input.focus(); return; }
+    setBtnLoading(btn, true, '验证中…');
+    try {
+      await api('/auth/login', { method: 'POST', body: { password: pw } });
+      await enterApp();
+    } catch (err) {
+      setBtnLoading(btn, false);
+      showLoginError(err.message || '登录失败');
+      if (input) { input.focus(); input.select(); }
+    }
+  }
+
+  /* ======================================================================
+   * Shell & navigation
+   * ==================================================================== */
+
+  function navLink(route, label, iconName, badgeId) {
+    return '<a class="nav-link" href="#/' + route + '" data-route="' + route + '">' + icon(iconName, 18) + '<span>' + label + '</span>' +
+      (badgeId ? '<span class="nav-badge hidden" id="' + badgeId + '">0</span>' : '') + '</a>';
+  }
+
+  function renderShell() {
+    document.getElementById('app').innerHTML =
+      '<div class="shell">' +
+        '<aside class="sidebar" id="sidebar">' +
+          '<div class="brand">' + BRAND_MARK + '<div><div class="brand-name">SSH MCP Gateway</div><div class="brand-sub">Control Plane</div></div></div>' +
+          '<nav class="nav">' +
+            navLink('overview', '总览', 'overview') +
+            navLink('hosts', '主机', 'hosts') +
+            navLink('environments', '环境', 'env') +
+            '<div class="nav-sep">策略与治理</div>' +
+            navLink('approvals', '审批中心', 'approval', 'nav-approval-badge') +
+            navLink('rules', '拦截规则', 'rules') +
+            navLink('audit', '审计日志', 'audit') +
+            navLink('settings', '设置', 'settings') +
+          '</nav>' +
+          '<div class="sidebar-foot">' +
+            '<div class="side-status"><span class="status-dot online"></span><div><b>Gateway 运行中</b><span>MCP · 持久 SSH 连接池</span></div></div>' +
+            '<button class="side-logout" type="button" data-action="logout">' + icon('logout', 16) + ' 退出登录</button>' +
+          '</div>' +
+        '</aside>' +
+        '<div class="nav-backdrop" id="nav-backdrop" data-action="close-nav"></div>' +
+        '<div class="main">' +
+          '<header class="mobile-top"><button class="icon-btn" type="button" data-action="toggle-nav" aria-label="打开菜单">' + icon('menu', 20) + '</button><span class="brand-name">SSH MCP Gateway</span><span class="status-dot online"></span></header>' +
+          '<div id="page"></div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function updateActiveNav() {
+    document.querySelectorAll('.nav-link[data-route]').forEach(function (a) {
+      a.classList.toggle('active', a.dataset.route === state.route);
+    });
+  }
+
+  function updatePendingBadge(count) {
+    const c = Number(count || 0);
+    const badge = document.getElementById('nav-approval-badge');
+    if (!badge) return;
+    if (c > 0) {
+      badge.textContent = c > 99 ? '99+' : String(c);
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
+
+  function closeMobileNav() {
+    const sb = document.getElementById('sidebar');
+    const bd = document.getElementById('nav-backdrop');
+    if (sb) sb.classList.remove('open');
+    if (bd) bd.classList.remove('show');
+  }
+
+  function parseRoute() {
+    const raw = (location.hash || '#/overview').replace(/^#\/?/, '');
+    const parts = raw.split('?');
+    const route = parts[0] || 'overview';
+    const params = new URLSearchParams(parts[1] || '');
+    const known = ['overview', 'hosts', 'environments', 'approvals', 'rules', 'audit', 'settings'];
+    return { route: known.indexOf(route) >= 0 ? route : 'overview', params: params };
+  }
+
+  function isTyping() {
+    const el = document.activeElement;
+    if (!el || !el.tagName) return false;
+    if (!el.closest || !el.closest('#page')) return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') return ['checkbox', 'radio', 'button', 'submit', 'file'].indexOf((el.type || '').toLowerCase()) < 0;
+    if (tag === 'SELECT') return true;
+    return false;
+  }
+
+  function canAutoRender() {
+    return !state.modalOpen && !isTyping();
+  }
+
+  function loadingHtml() {
+    return '<div class="page-loading"><div class="spinner"></div><span>加载中…</span></div>';
+  }
+
+  function errorHtml(message) {
+    return '<div class="page-error"><div class="empty-ico">' + icon('alert', 26) + '</div><b>加载失败</b><p>' + esc(message) + '</p><button class="btn btn-primary" type="button" data-action="retry-route">' + icon('refresh', 15) + ' 重试</button></div>';
+  }
+
+  /* ======================================================================
+   * DOM morphing — patch the existing DOM in place on refresh
+   * instead of replacing innerHTML, so periodic refreshes don't flicker,
+   * replay entrance animations, jump scroll or drop focus / hover state.
+   * ==================================================================== */
+
+  function morphKey(node) {
+    if (node && node.nodeType === 1) return node.getAttribute('data-key') || null;
+    return null;
+  }
+
+  function syncAttr(oldEl, newEl) {
+    const tag = oldEl.tagName;
+    const attrs = newEl.attributes;
+    for (let i = 0; i < attrs.length; i++) {
+      const name = attrs[i].name;
+      const val = attrs[i].value;
+      if (name === 'data-orig-html') continue;
+      if (name === 'value' && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) {
+        // Do not fight the user while typing; sync only when the field is idle.
+        if (document.activeElement !== oldEl && oldEl.value !== val) oldEl.value = val;
+        continue;
+      }
+      if (oldEl.getAttribute(name) !== val) oldEl.setAttribute(name, val);
+    }
+    for (let i = oldEl.attributes.length - 1; i >= 0; i--) {
+      const name = oldEl.attributes[i].name;
+      if (name === 'data-orig-html') continue;
+      if (tag === 'DETAILS' && name === 'open' && !newEl.hasAttribute('open')) continue;
+      if (!newEl.hasAttribute(name)) oldEl.removeAttribute(name);
+    }
+    if (tag === 'INPUT') {
+      const type = (newEl.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'checkbox' || type === 'radio') {
+        const checked = newEl.hasAttribute('checked');
+        if (oldEl.checked !== checked) oldEl.checked = checked;
+      }
+    } else if (tag === 'SELECT' && document.activeElement !== oldEl && newEl.options.length > 0) {
+      const want = newEl.value;
+      if (oldEl.value !== want && oldEl.options.length > 0) oldEl.value = want;
+    }
+  }
+
+  function morphNode(oldNode, newNode) {
+    if (oldNode.nodeType !== newNode.nodeType) {
+      const repl = document.importNode(newNode, true);
+      oldNode.parentNode.replaceChild(repl, oldNode);
+      return repl;
+    }
+    if (oldNode.nodeType === 3) {
+      // Countdowns are owned by tickCountdowns(); keep their live text.
+      const parent = oldNode.parentNode;
+      if (parent && parent.classList && parent.classList.contains('countdown')) return oldNode;
+      if (oldNode.nodeValue !== newNode.nodeValue) oldNode.nodeValue = newNode.nodeValue;
+      return oldNode;
+    }
+    if (oldNode.nodeType !== 1) return oldNode;
+    if (oldNode.tagName !== newNode.tagName) {
+      const repl = document.importNode(newNode, true);
+      oldNode.parentNode.replaceChild(repl, oldNode);
+      return repl;
+    }
+    syncAttr(oldNode, newNode);
+    morphChildren(oldNode, newNode);
+    return oldNode;
+  }
+
+  function morphChildren(oldParent, newParent) {
+    if (oldParent.nodeType === 1 && oldParent.hasAttribute('data-morph-skip')) return;
+    const newChildren = Array.from(newParent.childNodes);
+    const oldKeyed = new Map();
+    let scan = oldParent.firstChild;
+    while (scan) {
+      const k = morphKey(scan);
+      if (k) oldKeyed.set(k, scan);
+      scan = scan.nextSibling;
+    }
+
+    let cursor = oldParent.firstChild;
+    for (let i = 0; i < newChildren.length; i++) {
+      const newChild = newChildren[i];
+      const key = morphKey(newChild);
+      if (key) {
+        const match = oldKeyed.get(key);
+        if (match) {
+          oldKeyed.delete(key);
+          if (match !== cursor) oldParent.insertBefore(match, cursor);
+          cursor = morphNode(match, newChild).nextSibling;
+          continue;
+        }
+        oldParent.insertBefore(document.importNode(newChild, true), cursor);
+        continue;
+      }
+      if (cursor && !morphKey(cursor)) {
+        cursor = morphNode(cursor, newChild).nextSibling;
+      } else {
+        oldParent.insertBefore(document.importNode(newChild, true), cursor);
+      }
+    }
+    // Anything left after the last placed node is no longer part of the page.
+    while (cursor) {
+      const next = cursor.nextSibling;
+      oldParent.removeChild(cursor);
+      cursor = next;
+    }
+  }
+
+  function morphInto(container, html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    morphChildren(container, tpl.content);
+  }
+
+  /* ======================================================================
+   * Router & data refresh
+   * ==================================================================== */
+
+  async function enterApp() {
+    state.authenticated = true;
+    state.lastPendingCount = null;
+    state.pageRoute = null;
+    state.pageRendered = null;
+    renderShell();
+    startPolling();
+    updateActiveNav();
+    const hash = location.hash;
+    if (!hash || hash === '#' || hash === '#/') {
+      location.hash = '#/overview';
+    } else {
+      await onRouteChange();
+    }
+  }
+
+  async function onRouteChange() {
+    if (!state.authenticated) return;
+    closeModal();
+    closeDrawer();
+    closeMobileNav();
+    const parsed = parseRoute();
+    state.route = parsed.route;
+    if (parsed.route === 'approvals') {
+      const s = parsed.params.get('status');
+      if (s && ['pending', 'all', 'approved', 'failed', 'rejected', 'expired'].indexOf(s) >= 0) state.approvalFilter = s;
+      state.approvals.offset = 0;
+      state.approvals.loaded = false;
+    }
+    await refreshRoute(false);
+  }
+
+  async function refreshRoute(silent) {
+    const route = state.route;
+    if (!state.authenticated) return;
+    if (!silent) {
+      state.loading = true;
+      state.loadError = null;
+      renderPage();
+    }
+    try {
+      if (route === 'overview') {
+        const data = await api('/overview');
+        if (state.route !== route) return;
+        state.overview = data;
+        state.environments = (data.environments || []).map(function (e) { return { id: e.id, name: e.name, description: e.description, host_count: e.host_count, created_at: e.created_at, updated_at: e.updated_at }; });
+        state.lastPendingCount = data.stats.pending_approvals;
+        updatePendingBadge(data.stats.pending_approvals);
+      } else if (route === 'hosts') {
+        const results = await Promise.all([api('/hosts'), api('/environments')]);
+        if (state.route !== route) return;
+        state.hosts = results[0].hosts || [];
+        state.environments = results[1].environments || [];
+      } else if (route === 'environments') {
+        const data = await api('/environments');
+        if (state.route !== route) return;
+        state.environments = data.environments || [];
+      } else if (route === 'rules') {
+        const data = await api('/rules');
+        if (state.route !== route) return;
+        state.rules = data;
+      } else if (route === 'approvals') {
+        await refreshApprovals(silent);
+        return;
+      } else if (route === 'audit') {
+        const envData = await api('/environments');
+        if (state.route !== route) return;
+        state.audit.environments = envData.environments || [];
+        await fetchAudit();
+        if (state.route !== route) return;
+      } else if (route === 'settings') {
+        const data = await api('/settings');
+        if (state.route !== route) return;
+        state.settings = data;
+      }
+      state.loading = false;
+      state.loadError = null;
+      if (silent) {
+        if (canAutoRender()) renderPage();
+      } else {
+        renderPage();
+        if (route === 'audit' && state.pendingAuditOpen) {
+          const id = state.pendingAuditOpen;
+          state.pendingAuditOpen = null;
+          openAuditDrawer(id);
+        }
+      }
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (silent) return;
+      if (state.route !== route) return;
+      state.loading = false;
+      state.loadError = (err && err.message) || '加载失败';
+      renderPage();
+    }
+  }
+
+  function renderPage() {
+    const page = document.getElementById('page');
+    if (!page) return;
+    if (state.loading) {
+      if (state.pageRendered !== 'loading') {
+        page.innerHTML = loadingHtml();
+        state.pageRendered = 'loading';
+        state.pageRoute = state.route;
+      }
+      return;
+    }
+    if (state.loadError) {
+      if (state.pageRendered !== 'error' || state.pageError !== state.loadError) {
+        page.innerHTML = errorHtml(state.loadError);
+        state.pageRendered = 'error';
+        state.pageRoute = state.route;
+        state.pageError = state.loadError;
+      }
+      return;
+    }
+    let html = '';
+    if (state.route === 'overview') html = renderOverview();
+    else if (state.route === 'hosts') html = renderHosts();
+    else if (state.route === 'environments') html = renderEnvironments();
+    else if (state.route === 'approvals') html = renderApprovals();
+    else if (state.route === 'rules') html = renderRules();
+    else if (state.route === 'audit') html = renderAudit();
+    else if (state.route === 'settings') html = renderSettings();
+    if (state.pageRoute === state.route && state.pageRendered === 'content' && page.firstChild) {
+      morphInto(page, html);
+    } else {
+      page.innerHTML = html;
+    }
+    state.pageRoute = state.route;
+    state.pageRendered = 'content';
+    state.pageError = null;
+    updateActiveNav();
+    updatePendingBadge(state.lastPendingCount === null ? (state.approvals.pending_count || 0) : state.lastPendingCount);
+    tickCountdowns();
+  }
+
+  function pageHead(title, subtitle, actionsHtml) {
+    return '<div class="page-head"><div><h1>' + esc(title) + '</h1><p>' + esc(subtitle) + '</p></div><div class="page-actions">' + (actionsHtml || '') + '</div></div>';
+  }
+
+  /* ======================================================================
+   * Overview
+   * ==================================================================== */
+
+  function recentIcon(category) { return CATEGORY_ICON[category] || 'info'; }
+
+  function hostTile(h) {
+    const rt = h.runtime || {};
+    const st = rt.state || 'disconnected';
+    let foot;
+    if (rt.last_error) {
+      foot = '<span class="tile-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 26)) + '</span>';
+    } else if (rt.last_keepalive_at) {
+      foot = '<span>保活 ' + esc(timeAgo(rt.last_keepalive_at)) + '</span>';
+    } else if (st === 'online') {
+      foot = '<span>已连接 · 等待首次保活</span>';
+    } else if (st === 'disabled') {
+      foot = '<span>主机已停用</span>';
+    } else if (st === 'connecting' || st === 'reconnecting') {
+      foot = '<span>正在建立连接…</span>';
+    } else {
+      foot = '<span>尚未连接</span>';
+    }
+    return '<div class="host-tile state-' + esc(st) + '" data-key="host-' + esc(h.id) + '">' +
+      '<div class="host-tile-top"><span class="status-dot ' + esc(st) + '"></span><span class="host-tile-name" title="' + esc(h.name) + '">' + esc(h.name) + '</span>' +
+        '<button class="icon-btn sm" type="button" data-action="host-exec" data-id="' + esc(h.id) + '" title="快速执行命令">' + icon('terminal', 15) + '</button></div>' +
+      '<div class="host-tile-addr" title="' + esc(h.username + '@' + h.host + ':' + h.port) + '">' + esc(h.username) + '@' + esc(h.host) + ':' + esc(h.port) + '</div>' +
+      '<div class="host-tile-meta">' + hostStatusBadge(st) + '<span class="muted">保活 ' + esc(h.keepalive_interval_secs) + 's</span></div>' +
+      '<div class="host-tile-foot">' + foot + '<button class="btn-link" type="button" data-action="host-reconnect" data-id="' + esc(h.id) + '">重连</button></div>' +
+      '</div>';
+  }
+
+  function renderOverview() {
+    if (!state.overview) return loadingHtml();
+    const o = state.overview;
+    const s = o.stats || {};
+    let html = '';
+    if (s.pending_approvals > 0) {
+      const first = (o.pending_approval_items || [])[0];
+      html += '<div class="alert-banner">' +
+        '<div class="alert-ico">' + icon('shield', 20) + '</div>' +
+        '<div class="alert-main"><b>' + s.pending_approvals + ' 条危险命令等待人工审批</b>' +
+          '<span>' + (first ? '最近一条：<code>' + esc(shortText(first.command, 90)) + '</code> · ' + esc((first.environment_name || '') + ' / ' + first.host_name) : '超时未处理将自动拒绝，命令不会执行') + '</span></div>' +
+        '<button class="btn btn-sm" type="button" data-action="goto-approvals">' + icon('arrow', 14) + ' 去审批</button>' +
+        '</div>';
+    }
+    html += pageHead('总览', '统一管理多个环境与主机的 SSH 长连接；危险指令先拦截、人工审批后再执行。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>');
+
+    const onlineSub = s.degraded > 0 ? ('其中 ' + s.degraded + ' 台保活异常，正在观察') : ((s.offline || 0) > 0 ? ((s.offline || 0) + ' 台离线或重连中') : '所有已连接主机心跳正常');
+    html += '<div class="stat-grid">' +
+      '<div class="card stat-card teal"><div class="stat-top"><span class="stat-label">环境 / 主机</span><span class="stat-icon">' + icon('env', 18) + '</span></div><div class="stat-value">' + s.environments + ' <span style="font-size:16px;color:var(--text-3);font-weight:600">/ ' + s.hosts + '</span></div><div class="stat-sub">' + s.environments + ' 个环境 · ' + s.hosts + ' 台主机</div></div>' +
+      '<div class="card stat-card green"><div class="stat-top"><span class="stat-label">在线连接</span><span class="stat-icon">' + icon('activity', 18) + '</span></div><div class="stat-value">' + s.online + '</div><div class="stat-sub">' + esc(onlineSub) + '</div></div>' +
+      '<div class="card stat-card ' + (s.pending_approvals > 0 ? 'amber' : '') + '"><div class="stat-top"><span class="stat-label">待审批</span><span class="stat-icon">' + icon('approval', 18) + '</span></div><div class="stat-value">' + s.pending_approvals + '</div><div class="stat-sub">' + (s.pending_approvals > 0 ? '危险命令等待人工确认后执行' : '暂无待处理审批') + '</div></div>' +
+      '<div class="card stat-card blue"><div class="stat-top"><span class="stat-label">今日执行</span><span class="stat-icon">' + icon('terminal', 18) + '</span></div><div class="stat-value">' + s.execs_today + '</div><div class="stat-sub">今日共 ' + s.events_today + ' 条审计事件</div></div>' +
+      '</div>';
+
+    let matrix = '<div class="card"><div class="card-head"><div><h2>' + icon('server', 17) + ' 主机连接矩阵</h2><p>按环境分组 · 在线状态、保活心跳与最近错误每 4 秒自动刷新</p></div>' +
+      '<span class="legend"><span><span class="status-dot online"></span>在线</span><span><span class="status-dot degraded"></span>异常</span><span><span class="status-dot offline"></span>离线</span><span><span class="status-dot disabled"></span>未连接</span></span></div>';
+    if (!o.environments || o.environments.length === 0) {
+      matrix += '<div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>先创建环境（如 prod、staging），再把 SSH 主机添加进去。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div>';
+    } else {
+      matrix += o.environments.map(function (env) {
+        const tiles = (env.hosts || []).length
+          ? '<div class="host-tiles">' + env.hosts.map(hostTile).join('') + '</div>'
+          : '<div class="mini-empty">该环境还没有主机，<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">添加第一台主机</button></div>';
+        return '<div class="env-block" data-key="env-' + esc(env.id) + '"><div class="env-head"><div><div class="env-title"><h3>' + esc(env.name) + '</h3><span class="env-count">' + (env.hosts || []).length + ' 台主机</span>' + (env.description ? '<span class="env-desc">' + esc(env.description) + '</span>' : '') + '</div></div>' +
+          '<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">' + icon('plus', 13) + ' 添加主机</button></div>' + tiles + '</div>';
+      }).join('');
+    }
+    matrix += '</div>';
+
+    const recent = (o.recent_audits || []).length
+      ? o.recent_audits.map(function (log) {
+          const sub = fmtTarget(log) + (log.command ? ' · ' + shortText(log.command, 46) : '');
+          return '<button class="recent-item" type="button" data-key="audit-' + esc(log.id) + '" data-action="open-audit" data-id="' + esc(log.id) + '">' +
+            '<span class="recent-ico ' + esc(log.status) + '">' + icon(recentIcon(log.category), 15) + '</span>' +
+            '<span class="recent-main"><span class="recent-title">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + '</span><span class="recent-sub">' + esc(sub) + '</span></span>' +
+            '<span class="recent-time">' + esc(timeAgo(log.ts)) + '</span></button>';
+        }).join('')
+      : '<div class="mini-empty">暂无审计记录</div>';
+    const recentCard = '<div class="card"><div class="card-head"><div><h2>' + icon('audit', 17) + ' 最近审计</h2><p>最新的命令执行、审批与策略事件</p></div><a class="btn-link" href="#/audit">查看全部 ' + icon('arrow', 13) + '</a></div><div class="recent-list">' + recent + '</div></div>';
+
+    const origin = location.origin;
+    const mcpUrl = origin + '/mcp';
+    const runCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' 运行信息</h2><p>MCP 接入与治理策略</p></div></div><div class="run-info">' +
+      '<div><div class="field-label" style="margin-bottom:6px">MCP 端点（Streamable HTTP）</div><div class="endpoint-box"><code>' + esc(mcpUrl) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(mcpUrl) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
+      '<div class="run-row"><span class="k">保活策略</span><span class="v">独立心跳 + 指数退避重连</span></div>' +
+      '<div class="run-row"><span class="k">危险指令</span><span class="v">内置规则 + 自定义规则</span></div>' +
+      '<div class="run-row"><span class="k">审批模式</span><span class="v">人工批准后执行 / 超时自动拒绝</span></div>' +
+      '<div class="run-row"><span class="k">审计日志</span><span class="v">全量落库 · 支持 CSV 导出</span></div>' +
+      '</div></div>';
+
+    html += '<div class="overview-grid"><div class="stack">' + matrix + '</div><div class="stack">' + recentCard + runCard + '</div></div>';
+    return html;
+  }
+
+  /* ======================================================================
+   * Hosts
+   * ==================================================================== */
+
+  const HOST_STATUS_FILTERS = { all: '全部状态', online: '在线（含异常）', degraded: '保活异常', offline: '离线 / 重连中', connecting: '连接中', disconnected: '未连接', disabled: '已停用' };
+
+  function filteredHosts() {
+    const f = state.hostFilters;
+    const q = f.q.trim().toLowerCase();
+    const statusSets = {
+      online: ['online', 'degraded'], degraded: ['degraded'], offline: ['offline', 'reconnecting'],
+      connecting: ['connecting'], disconnected: ['disconnected'], disabled: ['disabled']
+    };
+    const envName = {};
+    (state.environments || []).forEach(function (e) { envName[e.id] = e.name; });
+    return (state.hosts || []).filter(function (h) {
+      if (f.env && h.environment_id !== f.env) return false;
+      if (f.status && f.status !== 'all') {
+        const set = statusSets[f.status] || [f.status];
+        if (set.indexOf((h.runtime && h.runtime.state) || 'disconnected') < 0) return false;
+      }
+      if (q) {
+        const hay = [h.name, h.host, h.username, h.environment_name, h.description || '', envName[h.environment_id] || ''].join(' ').toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderHostsTable() {
+    const rows = filteredHosts();
+    let html = '<div class="audit-summary"><span class="count">共 ' + (state.hosts || []).length + ' 台主机' + (rows.length !== (state.hosts || []).length ? '，筛选出 ' + rows.length + ' 台' : '') + '</span><span class="spacer"></span><span class="hint">数据每 4 秒自动刷新</span></div>';
+    if (rows.length === 0) {
+      if ((state.hosts || []).length === 0) {
+        return html + '<div class="empty"><div class="empty-ico">' + icon('server', 24) + '</div><b>还没有 SSH 主机</b><p>添加第一台主机后，网关会加密保存凭据，并按保活策略自动建立连接。</p>' +
+          ((state.environments || []).length ? '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>' : '<button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 先创建环境</button>') + '</div>';
+      }
+      return html + '<div class="empty"><div class="empty-ico">' + icon('search', 24) + '</div><b>没有符合筛选条件的主机</b><p>试试调整搜索关键字、环境或状态筛选。</p><button class="btn btn-sm" type="button" data-action="clear-host-filters">清除筛选</button></div>';
+    }
+    html += '<div class="table-wrap"><table class="data"><thead><tr><th>主机</th><th>地址</th><th>认证</th><th>连接状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>';
+    rows.forEach(function (h) {
+      const rt = h.runtime || {};
+      const st = rt.state || 'disconnected';
+      const active = ['online', 'degraded', 'connecting', 'reconnecting'].indexOf(st) >= 0;
+      const statusLine = rt.last_error
+        ? '<span class="status-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 42)) + '</span>'
+        : (rt.last_keepalive_at ? '<span class="cell-sub">上次保活 ' + esc(timeAgo(rt.last_keepalive_at)) + '</span>' : '<span class="cell-sub">' + (st === 'online' ? '已连接，等待首次保活' : '—') + '</span>');
+      html += '<tr data-key="host-' + esc(h.id) + '">' +
+        '<td><div class="cell-main"><b>' + esc(h.name) + '</b><div class="cell-sub"><span class="env-pill">' + esc(h.environment_name) + '</span>' + (h.description ? ' ' + esc(shortText(h.description, 30)) : '') + '</div></div></td>' +
+        '<td><div class="cell-main"><span class="mono-sm">' + esc(h.username) + '@' + esc(h.host) + ':' + esc(h.port) + '</span>' + (rt.active_sessions > 0 ? '<span class="cell-sub">' + rt.active_sessions + ' 个会话执行中</span>' : '') + '</div></td>' +
+        '<td>' + (h.auth_type === 'private_key' ? '<span class="badge outline">' + icon('key', 12) + ' 私钥</span>' : '<span class="badge outline">' + icon('lock', 12) + ' 密码</span>') + '</td>' +
+        '<td><div class="status-cell">' + hostStatusBadge(st) + statusLine + '</div></td>' +
+        '<td><div class="cell-main"><span class="mono-sm">每 ' + esc(h.keepalive_interval_secs) + 's · 阈值 ' + esc(h.keepalive_max_missed) + '</span><span class="cell-sub">' + (h.enabled ? (h.auto_connect ? '自动连接' : '按需连接') : '已停用') + (rt.reconnect_attempts > 0 ? ' · 重连尝试 ' + rt.reconnect_attempts : '') + '</span></div></td>' +
+        '<td><div class="row-actions">' +
+          '<button class="icon-btn sm" type="button" data-action="host-exec" data-id="' + esc(h.id) + '" title="快速执行命令">' + icon('terminal', 15) + '</button>' +
+          '<button class="icon-btn sm" type="button" data-action="host-test" data-id="' + esc(h.id) + '" title="测试连接（使用临时连接，不影响连接池）">' + icon('zap', 15) + '</button>' +
+          '<button class="icon-btn sm" type="button" data-action="host-reconnect" data-id="' + esc(h.id) + '" title="重连">' + icon('refresh', 15) + '</button>' +
+          (active
+            ? '<button class="icon-btn sm" type="button" data-action="host-disconnect" data-id="' + esc(h.id) + '" title="断开连接">' + icon('plug', 15) + '</button>'
+            : '<button class="icon-btn sm" type="button" data-action="host-connect" data-id="' + esc(h.id) + '" title="建立连接">' + icon('play', 15) + '</button>') +
+          '<button class="icon-btn sm" type="button" data-action="edit-host" data-id="' + esc(h.id) + '" title="编辑配置">' + icon('edit', 15) + '</button>' +
+          '<button class="icon-btn sm danger" type="button" data-action="delete-host" data-id="' + esc(h.id) + '" title="删除主机">' + icon('trash', 15) + '</button>' +
+        '</div></td></tr>';
+    });
+    html += '</tbody></table></div>';
+    return html;
+  }
+
+  function renderHosts() {
+    const envs = state.environments || [];
+    const f = state.hostFilters;
+    const envOptions = '<option value="">全部环境</option>' + envs.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (f.env === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
+    }).join('');
+    const head = pageHead('主机', '管理各环境中的 SSH 目标；每台主机由独立连接池维持保活心跳，连续失败后自动重连。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>');
+    return head + '<div class="card">' +
+      '<div class="filters-bar">' +
+        '<div class="search-wrap">' + icon('search', 16) + '<input class="input" id="host-search" placeholder="搜索主机名、地址、用户、环境…" value="' + esc(f.q) + '" autocomplete="off" /></div>' +
+        '<select class="input" id="host-filter-env" aria-label="按环境筛选">' + envOptions + '</select>' +
+        '<select class="input" id="host-filter-status" aria-label="按状态筛选">' + opts(HOST_STATUS_FILTERS, f.status || 'all') + '</select>' +
+        '<span class="spacer"></span>' +
+      '</div>' +
+      '<div id="hosts-table-container">' + renderHostsTable() + '</div>' +
+      '</div>';
+  }
+
+  function updateHostsTableOnly() {
+    const c = document.getElementById('hosts-table-container');
+    if (c) morphInto(c, renderHostsTable());
+  }
+
+  /* ======================================================================
+   * Environments
+   * ==================================================================== */
+
+  function renderEnvironments() {
+    const envs = state.environments || [];
+    const head = pageHead('环境', '用环境对主机分组（如生产、预发、客户环境）；host 在不同环境可重名，调用时用 environment 区分。',
+      '<button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button>');
+    if (envs.length === 0) {
+      return head + '<div class="card"><div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>创建第一个环境，然后就可以在其中添加 SSH 主机。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div></div>';
+    }
+    const cards = envs.map(function (env) {
+      const names = {};
+      return '<div class="card env-card" data-key="env-' + esc(env.id) + '">' +
+        '<div class="env-card-top"><span class="stat-icon" style="--stat-tint:var(--accent-soft);--stat-color:var(--accent-2)">' + icon('env', 18) + '</span>' +
+          '<div><h3>' + esc(env.name) + '</h3><div class="cell-sub">创建于 ' + esc(fmtTime(env.created_at)) + '</div></div></div>' +
+        '<p class="env-card-desc">' + (env.description ? esc(env.description) : '<span class="muted">暂无描述</span>') + '</p>' +
+        '<div class="env-card-foot"><span class="env-count">' + esc(env.host_count) + ' 台主机</span>' +
+          '<div class="row-actions">' +
+            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '">查看主机 ' + icon('arrow', 13) + '</button>' +
+            '<button class="icon-btn sm" type="button" data-action="edit-env" data-id="' + esc(env.id) + '" title="编辑环境">' + icon('edit', 15) + '</button>' +
+            '<button class="icon-btn sm danger" type="button" data-action="delete-env" data-id="' + esc(env.id) + '" title="删除环境">' + icon('trash', 15) + '</button>' +
+          '</div></div></div>';
+    }).join('');
+    return head + '<div class="env-cards-grid">' + cards + '</div>';
+  }
+
+  /* ======================================================================
+   * Rules
+   * ==================================================================== */
+
+  function matchLines(matches) {
+    return (matches || []).map(function (m) {
+      return '<div class="match-line"><div class="match-line-head"><span>' + esc(m.rule_name) + '</span>' + severityBadge(m.severity) + actionBadge(m.action) +
+        '<span class="badge outline">' + (m.builtin ? '内置' : '自定义') + '</span><span class="muted mono" style="font-size:11px">' + esc(m.rule_id) + '</span></div>' +
+        '<div class="match-snippet">' + esc(m.matched_text) + '</div></div>';
+    }).join('');
+  }
+
+  function renderRuleTestResult(res) {
+    const cls = res.blocked ? 'danger' : (res.requires_approval ? 'warn' : 'ok');
+    const title = res.blocked ? '将被直接阻止（不会执行，也不能通过审批绕过）' : (res.requires_approval ? '将进入人工审批（不会立即执行；人工批准后自动执行，超时自动拒绝）' : '未命中任何危险指令规则，将直接执行');
+    const iconName = res.blocked ? 'shield' : (res.requires_approval ? 'approval' : 'check');
+    const body = res.matched
+      ? matchLines(res.matches)
+      : '<div class="hint" style="padding:8px 0 2px">该命令不会触发当前启用的任何规则。检测只做规则评估，不会真正执行命令。</div>';
+    return '<div class="test-result ' + cls + '"><div class="test-result-head">' + icon(iconName, 17) + ' ' + esc(title) + '</div><div class="test-result-body">' + body + '</div></div>';
+  }
+
+  function renderBuiltinRule(r) {
+    return '<div class="rule-item' + (r.enabled ? '' : ' disabled') + '" data-key="rule-' + esc(r.id) + '">' +
+      '<div class="rule-main"><div class="rule-title-row"><b>' + esc(r.name) + '</b>' + severityBadge(r.severity) + actionBadge(r.action) + '<span class="badge outline">' + esc(r.category) + '</span></div>' +
+        '<div class="rule-desc">' + esc(r.description) + '</div>' +
+        '<details class="rule-pattern"><summary>查看匹配模式（正则）</summary><code class="pattern-code">' + esc(r.pattern) + '</code></details></div>' +
+      '<div class="rule-controls"><label class="switch" title="' + (r.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-builtin-rule" data-id="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + ' /><span class="track"></span></label></div>' +
+      '</div>';
+  }
+
+  function renderCustomRule(r) {
+    const typeLabel = r.match_type === 'regex' ? '正则' : '关键字';
+    return '<div class="rule-item' + (r.enabled ? '' : ' disabled') + '" data-key="rule-' + esc(r.id) + '">' +
+      '<div class="rule-main"><div class="rule-title-row"><b>' + esc(r.name) + '</b>' + severityBadge(r.severity) + actionBadge(r.action) + '<span class="badge outline">' + typeLabel + '</span>' + (r.enabled ? '' : '<span class="badge neutral">已停用</span>') + '</div>' +
+        (r.description ? '<div class="rule-desc">' + esc(r.description) + '</div>' : '') +
+        '<div class="rule-custom-pattern">' + esc(r.pattern) + '</div></div>' +
+      '<div class="rule-controls">' +
+        '<label class="switch" title="' + (r.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-custom-rule" data-id="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + ' /><span class="track"></span></label>' +
+        '<button class="icon-btn sm" type="button" data-action="edit-rule" data-id="' + esc(r.id) + '" title="编辑规则">' + icon('edit', 15) + '</button>' +
+        '<button class="icon-btn sm danger" type="button" data-action="delete-rule" data-id="' + esc(r.id) + '" title="删除规则">' + icon('trash', 15) + '</button>' +
+      '</div></div>';
+  }
+
+  function renderRules() {
+    const cat = state.rules;
+    if (!cat) return loadingHtml();
+    const builtin = cat.builtin || [];
+    const custom = cat.custom || [];
+    const enabledBuiltin = builtin.filter(function (r) { return r.enabled; }).length;
+    const head = pageHead('拦截规则', '常见危险指令内置拦截 + 自定义关键字 / 正则规则。命中规则后不会直接执行：按动作进入人工审批或直接阻止。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
+    return head + '<div class="stack">' +
+      '<div class="card"><div class="card-head"><div><h2>' + icon('search', 17) + ' 命令检测</h2><p>输入一条命令，立即查看会命中哪些规则（只做评估，不会执行）。</p></div></div>' +
+        '<div class="card-body"><form data-form="rule-test-form" id="rule-test-form" class="input-group">' +
+          '<input class="input mono" id="rule-test-input" name="command" placeholder="例如：rm -rf / 或 systemctl restart payment-api" autocomplete="off" spellcheck="false" />' +
+          '<button class="btn btn-dark" type="submit">' + icon('zap', 15) + ' 检测</button></form>' +
+          '<div id="rule-test-result" data-morph-skip></div></div></div>' +
+
+      '<div class="card"><div class="card-head"><div><h2>' + icon('shield', 17) + ' 内置危险指令规则 <span class="badge neutral">' + enabledBuiltin + ' / ' + builtin.length + ' 启用</span></h2>' +
+        '<p>覆盖递归删除系统目录、格式化磁盘、写块设备、关机重启、Fork 炸弹、下载即执行、权限 / 账号 / 防火墙 / 日志篡改等常见高危操作。默认全部启用且动作均为「人工审批」，可按需停用。</p></div></div>' +
+        '<div>' + builtin.map(renderBuiltinRule).join('') + '</div></div>' +
+
+      '<div class="card"><div class="card-head"><div><h2>' + icon('edit', 17) + ' 自定义规则 <span class="badge neutral">' + custom.length + ' 条</span></h2>' +
+        '<p>按业务补充黑名单：关键字不区分大小写，多行表示任意一行命中即触发；正则支持 Rust regex 语法（不区分大小写，保存前自动校验）。</p></div>' +
+        '<button class="btn btn-primary btn-sm" type="button" data-action="open-add-rule">' + icon('plus', 14) + ' 新增规则</button></div>' +
+        (custom.length ? '<div>' + custom.map(renderCustomRule).join('') + '</div>' : '<div class="mini-empty">还没有自定义规则。点击「新增规则」补充你的业务黑名单，例如禁止操作核心库或重启支付服务。</div>') +
+        '</div>' +
+      '</div>';
+  }
+
+  /* ======================================================================
+   * Approvals
+   * ==================================================================== */
+
+  function renderExecTerminal(outcome, barTitle) {
+    const o = outcome || {};
+    const exitText = o.exit_code === null || o.exit_code === undefined ? (o.timed_out ? 'timeout' : 'null') : String(o.exit_code);
+    const bad = o.timed_out || o.exit_code !== 0;
+    let body = '';
+    if (o.stdout) {
+      body += '<div class="terminal-label">stdout' + (o.stdout_truncated ? ' · 已截断' : '') + '</div><pre class="term-stdout">' + esc(o.stdout) + '</pre>';
+      if (o.stdout_truncated) body += '<div class="term-trunc">输出超过上限，超出部分已丢弃（可调整 max_output_bytes）。</div>';
+    }
+    if (o.stderr) {
+      body += '<div class="terminal-label err">stderr' + (o.stderr_truncated ? ' · 已截断' : '') + '</div><pre class="term-stderr">' + esc(o.stderr) + '</pre>';
+      if (o.stderr_truncated) body += '<div class="term-trunc">stderr 超过上限，超出部分已丢弃。</div>';
+    }
+    if (!o.stdout && !o.stderr) body += '<pre class="term-empty">（命令没有产生输出）</pre>';
+    if (o.timed_out) body += '<div class="term-note">命令执行超时，已尝试向远程进程发送 SIGINT 并关闭会话。</div>';
+    if (o.signal) body += '<div class="term-note bad">远程进程被信号终止：' + esc(o.signal) + '</div>';
+    return '<div class="terminal"><div class="terminal-bar"><span class="terminal-dots"><i></i><i></i><i></i></span><span>' + esc(barTitle || 'exec') + '</span><span class="spacer"></span>' +
+      '<span class="term-stat' + (bad ? ' bad' : '') + '">exit ' + esc(exitText) + '</span><span class="term-stat">' + esc(fmtDuration(o.duration_ms)) + '</span></div>' +
+      '<div class="terminal-body">' + body + '</div></div>';
+  }
+
+  function renderApprovalOutcome(v) {
+    const result = v.result;
+    let html = '<div class="approval-outcome">';
+    const decider = v.decided_by === 'system' ? '系统（自动拒绝）' : (v.decided_by || '—');
+    html += '<div class="outcome-line">' + approvalBadge(v.status) + '<span>处理人 <b>' + esc(decider) + '</b></span><span>·</span><span>' + esc(fmtFull(v.decided_at || v.expires_at)) + '</span>' +
+      (v.status === 'pending' ? '' : '<span>·</span><span>' + (v.status === 'expired' ? '截止时间前未处理' : '处理完成') + '</span>') + '</div>';
+    if (v.status === 'approved' && result) {
+      html += renderExecTerminal(result, 'approved / ' + fmtTarget(v));
+    }
+    if (v.status === 'failed') {
+      html += '<div class="outcome-error">' + icon('alert', 15) + ' 已批准，但命令执行失败：' + esc(v.error || '未知错误') + '</div>';
+    }
+    if (v.status === 'rejected') {
+      html += '<div class="outcome-note"><b>拒绝原因 / 备注：</b>' + esc(v.decision_note || '（未填写）') + '</div>';
+    }
+    if (v.status === 'expired') {
+      html += '<div class="outcome-note">该申请在 ' + esc(fmtFull(v.expires_at)) + ' 前未获人工处理，系统已<b>自动拒绝</b>，命令从未执行。</div>';
+    }
+    if (v.decision_note && v.status !== 'rejected') {
+      html += '<div class="outcome-note"><b>审批备注：</b>' + esc(v.decision_note) + '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderApprovalCard(v) {
+    const pending = v.status === 'pending';
+    const envName = v.environment_name || '';
+    const hostLabel = (envName ? envName + ' / ' : '') + v.host_name;
+    let html = '<article class="approval-card ' + esc(v.status) + '" data-key="approval-' + esc(v.id) + '">' +
+      '<div class="approval-head"><div class="approval-head-left">' + approvalBadge(v.status) +
+        '<span class="approval-id">#' + esc(v.id.slice(0, 8)) + '</span><span class="hint">请求方：<b style="color:var(--text-2)">' + esc(v.requester) + '</b>' + (v.source_ip ? ' · ' + esc(v.source_ip) : '') + '</span></div>';
+    if (pending) {
+      html += '<div class="approval-timer">' + icon('clock', 14) + '<span class="countdown" data-expires="' + esc(v.expires_at) + '">--:--</span><span>后自动拒绝</span></div>';
+    } else {
+      html += '<div class="hint">' + esc(fmtFull(v.decided_at || v.created_at)) + '</div>';
+    }
+    html += '</div>' +
+      '<div class="approval-target">' + icon('server', 15) + '<b>' + esc(hostLabel) + '</b><span class="muted">· 申请于 ' + esc(fmtFull(v.created_at)) + '</span><span class="muted">· 截止 ' + esc(fmtFull(v.expires_at)) + '</span></div>' +
+      '<pre class="cmd-block"><span class="prompt">$</span>' + esc(v.command) + '</pre>';
+    if (v.justification) {
+      html += '<div class="justification"><b>申请说明</b>' + esc(v.justification) + '</div>';
+    }
+    html += '<div class="approval-meta">' +
+      '<div class="meta-item"><span class="k">命中规则（' + (v.matches || []).length + '）</span><span class="v">' + (v.matches || []).map(function (m) { return '<span class="badge ' + (m.action === 'block' ? 'danger' : 'purple') + '" style="margin:2px 4px 2px 0">' + esc(m.rule_name) + '</span>'; }).join('') + '</span></div>' +
+      '<div class="meta-item"><span class="k">命令超时 / 输出上限</span><span class="v mono">' + esc(v.timeout_secs) + 's · ' + esc(Math.round((v.max_output_bytes || 0) / 1024)) + ' KB</span></div>' +
+      '</div>';
+    if ((v.matches || []).length) {
+      html += '<div class="approval-meta" style="margin-top:8px">' + (v.matches || []).map(function (m) {
+        return '<div class="meta-item"><span class="k">' + esc(m.rule_name) + ' · 命中片段</span><span class="v mono" style="font-size:11.5px">' + esc(shortText(m.matched_text, 160)) + '</span></div>';
+      }).join('') + '</div>';
+    }
+    if (pending) {
+      html += '<div class="approval-actions">' +
+        '<button class="btn btn-approve" type="button" data-action="approval-approve" data-id="' + esc(v.id) + '">' + icon('check', 15) + ' 批准并执行</button>' +
+        '<button class="btn btn-danger" type="button" data-action="approval-reject" data-id="' + esc(v.id) + '">' + icon('x', 15) + ' 拒绝</button>' +
+        '<span class="hint">批准后网关将立即在原主机执行上面的完整命令；超时未处理会自动拒绝，命令不会执行。</span></div>';
+    } else {
+      html += renderApprovalOutcome(v);
+    }
+    html += '</article>';
+    return html;
+  }
+
+  function renderApprovals() {
+    const a = state.approvals;
+    const filter = a.filter || 'pending';
+    const tabs = [
+      ['pending', '待审批', true], ['all', '全部', false], ['approved', '已批准并执行', false],
+      ['rejected', '已拒绝', false], ['expired', '超时自动拒绝', false], ['failed', '执行失败', false]
+    ];
+    const head = pageHead('审批中心', '命中「人工审批」规则的危险命令会停在这里，等待你确认后由网关执行；超时未处理自动拒绝。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="approval-refresh">' + icon('refresh', 15) + ' 刷新</button>');
+    const tabsHtml = '<div class="tabs">' + tabs.map(function (t) {
+      return '<button class="tab' + (filter === t[0] ? ' active' : '') + '" type="button" data-action="approval-filter" data-filter="' + t[0] + '">' + t[1] +
+        (t[2] && a.pending_count > 0 ? '<span class="tab-count">' + a.pending_count + '</span>' : '') + '</button>';
+    }).join('') + '</div>';
+    const hint = '<div class="flow-hint">' + icon('shield', 15) + '<span><b>拦截</b> 命中危险指令规则，不直接执行</span><span class="flow-sep">→</span><span><b>人工确认</b> 批准后由网关立即执行原命令，或直接拒绝</span><span class="flow-sep">→</span><span><b>超时自动拒绝</b> 截止时间前未处理，系统自动拒绝且命令不执行</span></div>';
+    let body;
+    if (!a.items || a.items.length === 0) {
+      if (filter === 'pending') {
+        body = '<div class="card"><div class="empty"><div class="empty-ico" style="background:var(--green-soft);color:var(--green)">' + icon('approval', 24) + '</div><b>当前没有待审批的危险命令</b><p>当 MCP 客户端或管理界面的命令命中「人工审批」规则时，会在这里生成审批单并显示提醒。</p></div></div>';
+      } else {
+        body = '<div class="card"><div class="empty"><div class="empty-ico">' + icon('audit', 24) + '</div><b>没有符合条件的审批记录</b><p>切换上方筛选查看其他状态的审批单。</p></div></div>';
+      }
+    } else {
+      body = '<div class="approval-list">' + a.items.map(renderApprovalCard).join('') + '</div>';
+    }
+    return head + tabsHtml + hint + body;
+  }
+
+  async function refreshApprovals(silent) {
+    const filter = state.approvalFilter || 'pending';
+    if (!silent && !state.approvals.loaded) {
+      state.loading = true;
+      state.loadError = null;
+      renderPage();
+    }
+    try {
+      const params = new URLSearchParams();
+      if (filter !== 'all') params.set('status', filter);
+      params.set('limit', '30');
+      params.set('offset', String(state.approvals.offset || 0));
+      const data = await api('/approvals?' + params.toString());
+      if (state.route !== 'approvals') return;
+      const prevFilter = state.approvals.filter;
+      const prevIds = {};
+      (state.approvals.items || []).forEach(function (x) { prevIds[x.id] = x.status; });
+      const prevCount = state.lastPendingCount;
+      const changedSignature = function (items) { return (items || []).map(function (x) { return x.id + ':' + x.status; }).join('|'); };
+      const changed = prevFilter !== filter || changedSignature(state.approvals.items) !== changedSignature(data.items) || (state.approvals.pending_count !== data.pending_count);
+      let newPending = null;
+      if (prevFilter === 'pending' && filter === 'pending') {
+        for (let i = 0; i < data.items.length; i++) {
+          if (!prevIds[data.items[i].id] && state.approvals.loaded) { newPending = data.items[i]; break; }
+        }
+      }
+      if (!newPending && prevCount !== null && data.pending_count > prevCount) newPending = { command: '有新的危险命令等待审批（共 ' + data.pending_count + ' 条）' };
+      state.approvals = { filter: filter, items: data.items || [], total: data.total || 0, pending_count: data.pending_count || 0, limit: data.limit || 30, offset: data.offset || 0, loaded: true };
+      state.lastPendingCount = state.approvals.pending_count;
+      updatePendingBadge(state.approvals.pending_count);
+      if (newPending) toast('有新的危险命令等待审批：' + shortText(newPending.command || '', 60), 'warning');
+      state.loading = false;
+      state.loadError = null;
+      if (!silent || (changed && canAutoRender())) renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (!silent) {
+        state.loading = false;
+        state.loadError = (err && err.message) || '加载审批列表失败';
+        renderPage();
+      }
+    }
+  }
+
+  function tickCountdowns() {
+    let overdue = false;
+    document.querySelectorAll('.countdown[data-expires]').forEach(function (el) {
+      const left = new Date(el.dataset.expires).getTime() - Date.now();
+      if (isNaN(left)) return;
+      if (left <= 0) {
+        el.textContent = '已超时';
+        el.classList.add('overdue');
+        overdue = true;
+      } else {
+        const s = Math.floor(left / 1000);
+        const m = Math.floor(s / 60);
+        el.textContent = String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+      }
+    });
+    if (overdue && state.route === 'approvals' && state.authenticated && !state.expireTimer && !state.modalOpen) {
+      state.expireTimer = setTimeout(async function () {
+        state.expireTimer = null;
+        if (state.route === 'approvals' && state.authenticated && !state.modalOpen) await refreshApprovals(true);
+      }, 900);
+    }
+  }
+
+  /* ======================================================================
+   * Audit page & drawer
+   * ==================================================================== */
+
+  function buildAuditQuery(includePaging) {
+    const f = state.auditFilters;
+    const p = new URLSearchParams();
+    if (f.q && f.q.trim()) p.set('q', f.q.trim());
+    ['category', 'status', 'level', 'environment_id'].forEach(function (k) { if (f[k]) p.set(k, f[k]); });
+    const sinceMap = { '1h': 3600000, '24h': 86400000, '7d': 7 * 86400000, '30d': 30 * 86400000 };
+    if (f.since && f.since !== 'all' && sinceMap[f.since]) p.set('since', new Date(Date.now() - sinceMap[f.since]).toISOString());
+    if (includePaging) { p.set('limit', String(state.audit.limit)); p.set('offset', String(state.audit.offset)); }
+    return p;
+  }
+
+  async function fetchAudit() {
+    const data = await api('/audit?' + buildAuditQuery(true).toString());
+    state.audit.items = data.items || [];
+    state.audit.total = data.total || 0;
+    state.audit.limit = data.limit || state.audit.limit;
+    state.audit.offset = data.offset || 0;
+    state.audit.loaded = true;
+  }
+
+  async function fetchAuditAndRender() {
+    try {
+      await fetchAudit();
+      state.loading = false;
+      state.loadError = null;
+      renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      toast(err.message || '加载审计日志失败', 'error');
+    }
+  }
+
+  const AUDIT_CATEGORIES = { '': '全部类型', ssh: 'SSH', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
+  const AUDIT_STATUSES = { '': '全部状态', success: '成功', error: '失败', denied: '已拒绝', pending: '待处理' };
+  const AUDIT_LEVELS = { '': '全部级别', info: '信息', warn: '警告', error: '错误' };
+  const AUDIT_SINCE = { all: '全部时间', '1h': '最近 1 小时', '24h': '最近 24 小时', '7d': '最近 7 天', '30d': '最近 30 天' };
+
+  function renderAudit() {
+    const f = state.auditFilters;
+    const envs = state.audit.environments || [];
+    const envOpts = '<option value="">全部环境</option>' + envs.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (f.environment_id === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
+    }).join('');
+    const head = pageHead('审计日志', '记录每一次命令执行、连接事件、审批流转、策略命中与配置变更；可按条件筛选并导出 CSV。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-refresh">' + icon('refresh', 15) + ' 刷新</button>' +
+      '<button class="btn btn-sm" type="button" data-action="audit-export">' + icon('download', 15) + ' 导出 CSV</button>' +
+      '<button class="btn btn-danger btn-sm" type="button" data-action="audit-prune">' + icon('trash', 14) + ' 清理旧日志</button>');
+    const filterCard = '<div class="card" style="margin-bottom:16px"><form data-form="audit-filter-form" id="audit-filter-form">' +
+      '<div class="filters-bar" style="border-bottom:none">' +
+        '<div class="search-wrap">' + icon('search', 16) + '<input class="input" name="q" placeholder="搜索命令、动作、主机、详情…" value="' + esc(f.q) + '" autocomplete="off" /></div>' +
+        '<select class="input" name="category" aria-label="类型">' + opts(AUDIT_CATEGORIES, f.category) + '</select>' +
+        '<select class="input" name="status" aria-label="状态">' + opts(AUDIT_STATUSES, f.status) + '</select>' +
+        '<select class="input" name="level" aria-label="级别">' + opts(AUDIT_LEVELS, f.level) + '</select>' +
+        '<select class="input" name="environment_id" aria-label="环境">' + envOpts + '</select>' +
+        '<select class="input" name="since" aria-label="时间范围">' + opts(AUDIT_SINCE, f.since) + '</select>' +
+        '<button class="btn btn-dark btn-sm" type="submit">' + icon('filter', 14) + ' 查询</button>' +
+        '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-reset">重置</button>' +
+      '</div></form></div>';
+
+    let table = '';
+    const items = state.audit.items || [];
+    if (items.length === 0) {
+      table = '<div class="empty"><div class="empty-ico">' + icon('audit', 24) + '</div><b>没有符合条件的审计日志</b><p>调整筛选条件或时间范围后再试；新的操作也会实时写入日志。</p></div>';
+    } else {
+      table = '<div class="table-wrap"><table class="data"><thead><tr><th>时间</th><th>类型 / 动作</th><th>对象</th><th>命令 / 详情摘要</th><th>操作者</th><th>状态</th><th>耗时</th></tr></thead><tbody>';
+      items.forEach(function (log) {
+        const d = log.detail || {};
+        const summary = log.command ? shortText(log.command, 70) : (d.message ? shortText(d.message, 60) : (d.error ? shortText(d.error, 60) : '—'));
+        table += '<tr class="clickable" data-key="audit-' + esc(log.id) + '" data-action="audit-detail" data-id="' + esc(log.id) + '">' +
+          '<td class="nowrap"><span class="mono-sm">' + esc(fmtTime(log.ts)) + '</span></td>' +
+          '<td><div class="cell-main"><b><span class="level-dot ' + esc(log.level) + '"></span>' + esc(categoryLabel(log.category)) + '</b><span class="cell-sub">' + esc(actionLabel(log.action)) + '</span></div></td>' +
+          '<td><span class="cell-sub" style="font-size:12.5px;color:var(--text-2)">' + esc(fmtTarget(log)) + '</span></td>' +
+          '<td><div class="cmd-cell" title="' + esc(log.command || summary) + '">' + esc(summary) + '</div></td>' +
+          '<td><span class="badge outline">' + esc(log.actor) + '</span></td>' +
+          '<td>' + statusBadge(log.status) + '</td>' +
+          '<td class="nowrap"><span class="mono-sm">' + esc(fmtDuration(log.duration_ms)) + '</span></td></tr>';
+      });
+      table += '</tbody></table></div>';
+    }
+    const total = state.audit.total || 0;
+    const pageNo = Math.floor((state.audit.offset || 0) / state.audit.limit) + 1;
+    const pageCount = Math.max(1, Math.ceil(total / state.audit.limit));
+    const summary = '<div class="audit-summary"><span class="count">共 ' + total + ' 条</span><span class="hint">· 第 ' + pageNo + ' / ' + pageCount + ' 页</span><span class="spacer"></span><span class="hint">点击任意一行查看完整事件与输出预览</span></div>';
+    const pager = '<div class="pagination"><span class="page-info">每页 ' + state.audit.limit + ' 条 · 当前第 ' + pageNo + ' 页，共 ' + pageCount + ' 页</span>' +
+      '<div class="page-btns"><button class="btn btn-sm" type="button" data-action="audit-page" data-dir="prev"' + ((state.audit.offset || 0) <= 0 ? ' disabled' : '') + '>上一页</button>' +
+      '<button class="btn btn-sm" type="button" data-action="audit-page" data-dir="next"' + (pageNo >= pageCount ? ' disabled' : '') + '>下一页</button></div></div>';
+    return head + filterCard + '<div class="card">' + summary + table + (total > 0 ? pager : '') + '</div>';
+  }
+
+  async function openAuditDrawer(id) {
+    try {
+      const log = await api('/audit/' + encodeURIComponent(id));
+      renderAuditDrawer(log);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      toast(err.message || '读取审计详情失败', 'error');
+    }
+  }
+
+  function renderAuditDrawer(log) {
+    const root = document.getElementById('drawer-root');
+    if (!root) return;
+    const d = log.detail || {};
+    let html = '<div class="drawer-backdrop" data-action="close-drawer-backdrop"></div><aside class="drawer" role="dialog" aria-modal="true" aria-label="审计事件详情">' +
+      '<div class="drawer-head"><div><div class="eyebrow">Audit Event #' + esc(log.id) + '</div><h3>' + esc(actionLabel(log.action)) + '</h3></div>' +
+        '<button class="icon-btn" type="button" data-action="close-drawer" aria-label="关闭">' + icon('x', 18) + '</button></div>' +
+      '<div class="drawer-body">' +
+        '<div class="detail-badges">' + statusBadge(log.status) + '<span class="badge ' + (log.level === 'error' ? 'danger' : log.level === 'warn' ? 'warn' : 'info') + '">' + esc(log.level === 'warn' ? '警告' : log.level === 'error' ? '错误' : '信息') + '</span><span class="badge outline">' + esc(categoryLabel(log.category)) + '</span><span class="badge outline">' + esc(log.actor) + '</span></div>' +
+        '<div class="kv-grid">' +
+          '<div class="kv"><span class="k">时间</span><span class="v">' + esc(fmtFull(log.ts)) + '</span></div>' +
+          '<div class="kv"><span class="k">类型 / 动作</span><span class="v">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + '</span></div>' +
+          '<div class="kv"><span class="k">环境 / 主机</span><span class="v">' + esc(fmtTarget(log)) + '</span></div>' +
+          '<div class="kv"><span class="k">操作者</span><span class="v">' + esc(log.actor) + (log.source_ip ? '（' + esc(log.source_ip) + '）' : '') + '</span></div>' +
+          '<div class="kv"><span class="k">耗时 / 退出码</span><span class="v">' + esc(fmtDuration(log.duration_ms)) + (log.exit_code !== null && log.exit_code !== undefined ? ' · exit ' + esc(log.exit_code) : '') + '</span></div>' +
+          '<div class="kv"><span class="k">日志 ID</span><span class="v mono">#' + esc(log.id) + '</span></div>' +
+        '</div>';
+    if (log.command) {
+      html += '<div><div class="detail-section-title">执行 / 申请的命令</div><pre class="cmd-block"><span class="prompt">$</span>' + esc(log.command) + '</pre></div>';
+    }
+    const hasOutput = d.stdout_preview || d.stderr_preview || d.error;
+    if (hasOutput) {
+      let termBody = '';
+      if (d.error) termBody += '<div class="term-note bad">' + esc(d.error) + '</div>';
+      if (d.stdout_preview) {
+        termBody += '<div class="terminal-label">stdout 预览' + (d.stdout_truncated ? ' · 已截断' : '') + '</div><pre class="term-stdout">' + esc(d.stdout_preview) + '</pre>';
+      }
+      if (d.stderr_preview) {
+        termBody += '<div class="terminal-label err">stderr 预览' + (d.stderr_truncated ? ' · 已截断' : '') + '</div><pre class="term-stderr">' + esc(d.stderr_preview) + '</pre>';
+      }
+      if (!d.stdout_preview && !d.stderr_preview) termBody += '<pre class="term-empty">（无输出 / 执行前失败）</pre>';
+      html += '<div><div class="detail-section-title">输出预览（审计保留片段）</div><div class="terminal"><div class="terminal-bar"><span class="terminal-dots"><i></i><i></i><i></i></span><span>output preview</span><span class="spacer"></span>' +
+        '<span class="term-stat' + (log.exit_code !== 0 && log.exit_code !== null && log.exit_code !== undefined ? ' bad' : '') + '">exit ' + esc(log.exit_code === null || log.exit_code === undefined ? '-' : log.exit_code) + '</span><span class="term-stat">' + esc(fmtDuration(log.duration_ms)) + '</span></div>' +
+        '<div class="terminal-body">' + termBody + '</div></div></div>';
+    }
+    if (d.message || d.reason) {
+      html += '<div><div class="detail-section-title">说明</div><div class="outcome-note">' + esc(d.message || d.reason) + '</div></div>';
+    }
+    html += '<details class="json-details"><summary>完整事件 JSON</summary><pre class="json-block">' + esc(JSON.stringify(log, null, 2)) + '</pre></details>' +
+      '</div></aside>';
+    root.innerHTML = html;
+    document.body.classList.add('modal-open');
+  }
+
+  function closeDrawer() {
+    const root = document.getElementById('drawer-root');
+    if (!root) return;
+    root.innerHTML = '';
+    if (!state.modalOpen) document.body.classList.remove('modal-open');
+  }
+
+  async function exportAuditCsv(btn) {
+    setBtnLoading(btn, true, '导出中…');
+    try {
+      const res = await fetch('/api/audit/export?' + buildAuditQuery(false).toString(), { credentials: 'same-origin' });
+      if (!res.ok) {
+        let msg = '导出失败（HTTP ' + res.status + '）';
+        try { const data = await res.json(); if (data && data.error && data.error.message) msg = data.error.message; } catch (e) { /* ignore */ }
+        if (res.status === 401) { state.authenticated = false; stopPolling(); renderLogin(msg); return; }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="([^"]+)"/);
+      const name = m ? m[1] : 'audit-logs.csv';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+      toast('审计日志已导出：' + name, 'success');
+    } catch (err) {
+      toast(err.message || '导出失败', 'error');
+    } finally {
+      setBtnLoading(btn, false);
+    }
+  }
+
+  /* ======================================================================
+   * Settings
+   * ==================================================================== */
+
+  function renderSettings() {
+    const s = state.settings;
+    if (!s) return loadingHtml();
+    const head = pageHead('设置', '接入凭据、审计保留策略、审批超时时间与管理员密码。');
+    const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + s.mcp_url + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
+    const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + s.mcp_url + ' --token <MCP_TOKEN>';
+    const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' MCP 接入</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div></div>' +
+      '<div class="card-body form-stack">' +
+        '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="copy-row"><code>' + esc(s.mcp_url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(s.mcp_url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">MCP 访问令牌</div><div class="token-box"><code>' + esc(s.mcp_token_hint) + '</code><span class="badge ' + (s.token_mode === 'stored' ? 'success' : 'warn') + '">' + (s.token_mode === 'stored' ? '已加密存储' : '由启动参数 / 环境变量覆盖') + '</span>' +
+          '<button class="btn btn-sm ' + (s.token_rotatable ? '' : 'btn-ghost') + '" type="button" data-action="rotate-token"' + (s.token_rotatable ? '' : ' disabled') + ' title="' + (s.token_rotatable ? '轮换后旧令牌立即失效' : '当前由 --mcp-token / SSH_MCP_TOKEN 覆盖，无法在界面轮换') + '">' + icon('refresh', 14) + ' 轮换令牌</button></div>' +
+          '<div class="hint" style="margin-top:7px">令牌仅显示指纹（前缀 + 哈希），明文不会通过接口返回。' + (s.token_rotatable ? '轮换后旧令牌立即失效，新令牌明文只显示一次。' : '移除启动参数 / 环境变量覆盖并重启后，才可在界面轮换令牌。') + '</div></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div>' +
+          '<div class="hint" style="margin-top:6px">用于只支持 stdio 的 MCP 客户端：本机启动桥接进程，把 stdin/stdout 上的 JSON-RPC 转发到网关。</div></div>' +
+      '</div></div>';
+    const policyCard = '<div class="card"><div class="card-head"><div><h2>' + icon('shield', 17) + ' 审计与审批策略</h2><p>危险指令审批超时与审计日志保留周期</p></div></div><div class="card-body">' +
+      '<form data-form="settings-form" id="settings-form"><div class="form-grid">' +
+        '<div class="field"><label>审计日志保留天数</label><div class="input-affix"><input class="input" type="number" name="audit_retention_days" min="0" max="3650" value="' + esc(s.audit_retention_days) + '" /><span class="affix">天</span></div><div class="hint">后台每 6 小时清理一次超期日志；填 <b>0</b> 表示永久保留（上限 3650 天）。</div></div>' +
+        '<div class="field"><label>人工审批超时（自动拒绝）</label><div class="input-affix"><input class="input" type="number" name="approval_timeout_secs" min="30" max="3600" value="' + esc(s.approval_timeout_secs) + '" /><span class="affix">秒</span></div><div class="hint">新创建的审批单超过该时间未处理，系统自动拒绝且不执行命令（30–3600 秒）。</div></div>' +
+      '</div><div class="form-error hidden"></div><div class="section-gap" style="display:flex;justify-content:flex-end"><button class="btn btn-primary" type="submit">' + icon('check', 15) + ' 保存策略设置</button></div></form>' +
+      '<div class="form-note section-gap">' + icon('info', 15) + '<span>需要调整内置或自定义危险指令规则？前往 <a href="#/rules" style="color:var(--accent);font-weight:650">拦截规则</a> 页面。</span></div>' +
+      '</div></div>';
+    const runtimeCard = '<div class="card"><div class="card-head"><div><h2>' + icon('info', 17) + ' 运行信息</h2><p>网关实例与数据目录</p></div></div><div class="card-body"><div class="kv-list">' +
+      '<div class="kv-list-row"><span class="k">版本</span><span class="v mono">v' + esc(s.version) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">监听地址</span><span class="v mono">' + esc(s.bind) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">管理界面</span><span class="v">' + (s.ui_enabled ? '<span class="badge success"><span class="dot"></span>已启用</span>' : '<span class="badge warn"><span class="dot"></span>已通过 --no-ui 禁用</span>') + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">启动时间</span><span class="v">' + esc(fmtFull(s.started_at)) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">已运行</span><span class="v">' + esc(fmtUptime(s.uptime_secs)) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">数据目录</span><span class="v mono" style="font-size:11.5px">' + esc(s.data_dir) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">凭据文件</span><span class="v mono" style="font-size:11.5px">' + esc(s.credentials_file) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">令牌模式</span><span class="v">' + (s.token_mode === 'stored' ? '数据库加密存储（可在界面轮换）' : '启动参数 / 环境变量覆盖') + '</span></div>' +
+      '</div></div></div>';
+    const passwordCard = '<div class="card"><div class="card-head"><div><h2>' + icon('lock', 17) + ' 修改管理员密码</h2><p>修改后其他所有登录会话立即失效</p></div></div><div class="card-body">' +
+      '<form data-form="password-form" id="password-form" autocomplete="off"><div class="form-stack">' +
+        '<div class="field"><label>当前密码</label><input class="input" type="password" name="current_password" autocomplete="current-password" placeholder="输入当前管理员密码" /></div>' +
+        '<div class="form-grid"><div class="field"><label>新密码</label><input class="input" type="password" name="new_password" autocomplete="new-password" placeholder="至少 8 个字符" /></div>' +
+        '<div class="field"><label>确认新密码</label><input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="再次输入新密码" /></div></div>' +
+        '<div class="form-error hidden"></div><div style="display:flex;justify-content:flex-end"><button class="btn btn-dark" type="submit">' + icon('check', 15) + ' 更新密码</button></div>' +
+      '</div></form></div></div>';
+    return head + '<div class="settings-grid"><div class="stack">' + mcpCard + policyCard + '</div><div class="stack">' + runtimeCard + passwordCard + '</div></div>';
+  }
+
+  /* ======================================================================
+   * Modals: environment, host, rule, quick exec, approvals, prune, rotate
+   * ==================================================================== */
+
+  function openEnvModal(env) {
+    const editing = !!env;
+    openModal({
+      title: editing ? '编辑环境' : '新增环境',
+      subtitle: editing ? ('环境：' + env.name) : '环境用于对主机分组，例如 prod / staging / 客户 A',
+      noAutoFocus: true,
+      body: '<form data-form="env-form" id="env-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(editing ? env.id : '') + '" />' +
+        '<div class="field"><label>环境名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="64" value="' + esc(editing ? env.name : '') + '" placeholder="例如：prod" /><div class="hint">支持中文、字母、数字、_ - .，不能包含空白或斜杠；名称全局唯一（不区分大小写）。</div></div>' +
+        '<div class="field"><label>描述</label><textarea class="input" name="description" maxlength="500" rows="3" placeholder="可选，例如：生产集群（华东）">' + esc(editing ? (env.description || '') : '') + '</textarea></div>' +
+        '<div class="form-error hidden"></div>' +
+        '</div></form>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="env-form">' + (editing ? '保存修改' : '创建环境') + '</button>',
+      onMount: function (root) { const i = root.querySelector('input[name=name]'); if (i) setTimeout(function () { i.focus(); }, 40); }
+    });
+  }
+
+  function openHostModal(host, presetEnvId) {
+    const envs = state.environments || [];
+    if (!envs.length) {
+      toast('请先创建一个环境，再添加主机', 'warning');
+      location.hash = '#/environments';
+      return;
+    }
+    const editing = !!host;
+    const h = host || {};
+    const authType = h.auth_type || 'password';
+    const policy = h.host_key_policy || 'accept_new';
+    const envId = presetEnvId || h.environment_id || envs[0].id;
+    const autoConnect = editing ? !!h.auto_connect : true;
+    const enabled = editing ? !!h.enabled : true;
+    const envOptions = envs.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (e.id === envId ? ' selected' : '') + '>' + esc(e.name) + '</option>';
+    }).join('');
+    const body =
+      '<form data-form="host-form" id="host-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(editing ? h.id : '') + '" />' +
+        '<div><div class="form-section-title">基本信息</div><div class="form-grid">' +
+          '<div class="field"><label>所属环境 <span class="req">*</span></label><select class="input" name="environment_id" required>' + envOptions + '</select></div>' +
+          '<div class="field"><label>主机别名 <span class="req">*</span></label><input class="input" name="name" required maxlength="64" value="' + esc(editing ? h.name : '') + '" placeholder="例如：web-1" /><div class="hint">用于 ssh_exec 的 host 参数；同一环境内不可重名。</div></div>' +
+          '<div class="field"><label>主机地址 <span class="req">*</span></label><input class="input mono" name="host" required value="' + esc(editing ? h.host : '') + '" placeholder="10.0.0.10 或 host.example.com" /></div>' +
+          '<div class="field"><label>端口 <span class="req">*</span></label><input class="input" type="number" name="port" required min="1" max="65535" value="' + esc(editing ? h.port : 22) + '" /></div>' +
+          '<div class="field"><label>登录用户 <span class="req">*</span></label><input class="input mono" name="username" required maxlength="64" value="' + esc(editing ? h.username : '') + '" placeholder="例如：root / deploy" /></div>' +
+          '<div class="field"><label>备注</label><input class="input" name="description" maxlength="500" value="' + esc(editing ? (h.description || '') : '') + '" placeholder="可选，例如：生产 Web 节点" /></div>' +
+        '</div></div>' +
+        '<div><div class="form-section-title">身份认证</div><div class="form-stack">' +
+          '<div class="segmented">' +
+            '<label><input type="radio" name="auth_type" value="password"' + (authType === 'password' ? ' checked' : '') + ' /><span>' + icon('lock', 14) + ' 密码</span></label>' +
+            '<label><input type="radio" name="auth_type" value="private_key"' + (authType === 'private_key' ? ' checked' : '') + ' /><span>' + icon('key', 14) + ' 私钥</span></label>' +
+          '</div>' +
+          '<div class="form-grid auth-password' + (authType === 'password' ? '' : ' hidden') + '">' +
+            '<div class="field span-2"><label>密码 ' + (editing && h.has_password ? '<span class="badge success">已保存</span>' : '') + '</label><input class="input" type="password" name="password" autocomplete="new-password" placeholder="' + (editing ? (h.has_password ? '已保存密码，留空保持不变' : '请输入 SSH 登录密码') : '请输入 SSH 登录密码') + '" /><div class="hint">使用 XChaCha20-Poly1305 加密存储；接口与界面均不会回显。</div></div>' +
+          '</div>' +
+          '<div class="form-grid auth-key' + (authType === 'private_key' ? '' : ' hidden') + '">' +
+            '<div class="field span-2"><label>私钥内容 ' + (editing && h.has_private_key ? '<span class="badge success">已保存</span>' : '') + '</label><textarea class="input mono" name="private_key" rows="5" spellcheck="false" placeholder="' + (editing ? (h.has_private_key ? '已保存私钥，留空保持不变' : '粘贴 OpenSSH / PEM 私钥内容') : '-----BEGIN OPENSSH PRIVATE KEY-----') + '"></textarea><div class="hint">支持 OpenSSH / PEM 格式（Ed25519、ECDSA、RSA）；私钥加密存储且不会回显。</div></div>' +
+            '<div class="field span-2"><label>私钥口令（passphrase）</label><input class="input" type="password" name="passphrase" autocomplete="new-password" placeholder="' + (editing && h.has_passphrase ? '已保存口令，留空保持不变' : '可选；私钥未加密时留空') + '" />' +
+              (editing && h.has_passphrase ? '<label class="check-row" style="margin-top:8px"><input type="checkbox" name="clear_passphrase" /><span><b>清除已保存的私钥口令</b><span>仅当新私钥不再需要口令时勾选</span></span></label>' : '') +
+            '</div>' +
+          '</div>' +
+        '</div></div>' +
+        '<div><div class="form-section-title">主机密钥校验</div><div class="form-grid">' +
+          '<div class="field"><label>校验策略</label><select class="input" name="host_key_policy" id="h-policy">' +
+            '<option value="accept_new"' + (policy === 'accept_new' ? ' selected' : '') + '>accept_new — 首次信任并固定（推荐）</option>' +
+            '<option value="strict"' + (policy === 'strict' ? ' selected' : '') + '>strict — 必须匹配指定指纹</option>' +
+            '<option value="insecure"' + (policy === 'insecure' ? ' selected' : '') + '>insecure — 不校验（仅测试）</option>' +
+          '</select></div>' +
+          '<div class="field"><label>主机密钥指纹（SHA256）</label><input class="input mono" name="host_key_fingerprint" id="h-fingerprint" value="' + esc(editing ? (h.host_key_fingerprint || '') : '') + '" placeholder="SHA256:..." /><div class="hint" id="h-policy-hint"></div></div>' +
+        '</div></div>' +
+        '<div><div class="form-section-title">连接池与保活</div><div class="form-grid">' +
+          '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="1" max="3600" required value="' + esc(editing ? h.keepalive_interval_secs : 30) + '" /><div class="hint">每隔该时间发送一次心跳探测（1–3600 秒）。</div></div>' +
+          '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? h.keepalive_max_missed : 3) + '" /><div class="hint">连续失败达到该次数后判定连接失效并自动重连（1–10 次）。</div></div>' +
+          '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? h.connect_timeout_secs : 10) + '" /><div class="hint">TCP 连接 + 主机密钥校验 + 认证的总超时（1–60 秒）。</div></div>' +
+          '<div class="field"><label>最大并发会话数</label><input class="input" type="number" name="max_sessions" min="1" max="32" required value="' + esc(editing ? h.max_sessions : 4) + '" /><div class="hint">同一主机可同时执行的命令上限（1–32）。</div></div>' +
+        '</div>' +
+        '<div class="check-grid section-gap">' +
+          '<label class="check-row"><input type="checkbox" name="auto_connect"' + (autoConnect ? ' checked' : '') + ' /><span><b>自动连接并保活</b><span>网关启动 / 保存后立即建立连接，断线自动重连</span></span></label>' +
+          '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>启用该主机</b><span>停用后不建立连接，ssh_exec 也会拒绝执行</span></span></label>' +
+        '</div></div>' +
+        '<div class="form-note">' + icon('info', 15) + '<span>每台主机由独立 supervisor 按「保活间隔」发送心跳探测；连续失败达到阈值即判定连接失效，并按 1s → 2s → 4s … 最长 30s 的指数退避自动重连。保存修改会按新配置重置该主机的连接池。</span></div>' +
+        '<div class="form-error hidden"></div>' +
+      '</div></form>';
+    openModal({
+      title: editing ? '编辑主机' : '新增主机',
+      subtitle: editing ? (h.environment_name + ' / ' + h.name + ' · 保存后重置该主机的连接池') : '保存后凭据加密入库；开启自动连接时立即在后台建立保活连接',
+      size: 'modal-lg',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="host-form">' + (editing ? '保存修改' : '创建主机') + '</button>',
+      onMount: function (root) {
+        root.querySelectorAll('input[name=auth_type]').forEach(function (r) { r.addEventListener('change', function () { toggleAuthFields(root); }); });
+        const pol = root.querySelector('#h-policy');
+        if (pol) pol.addEventListener('change', function () { updatePolicyHint(root); });
+        const fp = root.querySelector('#h-fingerprint');
+        if (fp) fp.addEventListener('input', function () { updatePolicyHint(root); });
+        toggleAuthFields(root);
+        updatePolicyHint(root);
+        const nameInput = root.querySelector('input[name=name]');
+        if (nameInput) setTimeout(function () { try { nameInput.focus(); } catch (e) { /* ignore */ } }, 50);
+      }
+    });
+  }
+
+  function toggleAuthFields(root) {
+    const checked = root.querySelector('input[name=auth_type]:checked');
+    const val = checked ? checked.value : 'password';
+    root.querySelectorAll('.auth-password').forEach(function (el) { el.classList.toggle('hidden', val !== 'password'); });
+    root.querySelectorAll('.auth-key').forEach(function (el) { el.classList.toggle('hidden', val !== 'private_key'); });
+  }
+
+  function updatePolicyHint(root) {
+    const pol = root.querySelector('#h-policy');
+    const fp = root.querySelector('#h-fingerprint');
+    const hint = root.querySelector('#h-policy-hint');
+    if (!pol || !hint) return;
+    const v = pol.value;
+    const hasFp = !!(fp && fp.value.trim());
+    let text = '';
+    let danger = false;
+    if (v === 'accept_new') text = '首次连接自动信任并固定主机密钥指纹（TOFU）；之后若指纹发生变化会拒绝连接。可留空由网关自动学习。';
+    else if (v === 'strict') { text = hasFp ? '仅接受与上方 SHA256 指纹完全一致的主机密钥。' : 'strict 策略必须填写主机密钥指纹（SHA256:...），否则无法保存。'; danger = !hasFp; }
+    else { text = '接受任意主机密钥，不校验也不固定指纹；仅用于测试环境，存在中间人攻击风险。'; danger = true; }
+    hint.textContent = text;
+    hint.className = 'hint' + (danger ? ' danger' : '');
+  }
+
+  function openRuleModal(rule) {
+    const editing = !!rule;
+    const r = rule || {};
+    const matchType = r.match_type || 'keyword';
+    const body =
+      '<form data-form="rule-form" id="rule-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(editing ? r.id : '') + '" />' +
+        '<div class="form-grid">' +
+          '<div class="field"><label>规则名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="64" value="' + esc(editing ? r.name : '') + '" placeholder="例如：禁止重启支付服务" /></div>' +
+          '<div class="field"><label>匹配方式 <span class="req">*</span></label><select class="input" name="match_type" id="rule-match-type"><option value="keyword"' + (matchType === 'keyword' ? ' selected' : '') + '>关键字（不区分大小写，多行任一命中）</option><option value="regex"' + (matchType === 'regex' ? ' selected' : '') + '>正则表达式（Rust regex）</option></select></div>' +
+          '<div class="field span-2"><label>说明</label><input class="input" name="description" maxlength="300" value="' + esc(editing ? (r.description || '') : '') + '" placeholder="可选，说明为什么要拦截这类命令" /></div>' +
+          '<div class="field span-2"><label>匹配内容 <span class="req">*</span></label><textarea class="input mono" name="pattern" id="rule-pattern" rows="4" required spellcheck="false" placeholder="关键字示例：&#10;orders_prod&#10;order_db&#10;正则示例：systemctl\\s+restart\\s+payment">' + esc(editing ? r.pattern : '') + '</textarea><div class="hint" id="rule-pattern-hint"></div></div>' +
+          '<div class="field"><label>命中后的动作</label><select class="input" name="action">' +
+            '<option value="approval"' + ((r.action || 'approval') === 'approval' ? ' selected' : '') + '>人工审批 — 拦截并生成审批单，批准后执行；超时自动拒绝</option>' +
+            '<option value="block"' + (r.action === 'block' ? ' selected' : '') + '>直接阻止 — 不允许执行，也不能申请审批</option>' +
+          '</select></div>' +
+          '<div class="field"><label>风险级别</label><select class="input" name="severity">' +
+            '<option value="critical"' + ((r.severity || 'high') === 'critical' ? ' selected' : '') + '>严重</option>' +
+            '<option value="high"' + ((r.severity || 'high') === 'high' ? ' selected' : '') + '>高危</option>' +
+            '<option value="medium"' + ((r.severity || 'high') === 'medium' ? ' selected' : '') + '>中危</option>' +
+            '<option value="low"' + ((r.severity || 'high') === 'low' ? ' selected' : '') + '>低危</option>' +
+          '</select></div>' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" name="enabled"' + (editing ? (r.enabled ? ' checked' : '') : ' checked') + ' /><span><b>启用该规则</b><span>停用后保存，规则保留但不再参与检测</span></span></label>' +
+        '<div class="form-error hidden"></div>' +
+      '</div></form>';
+    openModal({
+      title: editing ? '编辑自定义规则' : '新增自定义规则',
+      subtitle: '命中「人工审批」规则时命令不会执行，而是生成审批单；命中「直接阻止」规则时直接拒绝',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="rule-form">' + (editing ? '保存修改' : '创建规则') + '</button>',
+      onMount: function (root) {
+        const mt = root.querySelector('#rule-match-type');
+        if (mt) mt.addEventListener('change', function () { updateRulePatternHint(root); });
+        updateRulePatternHint(root);
+        const nameInput = root.querySelector('input[name=name]');
+        if (nameInput) setTimeout(function () { try { nameInput.focus(); } catch (e) { /* ignore */ } }, 40);
+      }
+    });
+  }
+
+  function updateRulePatternHint(root) {
+    const mt = root.querySelector('#rule-match-type');
+    const hint = root.querySelector('#rule-pattern-hint');
+    const ta = root.querySelector('#rule-pattern');
+    if (!mt || !hint) return;
+    if (mt.value === 'regex') {
+      hint.textContent = '使用 Rust regex 语法（不支持环视 / 反向引用）；默认不区分大小写，. 匹配换行。保存前服务端会校验表达式是否合法。';
+      if (ta) ta.placeholder = '正则示例：systemctl\\s+restart\\s+payment';
+    } else {
+      hint.textContent = '不区分大小写的子串匹配；每行一个关键字，任意一行出现在命令中即命中。空行会被忽略（最多 1000 字符）。';
+      if (ta) ta.placeholder = '关键字示例：\norders_prod\norder_db';
+    }
+  }
+
+  function openExecModal(host) {
+    const rt = host.runtime || {};
+    const st = HOST_STATES[rt.state] || { label: rt.state || '未知' };
+    const disabledAttr = host.enabled ? '' : ' disabled';
+    const body =
+      '<form data-form="quick-exec-form" id="quick-exec-form" data-host-id="' + esc(host.id) + '"><div class="form-stack">' +
+        '<div class="field"><label>命令 <span class="req">*</span></label><textarea class="input mono" id="exec-command" name="command" rows="4" spellcheck="false" placeholder="例如：uname -a&#10;或：systemctl status nginx --no-pager"></textarea>' +
+          '<div class="hint">命令由远程登录 shell 执行（非交互）。提交前会经过危险指令规则检测：命中「人工审批」规则时不会立即执行，而是生成审批单等待你在审批中心确认；命中「直接阻止」规则时会被拒绝。</div></div>' +
+        '<div class="form-grid"><div class="field"><label>超时（秒）</label><input class="input" type="number" id="exec-timeout" name="timeout_secs" min="1" max="600" value="60" /><div class="hint">1–600 秒，超时后尝试中断远程进程。</div></div>' +
+          (host.enabled ? '' : '<div class="field"><label>主机状态</label><div class="hint" style="color:var(--red);padding-top:8px">该主机已停用，无法执行命令。请先在主机编辑中启用。</div></div>') + '</div>' +
+        '<div class="form-error hidden" id="quick-exec-error"></div>' +
+        '<div id="quick-exec-output"></div>' +
+      '</div></form>';
+    openModal({
+      title: '快速执行 · ' + host.name,
+      subtitle: host.environment_name + ' · ' + host.username + '@' + host.host + ':' + host.port + ' · 当前状态：' + st.label,
+      size: 'modal-lg',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>关闭</button><button class="btn btn-dark" type="submit" form="quick-exec-form" id="quick-exec-submit"' + disabledAttr + '>' + icon('play', 14) + ' 执行命令</button>',
+      onMount: function (root) { const ta = root.querySelector('#exec-command'); if (ta) setTimeout(function () { try { ta.focus(); } catch (e) { /* ignore */ } }, 50); }
+    });
+  }
+
+  async function handleQuickExec(form) {
+    const hostId = form.dataset.hostId;
+    const cmdEl = form.querySelector('#exec-command');
+    const timeoutEl = form.querySelector('#exec-timeout');
+    const outEl = document.getElementById('quick-exec-output');
+    const errEl = document.getElementById('quick-exec-error');
+    const btn = document.getElementById('quick-exec-submit');
+    const command = cmdEl ? cmdEl.value : '';
+    if (!command.trim()) { showFormError(form, '请输入要执行的命令'); if (cmdEl) cmdEl.focus(); return; }
+    const timeout = Number(timeoutEl ? timeoutEl.value : 60);
+    if (!(timeout >= 1 && timeout <= 600)) { showFormError(form, '超时时间必须在 1–600 秒之间'); return; }
+    clearFormError(form);
+    outEl.innerHTML = '';
+    setBtnLoading(btn, true, '执行中…');
+    try {
+      const res = await api('/hosts/' + encodeURIComponent(hostId) + '/exec', { method: 'POST', body: { command: command, timeout_secs: timeout } });
+      if (res.status === 'approval_required' && res.approval) {
+        const a = res.approval;
+        const rules = (res.matches || []).map(function (m) { return m.rule_name; }).join('、');
+        outEl.innerHTML = '<div class="exec-notice warn">' + icon('shield', 18) + '<div><b>命令未执行：命中危险指令规则，已生成人工审批单</b>' +
+          '<div>审批单号：<span class="mono-sm">' + esc(a.id) + '</span></div>' +
+          '<div>命中规则：' + esc(rules) + '</div>' +
+          '<div>截止时间：' + esc(fmtFull(a.expires_at)) + '（超时未处理将自动拒绝，命令不会执行）</div>' +
+          '<div style="margin-top:9px"><button class="btn btn-sm btn-dark" type="button" data-action="goto-approvals">前往审批中心处理 ' + icon('arrow', 13) + '</button></div></div></div>';
+        toast('命中危险指令规则，命令已进入人工审批', 'warning');
+        state.lastPendingCount = null;
+      } else if (res.status === 'executed' && res.outcome) {
+        outEl.innerHTML = renderExecTerminal(res.outcome, 'admin@' + hostId.slice(0, 8) + ' · quick exec');
+      }
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (err && (err.status === 403 || err.status === 400 || err.status === 409)) {
+        outEl.innerHTML = '<div class="exec-notice danger">' + icon('alert', 18) + '<div><b>命令未执行</b><div>' + esc(err.message) + '</div></div></div>';
+        toast(err.message, 'error');
+      } else {
+        outEl.innerHTML = '<div class="exec-notice danger">' + icon('alert', 18) + '<div><b>执行失败</b><div>' + esc(err.message || '未知错误') + '</div></div></div>';
+      }
+    } finally {
+      setBtnLoading(btn, false);
+    }
+    if (outEl.firstChild && outEl.scrollIntoView) setTimeout(function () { try { outEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) { /* ignore */ } }, 30);
+  }
+
+  function openApprovalDecisionModal(view, decision) {
+    const isApprove = decision === 'approve';
+    const envName = view.environment_name || '';
+    const hostLabel = (envName ? envName + ' / ' : '') + view.host_name;
+    const body =
+      '<div class="form-stack">' +
+        '<div class="form-note">' + icon(isApprove ? 'shield' : 'info', 16) + '<span>' + (isApprove
+          ? '批准后，网关会<b>立即在原主机执行下面这条完整命令</b>（超时 ' + esc(view.timeout_secs) + ' 秒），执行结果会记录到审批单与审计日志。请确认命令和目标主机无误。'
+          : '拒绝后，这条命令不会被执行，MCP 客户端查询审批单时会收到「已拒绝」及你的备注。') + '</span></div>' +
+        '<div class="approval-target">' + icon('server', 15) + '<b>' + esc(hostLabel) + '</b><span class="muted">· 请求方 ' + esc(view.requester) + '</span></div>' +
+        '<pre class="cmd-block" style="max-height:150px"><span class="prompt">$</span>' + esc(view.command) + '</pre>' +
+        (view.justification ? '<div class="justification"><b>申请说明</b>' + esc(view.justification) + '</div>' : '') +
+        '<div class="field"><label>' + (isApprove ? '审批备注（可选）' : '拒绝原因 / 备注（可选）') + '</label><textarea class="input" id="approval-note" rows="2" maxlength="500" placeholder="' + (isApprove ? '例如：已确认变更窗口，可以执行' : '例如：当前处于业务高峰，禁止重启') + '"></textarea></div>' +
+        '<div class="form-error hidden" id="approval-modal-error"></div>' +
+      '</div>';
+    openModal({
+      title: isApprove ? '批准并执行这条危险命令？' : '拒绝该审批申请？',
+      subtitle: '审批单 #' + view.id.slice(0, 8) + ' · 命中 ' + (view.matches || []).length + ' 条危险指令规则',
+      size: '',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button>' +
+        '<button class="btn ' + (isApprove ? 'btn-approve' : 'btn-danger-solid') + '" type="button" data-action="confirm-approval" data-id="' + esc(view.id) + '" data-decision="' + decision + '">' + icon(isApprove ? 'check' : 'x', 15) + (isApprove ? ' 确认批准并执行' : ' 确认拒绝') + '</button>',
+      onMount: function (root) {
+        const note = root.querySelector('#approval-note');
+        if (note) setTimeout(function () { try { note.focus(); } catch (e) { /* ignore */ } }, 50);
+      }
+    });
+  }
+
+  async function confirmApproval(btn) {
+    const id = btn.dataset.id;
+    const decision = btn.dataset.decision;
+    const noteEl = document.getElementById('approval-note');
+    const note = noteEl ? noteEl.value : '';
+    const errEl = document.getElementById('approval-modal-error');
+    const allBtns = document.querySelectorAll('#modal-root .modal-foot .btn');
+    allBtns.forEach(function (b) { if (b !== btn) b.disabled = true; });
+    setBtnLoading(btn, true, decision === 'approve' ? '正在执行…' : '处理中…');
+    try {
+      const view = await api('/approvals/' + encodeURIComponent(id) + '/' + decision, { method: 'POST', body: { note: note } });
+      closeModal();
+      if (decision === 'approve') {
+        if (view.status === 'approved') {
+          const r = view.result || {};
+          toast('已批准并执行：exit_code=' + (r.exit_code === null || r.exit_code === undefined ? 'null' : r.exit_code) + '，耗时 ' + fmtDuration(r.duration_ms), r.exit_code === 0 ? 'success' : 'warning');
+        } else {
+          toast('已批准，但命令执行失败：' + (view.error || '未知错误'), 'error');
+        }
+      } else {
+        toast('已拒绝该审批申请，命令不会执行', 'success');
+      }
+      state.approvalFilter = 'all';
+      state.approvals.offset = 0;
+      state.lastPendingCount = null;
+      await refreshApprovals(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (err && err.status === 409) {
+        closeModal();
+        toast(err.message || '审批单状态已变化', 'warning');
+        state.lastPendingCount = null;
+        await refreshApprovals(true);
+      } else {
+        allBtns.forEach(function (b) { b.disabled = false; });
+        setBtnLoading(btn, false);
+        if (errEl) {
+          errEl.innerHTML = icon('alert', 15) + '<span>' + esc(err.message || '操作失败') + '</span>';
+          errEl.classList.remove('hidden');
+        } else {
+          toast(err.message || '操作失败', 'error');
+        }
+      }
+    }
+  }
+
+  function openPruneModal() {
+    openModal({
+      title: '清理旧审计日志',
+      subtitle: '永久删除早于指定天数的审计记录，操作不可恢复',
+      size: 'modal-sm',
+      body: '<form data-form="prune-form" id="prune-form"><div class="form-stack">' +
+        '<div class="form-note">' + icon('alert', 15) + '<span>将永久删除早于 N 天的审计日志；当前保留策略与审批单不受影响。本次清理操作本身会写入一条审计日志。</span></div>' +
+        '<div class="field"><label>清理早于多少天的日志 <span class="req">*</span></label><div class="input-affix"><input class="input" type="number" name="days" min="1" max="3650" value="90" required /><span class="affix">天</span></div><div class="hint">例如填 90 表示删除 90 天之前的记录（1–3650 天）。</div></div>' +
+        '<div class="form-error hidden"></div></div></form>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-danger-solid" type="submit" form="prune-form">' + icon('trash', 14) + ' 确认清理</button>'
+    });
+  }
+
+  function openRotateModal() {
+    const rotatable = state.settings && state.settings.token_rotatable;
+    openModal({
+      title: '轮换 MCP 访问令牌？',
+      subtitle: '旧令牌会立即失效，所有使用旧令牌的 MCP 客户端需要更新配置',
+      size: 'modal-sm',
+      noAutoFocus: true,
+      body: '<p class="confirm-text">轮换后，新令牌明文<b>只显示一次</b>，请立即复制并更新到 MCP 客户端配置中；本地 <code class="inline-code">credentials.txt</code> 会同步更新。此操作不可撤销。</p><div class="form-error hidden" id="rotate-error"></div>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="button" data-action="confirm-rotate-token"' + (rotatable ? '' : ' disabled') + '>' + icon('refresh', 15) + ' 确认轮换</button>'
+    });
+  }
+
+  async function confirmRotateToken(btn) {
+    const errEl = document.getElementById('rotate-error');
+    const footBtns = document.querySelectorAll('#modal-root .modal-foot .btn');
+    footBtns.forEach(function (b) { b.disabled = true; });
+    setBtnLoading(btn, true, '轮换中…');
+    try {
+      const res = await api('/settings/rotate-mcp-token', { method: 'POST' });
+      try { state.settings = await api('/settings'); } catch (e) { /* keep */ }
+      const token = res.token;
+      const cred = state.settings ? state.settings.credentials_file : '';
+      openModal({
+        title: '新的 MCP 访问令牌',
+        subtitle: '请立即复制保存；关闭后将不再显示完整明文',
+        size: '',
+        noAutoFocus: true,
+        body: '<div class="form-stack">' +
+          '<div class="exec-notice warn">' + icon('alert', 18) + '<div><b>此令牌明文只显示这一次</b><div>旧令牌已立即失效。请更新所有 MCP 客户端配置后再继续使用。</div></div></div>' +
+          '<div class="copy-row"><code>' + esc(token) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(token) + '" title="复制令牌">' + icon('copy', 16) + '</button></div>' +
+          (cred ? '<div class="hint">本地凭据文件已同步更新：<code class="inline-code">' + esc(cred) + '</code></div>' : '') +
+          '</div>',
+        footer: '<button class="btn btn-primary" type="button" data-modal-close>我已保存，关闭</button>',
+        onMount: function () {
+          state.modalOnClose = function () { refreshRoute(true); };
+        }
+      });
+      toast('MCP 令牌已轮换，旧令牌立即失效', 'success');
+    } catch (err) {
+      if (err && err.status === 401) return;
+      footBtns.forEach(function (b) { b.disabled = false; });
+      setBtnLoading(btn, false);
+      if (errEl) {
+        errEl.innerHTML = icon('alert', 15) + '<span>' + esc(err.message || '轮换失败') + '</span>';
+        errEl.classList.remove('hidden');
+      } else {
+        toast(err.message || '轮换失败', 'error');
+      }
+    }
+  }
+
+  /* ======================================================================
+   * Bulk actions
+   * ==================================================================== */
+
+  async function hostAction(id, action, btn) {
+    const host = (state.hosts || []).find(function (h) { return h.id === id; });
+    iconLoading(btn, true);
+    try {
+      if (action === 'test') {
+        const res = await api('/hosts/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+        const r = res.result || {};
+        toast('连接测试成功：' + (r.latency_ms !== undefined ? r.latency_ms + ' ms · ' : '') + (r.fingerprint || '已通过认证'), 'success');
+      } else {
+        const res = await api('/hosts/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+        const h = res.host || {};
+        const st = (h.runtime && h.runtime.state) || '';
+        if (action === 'connect' || action === 'reconnect') toast((host ? host.name : '主机') + ' 已' + (action === 'connect' ? '连接' : '重连') + '（' + ((HOST_STATES[st] || {}).label || st) + '）', 'success');
+        else if (action === 'disconnect') toast((host ? host.name : '主机') + ' 已断开连接', 'success');
+      }
+    } catch (err) {
+      if (err && err.status === 401) return;
+      toast(err.message || '操作失败', 'error');
+    } finally {
+      iconLoading(btn, false);
+    }
+    if (state.route === 'hosts' || state.route === 'overview') {
+      if (!state.modalOpen) await refreshRoute(true);
+    }
+  }
+
+  async function handleDeleteHost(id) {
+    const host = (state.hosts || []).find(function (h) { return h.id === id; });
+    if (!host) return;
+    openConfirm({
+      title: '删除主机？',
+      message: '确定要删除主机 <b>' + esc(host.environment_name + ' / ' + host.name) + '</b> 吗？',
+      body: '<p class="confirm-text" style="margin-top:8px">删除后将立即关闭该主机的 SSH 连接、停止保活，并从数据库中移除已加密保存的密码 / 私钥；历史审计日志与审批记录会保留。此操作不可恢复。</p>',
+      confirmLabel: '删除主机',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/hosts/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('主机已删除', 'success');
+      }
+    });
+  }
+
+  async function handleDeleteEnv(id) {
+    const env = (state.environments || []).find(function (e) { return e.id === id; });
+    if (!env) return;
+    openConfirm({
+      title: '删除环境？',
+      message: '确定要删除环境 <b>' + esc(env.name) + '</b> 吗？',
+      body: '<p class="confirm-text" style="margin-top:8px">仅当该环境下没有主机时才能删除；如果仍有主机，请先迁移或删除这些主机。</p>',
+      confirmLabel: '删除环境',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/environments/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('环境已删除', 'success');
+      }
+    });
+  }
+
+  async function handleDeleteRule(id) {
+    const rule = ((state.rules && state.rules.custom) || []).find(function (r) { return r.id === id; });
+    if (!rule) return;
+    openConfirm({
+      title: '删除自定义规则？',
+      message: '确定要删除规则 <b>' + esc(rule.name) + '</b> 吗？',
+      body: '<p class="confirm-text" style="margin-top:8px">删除后该规则立即失效，不再参与危险指令检测；历史审计日志中的命中记录不受影响。</p>',
+      confirmLabel: '删除规则',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/rules/custom/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('自定义规则已删除', 'success');
+      }
+    });
+  }
+
+  async function toggleBuiltinRule(el) {
+    const enabled = el.checked;
+    el.disabled = true;
+    try {
+      await api('/rules/builtin/' + encodeURIComponent(el.dataset.id), { method: 'PUT', body: { enabled: enabled } });
+      toast(enabled ? '已启用内置规则' : '已停用内置规则', 'success');
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      el.checked = !enabled;
+      el.disabled = false;
+      toast(err.message || '操作失败', 'error');
+    }
+  }
+
+  async function toggleCustomRule(el) {
+    const rule = ((state.rules && state.rules.custom) || []).find(function (r) { return r.id === el.dataset.id; });
+    if (!rule) { el.checked = !el.checked; return; }
+    const enabled = el.checked;
+    el.disabled = true;
+    try {
+      await api('/rules/custom/' + encodeURIComponent(rule.id), { method: 'PUT', body: {
+        name: rule.name, description: rule.description || '', match_type: rule.match_type, pattern: rule.pattern,
+        action: rule.action, severity: rule.severity, enabled: enabled
+      } });
+      toast(enabled ? '已启用自定义规则' : '已停用自定义规则', 'success');
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      el.checked = !enabled;
+      el.disabled = false;
+      toast(err.message || '操作失败', 'error');
+    }
+  }
+
+  /* ======================================================================
+   * Form submit handlers
+   * ==================================================================== */
+
+  async function handleHostForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const id = fd.get('id');
+    const authType = fd.get('auth_type');
+    const payload = {
+      environment_id: fd.get('environment_id'),
+      name: fd.get('name'),
+      host: fd.get('host'),
+      port: Number(fd.get('port')),
+      username: fd.get('username'),
+      auth_type: authType,
+      description: fd.get('description') || '',
+      host_key_policy: fd.get('host_key_policy'),
+      host_key_fingerprint: fd.get('host_key_fingerprint') || '',
+      keepalive_interval_secs: Number(fd.get('keepalive_interval_secs')),
+      keepalive_max_missed: Number(fd.get('keepalive_max_missed')),
+      connect_timeout_secs: Number(fd.get('connect_timeout_secs')),
+      max_sessions: Number(fd.get('max_sessions')),
+      auto_connect: fd.get('auto_connect') === 'on',
+      enabled: fd.get('enabled') === 'on',
+      clear_passphrase: fd.get('clear_passphrase') === 'on'
+    };
+    if (authType === 'password') {
+      const pw = fd.get('password');
+      if (pw) payload.password = pw;
+    } else {
+      const key = fd.get('private_key');
+      if (key && key.trim()) payload.private_key = key;
+      const pp = fd.get('passphrase');
+      if (pp) payload.passphrase = pp;
+    }
+    if (!payload.name || !payload.host || !payload.username) { showFormError(form, '请填写主机别名、主机地址和登录用户'); return; }
+    if (!(payload.port >= 1 && payload.port <= 65535)) { showFormError(form, '端口必须在 1–65535 之间'); return; }
+    const btn = document.querySelector('button[form="host-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      if (id) {
+        await api('/hosts/' + encodeURIComponent(id), { method: 'PUT', body: payload });
+        toast('主机配置已更新，连接池已按新配置重置', 'success');
+      } else {
+        await api('/hosts', { method: 'POST', body: payload });
+        toast('主机已创建' + (payload.auto_connect && payload.enabled ? '，正在后台建立连接' : ''), 'success');
+      }
+      closeModal();
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+      const el = form.querySelector('.form-error');
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  async function handleEnvForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const id = fd.get('id');
+    const payload = { name: fd.get('name'), description: fd.get('description') || '' };
+    if (!payload.name || !String(payload.name).trim()) { showFormError(form, '请输入环境名称'); return; }
+    const btn = document.querySelector('button[form="env-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      if (id) {
+        await api('/environments/' + encodeURIComponent(id), { method: 'PUT', body: payload });
+        toast('环境已更新', 'success');
+      } else {
+        await api('/environments', { method: 'POST', body: payload });
+        toast('环境已创建', 'success');
+      }
+      closeModal();
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+    }
+  }
+
+  async function handleRuleForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const id = fd.get('id');
+    const payload = {
+      name: fd.get('name'), description: fd.get('description') || '', match_type: fd.get('match_type'),
+      pattern: fd.get('pattern'), action: fd.get('action'), severity: fd.get('severity'), enabled: fd.get('enabled') === 'on'
+    };
+    if (!payload.name || !String(payload.name).trim()) { showFormError(form, '请输入规则名称'); return; }
+    if (!payload.pattern || !String(payload.pattern).trim()) { showFormError(form, '请输入匹配内容'); return; }
+    const btn = document.querySelector('button[form="rule-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      if (id) {
+        await api('/rules/custom/' + encodeURIComponent(id), { method: 'PUT', body: payload });
+        toast('自定义规则已更新', 'success');
+      } else {
+        await api('/rules/custom', { method: 'POST', body: payload });
+        toast('自定义规则已创建', 'success');
+      }
+      closeModal();
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+    }
+  }
+
+  async function handleRuleTest(form) {
+    const input = form.querySelector('#rule-test-input');
+    const box = document.getElementById('rule-test-result');
+    const btn = form.querySelector('button[type=submit]');
+    const command = input ? input.value : '';
+    if (!command.trim()) { if (box) box.innerHTML = ''; if (input) input.focus(); return; }
+    setBtnLoading(btn, true, '检测中…');
+    try {
+      const res = await api('/rules/test', { method: 'POST', body: { command: command } });
+      if (box) box.innerHTML = renderRuleTestResult(res);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      if (box) box.innerHTML = '<div class="form-error">' + icon('alert', 15) + '<span>' + esc(err.message || '检测失败') + '</span></div>';
+    } finally {
+      setBtnLoading(btn, false);
+    }
+  }
+
+  async function handleAuditFilter(form) {
+    const fd = new FormData(form);
+    state.auditFilters = {
+      q: String(fd.get('q') || ''),
+      category: String(fd.get('category') || ''),
+      status: String(fd.get('status') || ''),
+      level: String(fd.get('level') || ''),
+      environment_id: String(fd.get('environment_id') || ''),
+      since: String(fd.get('since') || 'all')
+    };
+    state.audit.offset = 0;
+    await fetchAuditAndRender();
+  }
+
+  async function handleSettingsForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const payload = {
+      audit_retention_days: Number(fd.get('audit_retention_days')),
+      approval_timeout_secs: Number(fd.get('approval_timeout_secs'))
+    };
+    if (!(payload.audit_retention_days >= 0 && payload.audit_retention_days <= 3650)) { showFormError(form, '审计日志保留天数必须在 0–3650 之间'); return; }
+    if (!(payload.approval_timeout_secs >= 30 && payload.approval_timeout_secs <= 3600)) { showFormError(form, '人工审批超时必须在 30–3600 秒之间'); return; }
+    const btn = form.querySelector('button[type=submit]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      state.settings = await api('/settings', { method: 'PUT', body: payload });
+      toast('策略设置已保存', 'success');
+      renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+    }
+  }
+
+  async function handlePasswordForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const current = String(fd.get('current_password') || '');
+    const next = String(fd.get('new_password') || '');
+    const confirm = String(fd.get('confirm_password') || '');
+    if (!current) { showFormError(form, '请输入当前密码'); return; }
+    if (next.length < 8) { showFormError(form, '新密码至少需要 8 个字符'); return; }
+    if (next !== confirm) { showFormError(form, '两次输入的新密码不一致'); return; }
+    const btn = form.querySelector('button[type=submit]');
+    setBtnLoading(btn, true, '更新中…');
+    try {
+      await api('/auth/password', { method: 'PUT', body: { current_password: current, new_password: next } });
+      form.reset();
+      setBtnLoading(btn, false);
+      toast('管理员密码已修改，所有登录会话已失效，请使用新密码重新登录', 'success');
+      state.authenticated = false;
+      stopPolling();
+      setTimeout(function () { renderLogin(); }, 600);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '修改失败');
+    }
+  }
+
+  async function handlePruneForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const days = Number(fd.get('days'));
+    if (!(days >= 1 && days <= 3650)) { showFormError(form, '清理天数必须在 1–3650 之间'); return; }
+    const btn = document.querySelector('button[form="prune-form"]');
+    setBtnLoading(btn, true, '清理中…');
+    try {
+      const res = await api('/audit/prune', { method: 'POST', body: { days: days } });
+      closeModal();
+      toast(res.deleted > 0 ? ('已清理 ' + res.deleted + ' 条超过 ' + days + ' 天的审计日志') : ('没有早于 ' + days + ' 天的审计日志'), res.deleted > 0 ? 'success' : 'info');
+      state.audit.offset = 0;
+      await fetchAuditAndRender();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '清理失败');
+    }
+  }
+
+  async function copyText(text, btn) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.setAttribute('readonly', 'readonly');
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy failed');
+      }
+      toast('已复制到剪贴板', 'success');
+      if (btn) {
+        const orig = btn.innerHTML;
+        btn.innerHTML = icon('check', 15);
+        setTimeout(function () { if (btn.isConnected) btn.innerHTML = orig; }, 1400);
+      }
+    } catch (e) {
+      toast('复制失败，请手动选择文本复制', 'error');
+    }
+  }
+
+  /* ======================================================================
+   * Polling
+   * ==================================================================== */
+
+  function startPolling() {
+    stopPolling();
+    state.pollTimer = setInterval(pollTick, 4000);
+    state.tickTimer = setInterval(tickCountdowns, 1000);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    if (state.tickTimer) clearInterval(state.tickTimer);
+    if (state.expireTimer) clearTimeout(state.expireTimer);
+    state.pollTimer = null;
+    state.tickTimer = null;
+    state.expireTimer = null;
+  }
+
+  async function pollPendingCount() {
+    try {
+      const data = await api('/approvals?status=pending&limit=1');
+      const prev = state.lastPendingCount;
+      if (prev !== null && data.pending_count > prev) {
+        toast('有新的危险命令等待审批（当前 ' + data.pending_count + ' 条）', 'warning');
+      }
+      state.lastPendingCount = data.pending_count;
+      updatePendingBadge(data.pending_count);
+    } catch (e) { /* silent */ }
+  }
+
+  async function pollTick() {
+    if (!state.authenticated || document.visibilityState !== 'visible') return;
+    if (state.route === 'approvals') {
+      await refreshApprovals(true);
+      return;
+    }
+    await pollPendingCount();
+    if ((state.route === 'overview' || state.route === 'hosts') && !state.modalOpen && !isTyping()) {
+      await refreshRoute(true);
+    }
+  }
+
+  /* ======================================================================
+   * Event delegation
+   * ==================================================================== */
+
+  async function onClick(e) {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const action = el.dataset.action;
+    const id = el.dataset.id;
+
+    // Copy is allowed from modals/drawers too.
+    if (action === 'copy-text') { e.preventDefault(); await copyText(el.dataset.copy || '', el); return; }
+    if (action === 'close-drawer' || action === 'close-drawer-backdrop') { closeDrawer(); return; }
+    if (action === 'goto-approvals') {
+      closeModal();
+      state.approvalFilter = 'pending';
+      state.approvals.offset = 0;
+      if (state.route === 'approvals') await refreshApprovals(false);
+      else location.hash = '#/approvals';
+      return;
+    }
+    if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
+    if (action === 'confirm-rotate-token') { e.preventDefault(); await confirmRotateToken(el); return; }
+
+    // If the click is inside a modal, only handle specific modal-related actions above.
+    if (el.closest('#modal-root')) return;
+
+    switch (action) {
+      case 'logout': {
+        try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
+        state.authenticated = false;
+        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null;
+        renderLogin();
+        break;
+      }
+      case 'toggle-nav': {
+        const sb = document.getElementById('sidebar'); const bd = document.getElementById('nav-backdrop');
+        if (sb) sb.classList.toggle('open'); if (bd) bd.classList.toggle('show');
+        break;
+      }
+      case 'close-nav': closeMobileNav(); break;
+      case 'refresh-route': await refreshRoute(true); break;
+      case 'retry-route': await refreshRoute(false); break;
+      case 'open-add-host': openHostModal(null, el.dataset.env || null); break;
+      case 'edit-host': {
+        const host = (state.hosts || []).find(function (h) { return h.id === id; });
+        if (host) openHostModal(host);
+        break;
+      }
+      case 'delete-host': await handleDeleteHost(id); break;
+      case 'host-exec': {
+        const host = (state.hosts || []).find(function (h) { return h.id === id; });
+        if (host) openExecModal(host);
+        else {
+          // Overview page: resolve from cached overview environments.
+          let found = null;
+          ((state.overview && state.overview.environments) || []).forEach(function (env) { (env.hosts || []).forEach(function (h) { if (h.id === id) found = h; }); });
+          if (found) openExecModal(found);
+        }
+        break;
+      }
+      case 'host-test': await hostAction(id, 'test', el); break;
+      case 'host-connect': await hostAction(id, 'connect', el); break;
+      case 'host-disconnect': await hostAction(id, 'disconnect', el); break;
+      case 'host-reconnect': await hostAction(id, 'reconnect', el); break;
+      case 'clear-host-filters': state.hostFilters = { q: '', env: '', status: '' }; renderPage(); break;
+      case 'open-add-env': openEnvModal(null); break;
+      case 'edit-env': {
+        const env = (state.environments || []).find(function (x) { return x.id === id; });
+        if (env) openEnvModal(env);
+        break;
+      }
+      case 'delete-env': await handleDeleteEnv(id); break;
+      case 'env-view-hosts': {
+        state.hostFilters = { q: '', env: id, status: 'all' };
+        if (state.route === 'hosts') await refreshRoute(true); else location.hash = '#/hosts';
+        break;
+      }
+      case 'open-add-rule': openRuleModal(null); break;
+      case 'edit-rule': {
+        const rule = ((state.rules && state.rules.custom) || []).find(function (r) { return r.id === id; });
+        if (rule) openRuleModal(rule);
+        break;
+      }
+      case 'delete-rule': await handleDeleteRule(id); break;
+      case 'approval-filter': {
+        state.approvalFilter = el.dataset.filter || 'pending';
+        state.approvals.offset = 0;
+        await refreshApprovals(false);
+        break;
+      }
+      case 'approval-refresh': await refreshApprovals(true); break;
+      case 'approval-approve':
+      case 'approval-reject': {
+        const view = (state.approvals.items || []).find(function (v) { return v.id === id; });
+        if (view) openApprovalDecisionModal(view, action === 'approval-approve' ? 'approve' : 'reject');
+        break;
+      }
+      case 'open-audit': {
+        if (state.route === 'audit') openAuditDrawer(id);
+        else { state.pendingAuditOpen = id; location.hash = '#/audit'; }
+        break;
+      }
+      case 'audit-detail': await openAuditDrawer(id); break;
+      case 'audit-refresh': await refreshRoute(true); break;
+      case 'audit-export': await exportAuditCsv(el); break;
+      case 'audit-prune': openPruneModal(); break;
+      case 'audit-page': {
+        const dir = el.dataset.dir;
+        if (dir === 'prev') state.audit.offset = Math.max(0, state.audit.offset - state.audit.limit);
+        else state.audit.offset = state.audit.offset + state.audit.limit;
+        await fetchAuditAndRender();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      }
+      case 'audit-reset': {
+        state.auditFilters = { q: '', category: '', status: '', level: '', environment_id: '', since: 'all' };
+        state.audit.offset = 0;
+        await fetchAuditAndRender();
+        break;
+      }
+      case 'rotate-token': openRotateModal(); break;
+      default: break;
+    }
+
+    // Close the mobile drawer after following an in-sidebar link.
+    if (el.closest('#sidebar') && el.tagName === 'A') closeMobileNav();
+  }
+
+  async function onChange(e) {
+    const t = e.target;
+    if (!t) return;
+    if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; updateHostsTableOnly(); return; }
+    if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; updateHostsTableOnly(); return; }
+    if (t.dataset && t.dataset.change === 'toggle-builtin-rule') { await toggleBuiltinRule(t); return; }
+    if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
+  }
+
+  function onInput(e) {
+    const t = e.target;
+    if (!t) return;
+    if (t.id === 'host-search') {
+      state.hostFilters.q = t.value;
+      updateHostsTableOnly();
+    }
+  }
+
+  async function onSubmit(e) {
+    const form = e.target.closest('form[data-form]');
+    if (!form) return;
+    e.preventDefault();
+    const kind = form.dataset.form;
+    try {
+      switch (kind) {
+        case 'login': await handleLogin(form); break;
+        case 'host-form': await handleHostForm(form); break;
+        case 'env-form': await handleEnvForm(form); break;
+        case 'rule-form': await handleRuleForm(form); break;
+        case 'rule-test-form': await handleRuleTest(form); break;
+        case 'quick-exec-form': await handleQuickExec(form); break;
+        case 'audit-filter-form': await handleAuditFilter(form); break;
+        case 'settings-form': await handleSettingsForm(form); break;
+        case 'password-form': await handlePasswordForm(form); break;
+        case 'prune-form': await handlePruneForm(form); break;
+        default: break;
+      }
+    } catch (err) {
+      if (err && err.status === 401) return;
+      toast((err && err.message) || '操作失败', 'error');
+    }
+  }
+
+  function onKeyDown(e) {
+    if (e.key !== 'Escape') return;
+    const drawer = document.getElementById('drawer-root');
+    if (drawer && drawer.innerHTML) { closeDrawer(); return; }
+    if (state.modalOpen) closeModal();
+  }
+
+  async function init() {
+    document.addEventListener('click', onClick);
+    document.addEventListener('change', onChange);
+    document.addEventListener('input', onInput);
+    document.addEventListener('submit', onSubmit);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('hashchange', function () { onRouteChange(); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && state.authenticated) pollTick();
+    });
+    const ok = await checkAuth();
+    if (ok) await enterApp(); else renderLogin();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

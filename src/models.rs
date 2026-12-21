@@ -1,0 +1,711 @@
+//! Shared domain models for hosts, rules, approvals and command execution.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::crypto::normalize_fingerprint;
+
+pub const DEFAULT_KEEPALIVE_INTERVAL_SECS: u32 = 30;
+pub const DEFAULT_KEEPALIVE_MAX_MISSED: u32 = 3;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
+pub const DEFAULT_MAX_SESSIONS: u32 = 4;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_OUTPUT_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+pub const MIN_OUTPUT_BYTES_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthType {
+    Password,
+    PrivateKey,
+}
+
+impl AuthType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthType::Password => "password",
+            AuthType::PrivateKey => "private_key",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "password" => Ok(AuthType::Password),
+            "private_key" => Ok(AuthType::PrivateKey),
+            other => Err(format!("unsupported auth_type: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKeyPolicy {
+    Strict,
+    AcceptNew,
+    Insecure,
+}
+
+impl HostKeyPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HostKeyPolicy::Strict => "strict",
+            HostKeyPolicy::AcceptNew => "accept_new",
+            HostKeyPolicy::Insecure => "insecure",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "strict" => Ok(HostKeyPolicy::Strict),
+            "accept_new" => Ok(HostKeyPolicy::AcceptNew),
+            "insecure" => Ok(HostKeyPolicy::Insecure),
+            other => Err(format!("unsupported host_key_policy: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Environment {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub host_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostView {
+    pub id: String,
+    pub environment_id: String,
+    pub environment_name: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub has_password: bool,
+    pub has_private_key: bool,
+    pub has_passphrase: bool,
+    pub host_key_policy: HostKeyPolicy,
+    pub host_key_fingerprint: Option<String>,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_max_missed: u32,
+    pub connect_timeout_secs: u32,
+    pub max_sessions: u32,
+    pub auto_connect: bool,
+    pub enabled: bool,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub runtime: HostRuntime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostRuntime {
+    /// disabled | disconnected | connecting | online | degraded | reconnecting | offline
+    pub state: String,
+    pub connected_at: Option<String>,
+    pub last_keepalive_at: Option<String>,
+    pub last_error: Option<String>,
+    pub keepalive_failures: u32,
+    pub reconnect_attempts: u32,
+    pub active_sessions: u32,
+}
+
+impl Default for HostRuntime {
+    fn default() -> Self {
+        Self {
+            state: "disconnected".into(),
+            connected_at: None,
+            last_keepalive_at: None,
+            last_error: None,
+            keepalive_failures: 0,
+            reconnect_attempts: 0,
+            active_sessions: 0,
+        }
+    }
+}
+
+impl HostRuntime {
+    pub fn disabled() -> Self {
+        Self {
+            state: "disabled".into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Raw host payload accepted by the admin API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HostInput {
+    pub environment_id: String,
+    pub name: String,
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    pub username: String,
+    pub auth_type: AuthType,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub private_key: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_passphrase: bool,
+    #[serde(default)]
+    pub host_key_policy: Option<HostKeyPolicy>,
+    #[serde(default)]
+    pub host_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub keepalive_max_missed: Option<u32>,
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub max_sessions: Option<u32>,
+    #[serde(default)]
+    pub auto_connect: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Validated host payload with concrete defaults.
+#[derive(Debug, Clone)]
+pub struct ValidatedHostInput {
+    pub environment_id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_type: AuthType,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub passphrase: Option<String>,
+    pub clear_passphrase: bool,
+    pub host_key_policy: HostKeyPolicy,
+    /// `None` means "not supplied"; `Some("")` is normalized to `Some(None)` via `fingerprint_supplied`.
+    pub host_key_fingerprint: Option<String>,
+    pub fingerprint_supplied: bool,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_max_missed: u32,
+    pub connect_timeout_secs: u32,
+    pub max_sessions: u32,
+    pub auto_connect: bool,
+    pub enabled: bool,
+    pub description: Option<String>,
+}
+
+fn validate_identifier(value: &str, label: &str, max_len: usize) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(format!("{label}长度不能超过 {max_len} 个字符"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+    {
+        return Err(format!("{label}不能包含空白、斜杠或控制字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_environment_name(name: &str) -> Result<String, String> {
+    validate_identifier(name, "环境名称", 64)
+}
+
+impl HostInput {
+    pub fn validate(&self) -> Result<ValidatedHostInput, String> {
+        let environment_id = self.environment_id.trim().to_string();
+        if environment_id.is_empty() {
+            return Err("必须选择所属环境".into());
+        }
+        let name = validate_identifier(&self.name, "主机别名", 64)?;
+
+        let host = self.host.trim().to_string();
+        if host.is_empty() {
+            return Err("主机地址不能为空".into());
+        }
+        if host.len() > 253 {
+            return Err("主机地址过长".into());
+        }
+        if host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+        {
+            return Err("主机地址不能包含空白、斜杠或控制字符".into());
+        }
+
+        let port = self.port.unwrap_or(22);
+        if port == 0 {
+            return Err("端口必须在 1-65535 之间".into());
+        }
+
+        let username = self.username.trim().to_string();
+        if username.is_empty() {
+            return Err("用户名不能为空".into());
+        }
+        if username.chars().count() > 64
+            || username
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("用户名格式不合法".into());
+        }
+
+        let password = self.password.clone().filter(|s| !s.is_empty());
+        let private_key = self
+            .private_key
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let passphrase = self.passphrase.clone().filter(|s| !s.is_empty());
+
+        let keepalive_interval_secs = self
+            .keepalive_interval_secs
+            .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL_SECS);
+        if !(1..=3600).contains(&keepalive_interval_secs) {
+            return Err("保活间隔必须在 1-3600 秒之间".into());
+        }
+        let keepalive_max_missed = self
+            .keepalive_max_missed
+            .unwrap_or(DEFAULT_KEEPALIVE_MAX_MISSED);
+        if !(1..=10).contains(&keepalive_max_missed) {
+            return Err("最大连续失败次数必须在 1-10 之间".into());
+        }
+        let connect_timeout_secs = self
+            .connect_timeout_secs
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+        if !(1..=60).contains(&connect_timeout_secs) {
+            return Err("连接超时必须在 1-60 秒之间".into());
+        }
+        let max_sessions = self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS);
+        if !(1..=32).contains(&max_sessions) {
+            return Err("最大并发会话数必须在 1-32 之间".into());
+        }
+
+        let description = self
+            .description
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(desc) = &description {
+            if desc.chars().count() > 500 {
+                return Err("备注不能超过 500 个字符".into());
+            }
+        }
+
+        let fingerprint_supplied = self.host_key_fingerprint.is_some();
+        let host_key_fingerprint = self
+            .host_key_fingerprint
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_fingerprint);
+
+        Ok(ValidatedHostInput {
+            environment_id,
+            name,
+            host,
+            port,
+            username,
+            auth_type: self.auth_type,
+            password,
+            private_key,
+            passphrase,
+            clear_passphrase: self.clear_passphrase,
+            host_key_policy: self.host_key_policy.unwrap_or(HostKeyPolicy::AcceptNew),
+            host_key_fingerprint,
+            fingerprint_supplied,
+            keepalive_interval_secs,
+            keepalive_max_missed,
+            connect_timeout_secs,
+            max_sessions,
+            auto_connect: self.auto_connect.unwrap_or(true),
+            enabled: self.enabled.unwrap_or(true),
+            description,
+        })
+    }
+}
+
+pub fn validate_environment_description(description: Option<&str>) -> Result<Option<String>, String> {
+    let trimmed = description.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(desc) = &trimmed {
+        if desc.chars().count() > 500 {
+            return Err("环境描述不能超过 500 个字符".into());
+        }
+    }
+    Ok(trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Command execution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    pub command: String,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+}
+
+impl ExecRequest {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExecOutcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i64>,
+    pub signal: Option<String>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequirement {
+    pub approval_id: String,
+    pub expires_at: String,
+    pub timeout_secs: u64,
+    pub matches: Vec<RuleMatch>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedInfo {
+    pub message: String,
+    pub matches: Vec<RuleMatch>,
+}
+
+// ---------------------------------------------------------------------------
+// Dangerous command rules
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    Approval,
+    Block,
+}
+
+impl RuleAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RuleAction::Approval => "approval",
+            RuleAction::Block => "block",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "approval" => Ok(RuleAction::Approval),
+            "block" => Ok(RuleAction::Block),
+            other => Err(format!("unsupported rule action: {other}")),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RuleAction::Approval => "人工审批",
+            RuleAction::Block => "直接阻止",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleSeverity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl RuleSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RuleSeverity::Low => "low",
+            RuleSeverity::Medium => "medium",
+            RuleSeverity::High => "high",
+            RuleSeverity::Critical => "critical",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "low" => Ok(RuleSeverity::Low),
+            "medium" => Ok(RuleSeverity::Medium),
+            "high" => Ok(RuleSeverity::High),
+            "critical" => Ok(RuleSeverity::Critical),
+            other => Err(format!("unsupported rule severity: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub pattern: String,
+    /// builtin | keyword | regex
+    pub match_type: String,
+    pub action: RuleAction,
+    pub severity: RuleSeverity,
+    pub category: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustomRuleInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// keyword | regex
+    pub match_type: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub action: Option<RuleAction>,
+    #[serde(default)]
+    pub severity: Option<RuleSeverity>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleMatch {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub description: String,
+    pub severity: RuleSeverity,
+    pub action: RuleAction,
+    /// Short snippet around the matched text (never contains credentials).
+    pub matched_text: String,
+    pub builtin: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Approval workflow
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approving,
+    Approved,
+    Failed,
+    Rejected,
+    Expired,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approving => "approving",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Failed => "failed",
+            ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::Expired => "expired",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "pending" => Ok(ApprovalStatus::Pending),
+            "approving" => Ok(ApprovalStatus::Approving),
+            "approved" => Ok(ApprovalStatus::Approved),
+            "failed" => Ok(ApprovalStatus::Failed),
+            "rejected" => Ok(ApprovalStatus::Rejected),
+            "expired" => Ok(ApprovalStatus::Expired),
+            other => Err(format!("unsupported approval status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalView {
+    pub id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub status: ApprovalStatus,
+    pub host_id: String,
+    pub host_name: String,
+    pub environment_id: Option<String>,
+    pub environment_name: Option<String>,
+    pub requester: String,
+    pub source_ip: Option<String>,
+    pub justification: Option<String>,
+    pub command: String,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub matches: Vec<RuleMatch>,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+    pub decision_note: Option<String>,
+    pub result: Option<ExecOutcome>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalPage {
+    pub items: Vec<ApprovalView>,
+    pub total: i64,
+    pub pending_count: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// A parsed row from the `approvals` table.
+#[derive(Debug, Clone)]
+pub struct ApprovalRow {
+    pub id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub status: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub environment_id: Option<String>,
+    pub environment_name: Option<String>,
+    pub requester: String,
+    pub source_ip: Option<String>,
+    pub justification: Option<String>,
+    pub command: String,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub matches: Value,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+    pub decision_note: Option<String>,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+impl ApprovalRow {
+    pub fn into_view(self) -> ApprovalView {
+        let status = ApprovalStatus::parse(&self.status).unwrap_or(ApprovalStatus::Pending);
+        let matches: Vec<RuleMatch> = serde_json::from_value(self.matches).unwrap_or_default();
+        let result: Option<ExecOutcome> = self
+            .result
+            .and_then(|v| serde_json::from_value(v).ok());
+        ApprovalView {
+            id: self.id,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            status,
+            host_id: self.host_id,
+            host_name: self.host_name,
+            environment_id: self.environment_id,
+            environment_name: self.environment_name,
+            requester: self.requester,
+            source_ip: self.source_ip,
+            justification: self.justification,
+            command: self.command,
+            timeout_secs: self.timeout_secs,
+            max_output_bytes: self.max_output_bytes,
+            matches,
+            decided_at: self.decided_at,
+            decided_by: self.decided_by,
+            decision_note: self.decision_note,
+            result,
+            error: self.error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_host_input() -> HostInput {
+        HostInput {
+            environment_id: "env-1".into(),
+            name: "web-1".into(),
+            host: "10.0.0.1".into(),
+            port: None,
+            username: "root".into(),
+            auth_type: AuthType::Password,
+            password: Some("pw".into()),
+            private_key: None,
+            passphrase: None,
+            clear_passphrase: false,
+            host_key_policy: None,
+            host_key_fingerprint: None,
+            keepalive_interval_secs: None,
+            keepalive_max_missed: None,
+            connect_timeout_secs: None,
+            max_sessions: None,
+            auto_connect: None,
+            enabled: None,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn host_defaults_are_applied() {
+        let v = base_host_input().validate().unwrap();
+        assert_eq!(v.port, 22);
+        assert_eq!(v.keepalive_interval_secs, 30);
+        assert_eq!(v.keepalive_max_missed, 3);
+        assert_eq!(v.connect_timeout_secs, 10);
+        assert_eq!(v.max_sessions, 4);
+        assert!(v.auto_connect);
+        assert!(v.enabled);
+        assert_eq!(v.host_key_policy, HostKeyPolicy::AcceptNew);
+    }
+
+    #[test]
+    fn host_rejects_bad_values() {
+        let mut input = base_host_input();
+        input.name = "bad name".into();
+        assert!(input.validate().is_err());
+
+        let mut input = base_host_input();
+        input.keepalive_interval_secs = Some(0);
+        assert!(input.validate().is_err());
+
+        let mut input = base_host_input();
+        input.port = Some(0);
+        assert!(input.validate().is_err());
+
+        let mut input = base_host_input();
+        input.host = "a b".into();
+        assert!(input.validate().is_err());
+    }
+
+    #[test]
+    fn fingerprint_is_normalized() {
+        let mut input = base_host_input();
+        input.host_key_fingerprint = Some("256 SHA256:abcDEF root@host (ED25519)".into());
+        let v = input.validate().unwrap();
+        assert_eq!(v.host_key_fingerprint.as_deref(), Some("SHA256:abcDEF"));
+        assert!(v.fingerprint_supplied);
+    }
+
+    #[test]
+    fn empty_password_becomes_none() {
+        let mut input = base_host_input();
+        input.password = Some(String::new());
+        let v = input.validate().unwrap();
+        assert!(v.password.is_none());
+    }
+}
