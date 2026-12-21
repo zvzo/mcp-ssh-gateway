@@ -29,6 +29,7 @@ use crate::models::{
     MIN_OUTPUT_BYTES_LIMIT,
 };
 use crate::policy;
+use crate::update::{self, UpdateError};
 use crate::ssh::SshErrorKind;
 
 pub const SESSION_COOKIE: &str = "smg_session";
@@ -1525,6 +1526,96 @@ pub async fn update_settings(
         json!({"changed": changed, "message": "系统设置已更新"}),
     );
     Ok(Json(settings_json(&state)))
+}
+
+// ---------------------------------------------------------------------------
+// Update check & self-upgrade (GitHub Releases)
+// ---------------------------------------------------------------------------
+
+fn update_error(err: UpdateError) -> ApiError {
+    match err {
+        UpdateError::BadRequest(m) => ApiError::bad_request(m),
+        UpdateError::Upstream(m) => ApiError::new(StatusCode::BAD_GATEWAY, "update_failed", m),
+        UpdateError::Internal(m) => ApiError::internal(m),
+    }
+}
+
+pub async fn get_update(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(update::status_json(&state)))
+}
+
+pub async fn check_update(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    match update::check_for_update(&state, "manual").await {
+        Ok(result) => {
+            update::audit_manual_check(&state, "admin", auth.source_ip.as_deref(), &result);
+            Ok(Json(result))
+        }
+        Err(err) => {
+            update::audit_check_failed(&state, "admin", auth.source_ip.as_deref(), err.message());
+            Err(update_error(err))
+        }
+    }
+}
+
+/// Start downloading & installing the update. The request returns immediately
+/// and progress is polled via `GET /api/update/progress` (or `/api/update`).
+pub async fn install_update(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    update::start_install(&state, "admin", auth.source_ip.as_deref())
+        .await
+        .map(Json)
+        .map_err(update_error)
+}
+
+pub async fn update_progress(_auth: AdminAuth) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(update::current_job()).unwrap_or_else(|_| json!({}))))
+}
+
+/// Defer the installed update to the next natural service start.
+pub async fn defer_restart(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    update::defer_restart(&state, "admin", auth.source_ip.as_deref())
+        .map(Json)
+        .map_err(update_error)
+}
+
+/// Restart the gateway process now so the installed update takes effect.
+pub async fn restart_restart(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    update::schedule_restart(&state, "admin", auth.source_ip.as_deref())
+        .map(Json)
+        .map_err(update_error)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePrefsInput {
+    pub auto_check: bool,
+}
+
+pub async fn update_update_settings(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Json(input): Json<UpdatePrefsInput>,
+) -> ApiResult<Json<Value>> {
+    update::set_auto_check(&state, input.auto_check).map_err(update_error)?;
+    update::audit_auto_check_toggled(&state, "admin", auth.source_ip.as_deref(), input.auto_check);
+    if input.auto_check {
+        // If no check happened in the last 24h, run one right away.
+        update::kick_background_check(&state);
+    }
+    Ok(Json(update::status_json(&state)))
 }
 
 // ---------------------------------------------------------------------------

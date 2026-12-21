@@ -11,3 +11,4 @@ pub mod policy;
 pub mod server;
 pub mod ssh;
 pub mod ui;
+pub mod update;

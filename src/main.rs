@@ -234,6 +234,14 @@ async fn run_mcp_proxy(args: McpProxyArgs) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() {
+    // On Windows the restarted process is launched before the old one exits;
+    // wait briefly so the listening port (and database files) are released.
+    if let Ok(ms) = std::env::var(ssh_mcp_gateway::update::RESTART_DELAY_ENV) {
+        std::env::remove_var(ssh_mcp_gateway::update::RESTART_DELAY_ENV);
+        if let Ok(ms) = ms.trim().parse::<u64>() {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+        }
+    }
     let cli = Cli::parse();
     let result = match cli.command {
         None => run_serve(cli.serve).await,

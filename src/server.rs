@@ -114,7 +114,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/tokens/{id}",
             put(api::update_token).delete(api::delete_token),
         )
-        .route("/api/tokens/{id}/rotate", post(api::rotate_token));
+        .route("/api/tokens/{id}/rotate", post(api::rotate_token))
+        // Update check & self-upgrade (GitHub Releases)
+        .route("/api/update", get(api::get_update))
+        .route("/api/update/check", post(api::check_update))
+        .route("/api/update/install", post(api::install_update))
+        .route("/api/update/progress", get(api::update_progress))
+        .route("/api/update/defer-restart", post(api::defer_restart))
+        .route("/api/update/restart", post(api::restart_restart))
+        .route("/api/update/settings", put(api::update_update_settings));
 
     if state.runtime().ui_enabled {
         router = router

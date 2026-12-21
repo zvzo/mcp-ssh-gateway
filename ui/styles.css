@@ -673,3 +673,34 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
   .token-item-actions { max-width: none; justify-content: flex-start; }
   .modal-foot .foot-left { display: none; }
 }
+
+/* Version & update card */
+.update-box { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+.update-box.has-update { background: var(--accent-soft); border-color: var(--accent-line); }
+.update-box-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.update-box-head .hint { margin-left: auto; }
+.release-notes { margin-top: 10px; font-size: 12px; }
+.release-notes summary { cursor: pointer; color: var(--text-2); font-weight: 600; }
+.release-notes pre { margin: 8px 0 0; padding: 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.55; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.update-actions .btn { text-decoration: none; }
+.update-progress { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+.update-progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 12px; }
+.update-progress-msg { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+.update-progress-meta { color: var(--text-3); font-size: 11.5px; }
+.progress { height: 8px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.progress-bar { height: 100%; border-radius: 999px; background: var(--accent); transition: width .25s ease; }
+.progress.success .progress-bar { background: var(--green); }
+.progress.danger .progress-bar { background: var(--red); }
+.progress.indeterminate .progress-bar { animation: update-progress-pulse 1.2s ease-in-out infinite alternate; }
+@keyframes update-progress-pulse { from { opacity: .45; } to { opacity: 1; } }
+
+/* Restart-to-update */
+.update-restart .form-note { margin-top: 12px; }
+.update-restart .update-actions { margin-top: 8px; }
+.restart-overlay { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(11, 22, 38, .55); backdrop-filter: blur(3px); }
+.restart-card { width: min(380px, 100%); padding: 26px 24px; border-radius: 16px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 24px 60px -20px rgba(11, 22, 38, .45); text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.restart-card b { font-size: 15px; color: var(--text); }
+.restart-card p { margin: 0; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+.restart-spinner { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--accent-soft); border-top-color: var(--accent); animation: restart-spin .8s linear infinite; }
+@keyframes restart-spin { to { transform: rotate(360deg); } }

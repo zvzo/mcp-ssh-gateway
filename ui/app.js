@@ -79,7 +79,7 @@
     'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
-    'settings.updated': '更新系统设置', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+    'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
   };
 
   const TOKEN_STATUS = {
@@ -101,6 +101,8 @@
     rules: null,
     settings: null,
     tokens: null,
+    update: null,
+    updatePollTimer: null,
     approvals: { filter: 'pending', items: [], total: 0, pending_count: 0, limit: 30, offset: 0, loaded: false },
     lastPendingCount: null,
     hostFilters: { q: '', env: '', status: '' },
@@ -197,6 +199,14 @@
     if (d > 0) return d + ' 天 ' + h + ' 小时';
     if (h > 0) return h + ' 小时 ' + m + ' 分钟';
     return m + ' 分钟';
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
   }
 
   function actionLabel(a) { return ACTION_LABELS[a] || a || '事件'; }
@@ -747,10 +757,12 @@
         await fetchAudit();
         if (state.route !== route) return;
       } else if (route === 'settings') {
-        const results = await Promise.all([api('/settings'), api('/tokens')]);
+        const results = await Promise.all([api('/settings'), api('/tokens'), api('/update')]);
         if (state.route !== route) return;
         state.settings = results[0];
         state.tokens = results[1];
+        state.update = results[2];
+        if (state.update && state.update.install && state.update.install.running) startUpdatePolling();
       }
       state.loading = false;
       state.loadError = null;
@@ -1521,7 +1533,247 @@
         '<div class="field"><label>确认新密码</label><input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="再次输入新密码" /></div></div>' +
         '<div class="form-error hidden"></div><div style="display:flex;justify-content:flex-end"><button class="btn btn-dark" type="submit">' + icon('check', 15) + ' 更新密码</button></div>' +
       '</div></form></div></div>';
-    return head + '<div class="settings-grid"><div class="stack">' + renderTokensCard() + mcpCard + policyCard + '</div><div class="stack">' + runtimeCard + passwordCard + '</div></div>';
+    return head + '<div class="settings-grid"><div class="stack">' + renderTokensCard() + mcpCard + policyCard + '</div><div class="stack">' + renderUpdateCard() + runtimeCard + passwordCard + '</div></div>';
+  }
+
+  /* ======================================================================
+   * Version & update (GitHub Releases)
+   * ==================================================================== */
+
+  function renderUpdateCard() {
+    const u = state.update;
+    if (!u) return '';
+    const latest = u.latest || {};
+    const platform = u.platform || '';
+    const sourceLabel = { manual: '手动检查', startup: '首次启动后台检查', daily: '每日后台检查' }[u.last_checked_by] || u.last_checked_by || '';
+    let status = '';
+    if (u.has_update) {
+      const upgradeBtn = u.can_self_install
+        ? '<button class="btn btn-primary btn-sm" type="button" data-action="update-install">' + icon('download', 14) + ' 下载并升级到 v' + esc(latest.version) + '</button>'
+        : '';
+      const links = '<a class="btn btn-sm" href="' + esc(latest.url || '#') + '" target="_blank" rel="noopener noreferrer">' + icon('arrow', 14) + ' 查看 Release</a>' +
+        (latest.asset_url ? '<a class="btn btn-sm" href="' + esc(latest.asset_url) + '" target="_blank" rel="noopener noreferrer">' + icon('download', 14) + ' 手动下载</a>' : '');
+      const notes = latest.notes ? '<details class="release-notes"><summary>查看更新说明</summary><pre>' + esc(latest.notes) + '</pre></details>' : '';
+      let warn = '';
+      if (!u.can_self_install) {
+        warn = '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>' +
+          (latest.asset_url
+            ? '该发布包缺少 SHA-256 校验文件，出于安全考虑不支持一键升级，请手动下载安装。'
+            : '该版本没有适配当前平台（<code class="inline-code">' + esc(platform) + '</code>）的发布包，请前往 Release 页面查看其他平台或从源码构建。') +
+          '</span></div>';
+      }
+      status = '<div class="update-box has-update">' +
+        '<div class="update-box-head"><span class="badge info"><span class="dot"></span>发现新版本</span><b class="mono">v' + esc(latest.version) + '</b>' +
+          (latest.published_at ? '<span class="hint">发布于 ' + esc(fmtFull(latest.published_at)) + '</span>' : '') + '</div>' +
+        notes + warn +
+        '<div class="update-actions">' + upgradeBtn + links + '</div>' +
+      '</div>';
+    } else if (u.last_success_at) {
+      status = '<div class="form-note" style="margin-top:12px">' + icon('check', 15) + '<span>当前已是最新版本' +
+        (latest.version ? '（GitHub 最新发布：<b class="mono">v' + esc(latest.version) + '</b>）' : '') + '。</span></div>';
+    }
+    const installing = u.install && u.install.phase && u.install.phase !== 'idle';
+    const errorNote = u.last_error && !(installing && u.install.phase === 'failed')
+      ? '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>上次检查失败：' + esc(u.last_error) + '</span></div>'
+      : '';
+    const restartNote = u.restart_required
+      ? '<div class="update-restart">' +
+          '<div class="form-note warn">' + icon('alert', 15) + '<span>' + esc(u.install_message || ('新版本 v' + (u.installed_version || '') + ' 已安装，请重启网关服务后生效')) + '</span></div>' +
+          '<div class="update-actions">' +
+            '<button class="btn btn-primary btn-sm" type="button" data-action="update-restart">' + icon('refresh', 14) + ' 立即重启并更新</button>' +
+            (u.restart_deferred ? '' : '<button class="btn btn-sm" type="button" data-action="update-defer">' + icon('clock', 14) + ' 下次启动时更新</button>') +
+          '</div>' +
+        '</div>'
+      : '';
+    const lastCheck = u.last_check_at
+      ? esc(fmtFull(u.last_check_at)) + ' · ' + esc(timeAgo(u.last_check_at)) + (sourceLabel ? ' · ' + esc(sourceLabel) : '')
+      : '尚未检查';
+    return '<div class="card"><div class="card-head"><div><h2>' + icon('download', 17) + ' 版本与更新</h2><p>通过 GitHub Releases 检查新版本；检查只提示，不会自动下载或安装。</p></div>' +
+      '<button class="btn btn-sm" type="button" data-action="update-check">' + icon('refresh', 14) + ' 检查更新</button></div>' +
+      '<div class="card-body"><div class="kv-list">' +
+        '<div class="kv-list-row"><span class="k">当前版本</span><span class="v mono">v' + esc(u.current_version) + '</span></div>' +
+        '<div class="kv-list-row"><span class="k">运行平台</span><span class="v mono" style="font-size:11.5px">' + esc(platform) + '</span></div>' +
+        '<div class="kv-list-row"><span class="k">发布仓库</span><span class="v mono" style="font-size:11.5px">' + esc(u.repo) + '</span></div>' +
+        '<div class="kv-list-row"><span class="k">上次检查</span><span class="v" style="font-size:12px">' + lastCheck + '</span></div>' +
+      '</div>' + status + errorNote + restartNote +
+      '<div id="update-progress">' + renderUpdateProgress(u.install) + '</div>' +
+      '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b><span>首次启动后台检查一次，之后每 ' + esc(u.check_interval_hours || 24) + ' 小时检查一次；发现新版本仅记录并提示，不会自动下载。</span></span></label>' +
+      '<div class="hint" style="margin-top:10px">检查仅请求 GitHub Releases API，不发送本机数据。可用环境变量 <code class="inline-code">SSH_MCP_UPDATE_REPO</code> 指定仓库，<code class="inline-code">SSH_MCP_GITHUB_TOKEN</code> 提高 API 配额（私有仓库亦需）。</div>' +
+      '</div></div>';
+  }
+
+  function renderUpdateProgress(job) {
+    if (!job || !job.phase || job.phase === 'idle') return '';
+    const pct = (job.percent === null || job.percent === undefined) ? null : Math.max(0, Math.min(100, Number(job.percent)));
+    const done = job.phase === 'done';
+    const failed = job.phase === 'failed';
+    const width = pct === null ? (job.running ? 30 : 0) : pct;
+    const cls = failed ? ' danger' : done ? ' success' : '';
+    const sizes = job.total > 0 ? fmtBytes(job.downloaded) + ' / ' + fmtBytes(job.total) : (job.downloaded > 0 ? fmtBytes(job.downloaded) : '');
+    const percentText = pct === null ? '' : pct.toFixed(1) + '%';
+    const meta = sizes + (percentText ? (sizes ? ' · ' : '') + percentText : '');
+    const label = job.message || (done ? '升级完成' : failed ? '升级失败' : '处理中…');
+    const ic = failed ? 'alert' : done ? 'check' : (job.phase === 'downloading' ? 'download' : 'refresh');
+    return '<div class="update-progress">' +
+      '<div class="update-progress-head"><span class="update-progress-msg">' + icon(ic, 14) + ' ' + esc(label) + '</span>' +
+        '<span class="update-progress-meta mono">' + esc(meta) + '</span></div>' +
+      '<div class="progress' + cls + (job.running && pct === null ? ' indeterminate' : '') + '"><div class="progress-bar" style="width:' + width + '%"></div></div>' +
+    '</div>';
+  }
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer) { clearInterval(state.updatePollTimer); state.updatePollTimer = null; }
+  }
+
+  function startUpdatePolling() {
+    if (state.updatePollTimer) return;
+    state.updatePollTimer = setInterval(pollUpdateProgress, 500);
+  }
+
+  async function pollUpdateProgress() {
+    let job;
+    try {
+      job = await api('/update/progress');
+    } catch (err) {
+      stopUpdatePolling();
+      return;
+    }
+    if (state.update) state.update.install = job;
+    const box = document.getElementById('update-progress');
+    if (box) box.innerHTML = renderUpdateProgress(job);
+    const busy = !!job.running;
+    ['update-install', 'update-check'].forEach(function (act) {
+      const b = document.querySelector('[data-action="' + act + '"]');
+      if (b) b.disabled = busy;
+    });
+    if (!busy) {
+      stopUpdatePolling();
+      if (job.phase === 'done') toast('新版本 v' + (job.version || '') + ' 下载安装完成' + (job.restart_required ? '，请重启服务后生效' : ''), 'success');
+      else if (job.phase === 'failed') toast('升级失败：' + (job.error || job.message || '未知错误'), 'error');
+      try {
+        state.update = await api('/update');
+        if (state.route === 'settings') renderPage();
+      } catch (e) { /* ignore refresh failure */ }
+    }
+  }
+
+  async function handleUpdateCheck(btn) {
+    setBtnLoading(btn, true, '检查中…');
+    try {
+      state.update = await api('/update/check', { method: 'POST', body: {} });
+      toast(state.update.has_update ? ('发现新版本 v' + state.update.latest.version) : '当前已是最新版本', state.update.has_update ? 'info' : 'success');
+      if (state.route === 'settings') renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      toast(err.message || '检查更新失败', 'error');
+      try {
+        state.update = await api('/update');
+        if (state.route === 'settings') renderPage();
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  function openUpdateInstallModal() {
+    const u = state.update || {};
+    const latest = u.latest || {};
+    openConfirm({
+      title: '确认下载并升级到 v' + (latest.version || '') + '？',
+      message: '将下载适配当前平台（<code class="inline-code">' + esc(u.platform || '') + '</code>）的发布包 <code class="inline-code">' + esc(latest.asset_name || '') + '</code>' +
+        (latest.asset_size ? '（' + fmtBytes(latest.asset_size) + '）' : '') +
+        '，校验 SHA-256 后替换当前可执行文件；需重启网关服务后新版本才会生效。',
+      body: '<p class="confirm-text" style="margin-top:8px">升级期间请保持服务运行；重启前当前版本仍可正常使用。</p>',
+      confirmLabel: '确认下载并升级',
+      onConfirm: async function () {
+        state.update = await api('/update/install', { method: 'POST', body: {} });
+        if (state.route === 'settings') renderPage();
+        startUpdatePolling();
+        toast('已开始下载新版本，可在「版本与更新」中查看进度', 'info');
+      }
+    });
+  }
+
+  function openUpdateRestartModal() {
+    const u = state.update || {};
+    const version = u.installed_version || '新版本';
+    openConfirm({
+      title: '立即重启并更新到 v' + version + '？',
+      message: '服务将关闭当前所有 SSH 连接并重新启动以加载新版本；管理员登录会话会失效，重启完成后需要重新登录。',
+      body: '<p class="confirm-text" style="margin-top:8px">如果暂时不想中断正在进行的操作，可以选择「下次启动时更新」，新版本会在下次启动服务时自动生效。</p>',
+      confirmLabel: '重启并更新',
+      onConfirm: async function () {
+        const res = await api('/update/restart', { method: 'POST', body: {} });
+        showRestartOverlay(res.version || version);
+      }
+    });
+  }
+
+  async function handleUpdateDefer(btn) {
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      state.update = await api('/update/defer-restart', { method: 'POST', body: {} });
+      toast('已选择下次启动时更新', 'success');
+      if (state.route === 'settings') renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      toast(err.message || '保存失败', 'error');
+    }
+  }
+
+  function showRestartOverlay(version) {
+    stopUpdatePolling();
+    let el = document.getElementById('restart-overlay');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'restart-overlay';
+      el.className = 'restart-overlay';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'assertive');
+      document.body.appendChild(el);
+    }
+    el.innerHTML = '<div class="restart-card">' +
+      '<span class="restart-spinner" aria-hidden="true"></span>' +
+      '<b>正在重启服务以应用 v' + esc(version || '') + '…</b>' +
+      '<p id="restart-status">等待服务重新上线，请勿关闭页面</p>' +
+      '</div>';
+    pollRestartHealth(Date.now());
+  }
+
+  function pollRestartHealth(startedAt) {
+    const elapsed = Date.now() - startedAt;
+    const statusEl = document.getElementById('restart-status');
+    // Give the old process time to stop before probing /healthz.
+    if (elapsed < 1500) { setTimeout(function () { pollRestartHealth(startedAt); }, 500); return; }
+    fetch('/healthz', { cache: 'no-store' }).then(function (res) {
+      if (res.ok) {
+        if (statusEl) statusEl.textContent = '新版本已启动，正在刷新页面…';
+        setTimeout(function () { location.reload(); }, 500);
+      } else {
+        throw new Error('not ready');
+      }
+    }).catch(function () {
+      if (elapsed > 90000) {
+        if (statusEl) statusEl.textContent = '服务重启超时，请检查服务状态后手动刷新页面';
+        return;
+      }
+      setTimeout(function () { pollRestartHealth(startedAt); }, 600);
+    });
+  }
+
+  async function handleUpdateAutoChange(el) {
+    const enabled = !!el.checked;
+    el.disabled = true;
+    try {
+      state.update = await api('/update/settings', { method: 'PUT', body: { auto_check: enabled } });
+      toast(enabled ? '已开启自动检查更新' : '已关闭自动检查更新', 'success');
+      if (state.route === 'settings') renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      el.checked = !enabled;
+      el.disabled = false;
+      toast(err.message || '保存失败', 'error');
+    }
   }
 
   /* ======================================================================
@@ -2470,7 +2722,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null;
+        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling();
         renderLogin();
         break;
       }
@@ -2561,6 +2813,10 @@
         break;
       }
       case 'open-add-token': openAddTokenModal(); break;
+      case 'update-check': await handleUpdateCheck(el); break;
+      case 'update-install': openUpdateInstallModal(); break;
+      case 'update-restart': openUpdateRestartModal(); break;
+      case 'update-defer': await handleUpdateDefer(el); break;
       case 'token-rotate': openTokenRotateModal(id); break;
       case 'token-toggle': await toggleToken(id, el.dataset.enabled === '1', el); break;
       case 'token-delete': handleDeleteToken(id); break;
@@ -2578,6 +2834,7 @@
     if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; updateHostsTableOnly(); return; }
     if (t.dataset && t.dataset.change === 'toggle-builtin-rule') { await toggleBuiltinRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
+    if (t.dataset && t.dataset.change === 'update-auto-check') { await handleUpdateAutoChange(t); return; }
   }
 
   function onInput(e) {
