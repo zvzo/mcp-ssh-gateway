@@ -503,6 +503,7 @@
           '</div>' +
         '</section>' +
       '</div>';
+    updateThemeButtons();
     const input = document.getElementById('login-password');
     if (input) setTimeout(function () { try { input.focus(); } catch (e) { /* ignore */ } }, 50);
   }
