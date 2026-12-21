@@ -62,6 +62,22 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 > 注意：若 `which rustc` 指向 Homebrew 安装的 rustc（如 `/usr/local/bin/rustc`），它不包含 rustup 的 target，请确保 `~/.cargo/bin` 在 `PATH` 前面再执行 `cargo build`。Windows 下默认数据目录为 `%APPDATA%\ssh-mcp-gateway`。
 
+### GitHub Actions 自动构建（macOS / Windows）
+
+仓库内置 [`.github/workflows/build.yml`](.github/workflows/build.yml)，在 push 到 `main`、提交 PR、推送 `v*` 标签或手动触发（Actions → Build → Run workflow）时自动编译四个平台的原生二进制：
+
+| 平台 | Runner | Rust Target | 产物 |
+| --- | --- | --- | --- |
+| macOS Intel | `macos-15-intel` | `x86_64-apple-darwin` | `ssh-mcp-gateway-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `macos-15` | `aarch64-apple-darwin` | `ssh-mcp-gateway-aarch64-apple-darwin.tar.gz` |
+| Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | `ssh-mcp-gateway-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `windows-11-arm` | `aarch64-pc-windows-msvc` | `ssh-mcp-gateway-aarch64-pc-windows-msvc.zip` |
+
+- 每个压缩包内含可执行文件与 `README.md`，同时生成同名 `.sha256` 校验文件（校验：`shasum -a 256 -c *.sha256` 或 `sha256sum -c *.sha256`）。
+- 每次构建的产物在对应 Actions 运行的 **Artifacts** 区域保留 14 天，可直接下载，无需等发版。
+- 打标签即可发版：`git tag v0.1.0 && git push origin v0.1.0`，工作流会等四个平台全部构建成功后自动创建 GitHub Release 并上传全部压缩包与校验文件（Release 说明由 GitHub 自动生成）。
+- Windows ARM64 构建依赖 `clang-cl`（`aws-lc-sys` 的要求），`windows-11-arm` 镜像已预装 LLVM / Visual Studio；Windows x64 上的 NASM 需求通过 `AWS_LC_SYS_PREBUILT_NASM=1` 回退到预编译对象。
+
 启动后终端会打印管理界面地址、MCP 端点以及首次生成的凭据：
 
 ```
