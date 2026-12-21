@@ -83,6 +83,8 @@ pub struct UpdateState {
     /// Time of the last successful check.
     pub last_success_at: Option<String>,
     pub last_checked_by: Option<String>,
+    /// How the latest successful check obtained its data: `api` or `web`.
+    pub last_source: Option<String>,
     pub last_error: Option<String>,
     /// Latest release metadata discovered from GitHub.
     pub latest_version: Option<String>,
@@ -240,11 +242,14 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 pub fn status_json(state: &AppState) -> Value {
     let st = load_state(state);
     let current = current_version();
-    let has_update = st
-        .latest_version
-        .as_deref()
-        .map(|v| is_newer(v, current))
-        .unwrap_or(false);
+    // Once a freshly installed binary is waiting for a restart there is no
+    // further update to offer: only "restart now" / "apply on next start".
+    let has_update = !st.restart_required
+        && st
+            .latest_version
+            .as_deref()
+            .map(|v| is_newer(v, current))
+            .unwrap_or(false);
     let can_self_install = has_update && st.asset_url.is_some() && st.checksum_available;
     json!({
         "current_version": current,
@@ -255,6 +260,7 @@ pub fn status_json(state: &AppState) -> Value {
         "last_check_at": st.last_check_at,
         "last_success_at": st.last_success_at,
         "last_checked_by": st.last_checked_by,
+        "last_check_source": st.last_source,
         "last_error": st.last_error,
         "has_update": has_update,
         "can_self_install": can_self_install,
@@ -272,6 +278,7 @@ pub fn status_json(state: &AppState) -> Value {
         },
         "restart_required": st.restart_required,
         "restart_deferred": st.restart_deferred,
+        "pending_restart": st.restart_required,
         "installed_version": st.installed_version,
         "installed_at": st.installed_at,
         "install_message": st.install_message,
@@ -295,6 +302,9 @@ struct GhRelease {
     published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
+    /// Not part of the JSON payload: `api` or `web`.
+    #[serde(skip)]
+    source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -362,7 +372,36 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Look up the latest release: GitHub REST API first, then a web fallback
+/// (`/releases/latest` redirect + asset probe + atom feed) which is not
+/// subject to the 60-requests/hour anonymous API rate limit.
 async fn fetch_latest_release() -> Result<GhRelease, UpdateError> {
+    if std::env::var("SSH_MCP_UPDATE_FORCE_WEB")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return fetch_latest_release_web().await;
+    }
+    match fetch_latest_release_api().await {
+        Ok(release) => Ok(release),
+        Err(api_err) => {
+            tracing::warn!(
+                "GitHub Releases API lookup failed ({}); trying web fallback",
+                api_err.message()
+            );
+            match fetch_latest_release_web().await {
+                Ok(release) => Ok(release),
+                Err(web_err) => Err(UpdateError::Upstream(format!(
+                    "{}；网页回退查询也失败：{}",
+                    api_err.message(),
+                    web_err.message()
+                ))),
+            }
+        }
+    }
+}
+
+async fn fetch_latest_release_api() -> Result<GhRelease, UpdateError> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo_slug());
     let client = http_client(API_TIMEOUT_SECS)?;
     let mut req = client
@@ -388,20 +427,268 @@ async fn fetch_latest_release() -> Result<GhRelease, UpdateError> {
             .get("x-ratelimit-remaining")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let hint = if status.as_u16() == 403 && remaining == "0" {
-            "（GitHub API 匿名调用频率受限，可配置 SSH_MCP_GITHUB_TOKEN 提高配额或稍后重试）"
+        let reset = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|ts| DateTime::from_timestamp(ts, 0))
+            .map(|dt| dt.with_timezone(&Utc).format("%H:%M").to_string());
+        let hint = if status.as_u16() == 403 || status.as_u16() == 429 {
+            match (remaining == "0", reset) {
+                (true, Some(t)) => format!("（GitHub API 匿名配额已用尽，约 {t} UTC 重置；可配置 SSH_MCP_GITHUB_TOKEN）"),
+                _ => "（可能触发了 GitHub API 限流或 IP 限制，可配置 SSH_MCP_GITHUB_TOKEN）".into(),
+            }
         } else {
-            ""
+            String::new()
         };
         return Err(UpdateError::Upstream(format!(
-            "GitHub Releases API 返回 HTTP {} {}",
+            "GitHub Releases API 返回 HTTP {}{}",
             status.as_u16(),
             hint
         )));
     }
-    resp.json::<GhRelease>()
+    let mut release = resp
+        .json::<GhRelease>()
         .await
-        .map_err(|e| UpdateError::Upstream(format!("解析 GitHub Release 响应失败：{e}")))
+        .map_err(|e| UpdateError::Upstream(format!("解析 GitHub Release 响应失败：{e}")))?;
+    release.source = Some("api".into());
+    Ok(release)
+}
+
+fn http_client_no_redirect(timeout_secs: u64) -> Result<reqwest::Client, UpdateError> {
+    reqwest::Client::builder()
+        .user_agent(format!("ssh-mcp-gateway/{}", current_version()))
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| UpdateError::Upstream(format!("初始化 HTTP 客户端失败：{e}")))
+}
+
+/// Web-based fallback that does not consume GitHub API quota:
+/// 1. `GET /releases/latest` → 302 `Location: .../releases/tag/<tag>`
+/// 2. probe `<asset>.sha256` and the asset itself (`Range: bytes=0-0`) on
+///    `github.com/<repo>/releases/download/<tag>/<name>` (matched by target)
+/// 3. read release notes from `/releases.atom` (best effort)
+async fn fetch_latest_release_web() -> Result<GhRelease, UpdateError> {
+    let repo = repo_slug();
+    let client = http_client_no_redirect(API_TIMEOUT_SECS)?;
+    let resp = client
+        .get(format!("https://github.com/{repo}/releases/latest"))
+        .send()
+        .await
+        .map_err(|e| UpdateError::Upstream(format!("无法连接 GitHub：{e}")))?;
+    let status = resp.status();
+    let tag = if status.is_redirection() {
+        resp.headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|loc| loc.rsplit("/releases/tag/").next())
+            .map(|t| t.split(['?', '#']).next().unwrap_or(t).trim_end_matches('/'))
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| UpdateError::Upstream("GitHub 发布页重定向缺少版本标签".into()))?
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(UpdateError::Upstream(
+            "尚未发布任何 GitHub Release（或仓库不存在 / 为私有仓库）".into(),
+        ));
+    } else {
+        return Err(UpdateError::Upstream(format!(
+            "GitHub 发布页返回 HTTP {}",
+            status.as_u16()
+        )));
+    };
+
+    let target = platform_target();
+    let exts: [&str; 2] = if cfg!(target_os = "windows") {
+        [".zip", ".tar.gz"]
+    } else {
+        [".tar.gz", ".zip"]
+    };
+    let client_follow = http_client(API_TIMEOUT_SECS)?;
+    let mut chosen: Option<(GhAsset, bool)> = None;
+    for ext in exts {
+        let name = format!("ssh-mcp-gateway-{target}{ext}");
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        if let Some((size, has_sum)) = probe_release_asset(&client_follow, &url).await {
+            chosen = Some((
+                GhAsset {
+                    browser_download_url: url,
+                    name,
+                    size: size.unwrap_or(0),
+                },
+                has_sum,
+            ));
+            break;
+        }
+    }
+    let (published_at, notes) = fetch_atom_release(&client_follow, &repo, &tag).await;
+    // Mirror the API shape so `select_asset` can detect the published checksum
+    // file: expose the archive plus its `.sha256` companion.
+    let mut assets: Vec<GhAsset> = Vec::new();
+    if let Some((asset, has_sum)) = &chosen {
+        assets.push(asset.clone());
+        if *has_sum {
+            assets.push(GhAsset {
+                name: format!("{}.sha256", asset.name),
+                browser_download_url: format!("{}.sha256", asset.browser_download_url),
+                size: 0,
+            });
+        }
+    }
+    Ok(GhRelease {
+        tag_name: tag.clone(),
+        name: Some(tag.clone()),
+        body: notes,
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        published_at,
+        assets,
+        source: Some("web".into()),
+    })
+}
+
+/// Returns `(size, checksum_available)` when the asset URL exists.
+async fn probe_release_asset(client: &reqwest::Client, url: &str) -> Option<(Option<u64>, bool)> {
+    let sum_url = format!("{url}.sha256");
+    let has_sum = match client.get(&sum_url).send().await {
+        Ok(r) => {
+            tracing::debug!("update: checksum probe {sum_url} -> HTTP {}", r.status().as_u16());
+            r.status().is_success()
+        }
+        Err(e) => {
+            tracing::debug!("update: checksum probe {sum_url} failed: {e}");
+            return None;
+        }
+    };
+    let probe = client
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    let ok = probe.status().is_success()
+        || probe.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !ok {
+        return None;
+    }
+    let size = probe
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    Some((size, has_sum))
+}
+
+/// Best-effort release notes from the repository atom feed.
+async fn fetch_atom_release(
+    client: &reqwest::Client,
+    repo: &str,
+    tag: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(resp) = client
+        .get(format!("https://github.com/{repo}/releases.atom"))
+        .send()
+        .await
+    else {
+        return (None, None);
+    };
+    if !resp.status().is_success() {
+        return (None, None);
+    }
+    let Ok(text) = resp.text().await else {
+        return (None, None);
+    };
+    match extract_atom_release(&text, tag) {
+        Some((notes, updated)) => (
+            updated,
+            notes
+                .map(|n| truncate_chars(n.trim(), MAX_RELEASE_NOTES_CHARS))
+                .filter(|n| !n.trim().is_empty()),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Find the `<entry>` for `.../releases/tag/<tag>` in a GitHub releases atom
+/// feed. Returns `(notes_text, updated)`.
+fn extract_atom_release(atom: &str, tag: &str) -> Option<(Option<String>, Option<String>)> {
+    let needle = format!("/releases/tag/{tag}");
+    for entry in atom.split("<entry>").skip(1) {
+        let entry = entry.split("</entry>").next().unwrap_or(entry);
+        if !entry.contains(&needle) {
+            continue;
+        }
+        let updated = xml_tag_text(entry, "updated").map(|s| s.trim().to_string());
+        let notes = xml_tag_text(entry, "content").map(|raw| html_to_text(&xml_unescape(raw)));
+        return Some((notes, updated));
+    }
+    None
+}
+
+fn xml_tag_text<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}");
+    let start = xml.find(&open)?;
+    let gt = xml[start..].find('>')? + start;
+    let body_start = gt + 1;
+    let close = format!("</{name}>");
+    let end = xml[body_start..].find(&close)? + body_start;
+    Some(&xml[body_start..end])
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+/// Strip HTML tags from a release body so it can be shown in the notes box.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push('\n');
+            }
+            '>' => {
+                if in_tag {
+                    in_tag = false;
+                }
+            }
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            if lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
+                lines.push("");
+            }
+        } else {
+            lines.push(trimmed);
+        }
+    }
+    while lines.first().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        lines.remove(0);
+    }
+    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    let text = lines
+        .iter()
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Notes often contain a second layer of HTML entities (e.g. `&amp;quot;`).
+    xml_unescape(&text)
 }
 
 fn now_rfc3339() -> String {
@@ -427,6 +714,7 @@ async fn check_locked(state: &AppState, trigger: &str) -> Result<UpdateState, Up
             let version = tag.trim_start_matches(['v', 'V']).to_string();
             let target = platform_target();
             let (asset, checksum_available) = select_asset(&release.assets, target);
+            st.last_source = release.source.clone();
             st.latest_version = Some(version.clone());
             st.latest_tag = Some(tag);
             st.release_name = release.name.filter(|n| !n.trim().is_empty());
@@ -1025,6 +1313,11 @@ pub async fn start_install(
     let guard = UPDATE_LOCK.lock().await;
     let st = load_state(state);
     let current = current_version();
+    if st.restart_required {
+        return Err(UpdateError::BadRequest(
+            "新版本已下载并安装，请先「立即重启并更新」或「下次启动时更新」，无需重复下载".into(),
+        ));
+    }
     let has_update = st
         .latest_version
         .as_deref()
@@ -1274,6 +1567,22 @@ async fn run_install(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn atom_release_extraction() {
+        let atom = r#"<?xml version="1.0"?><feed>
+<entry><id>tag:github.com,2008:Repository/1/v0.0.3</id><updated>2026-12-21T10:00:00Z</updated><content type="html">&lt;p&gt;old notes&lt;/p&gt;</content></entry>
+<entry><id>tag:github.com,2008:Repository/1/v0.0.4</id><link rel="alternate" type="text/html" href="https://github.com/zvzo/mcp-ssh-gateway/releases/tag/v0.0.4"/><updated>2026-12-21T15:30:00Z</updated><content type="html">&lt;h2&gt;Highlights&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Theme toggle &amp;amp; more&lt;/li&gt;&lt;li&gt;Fix &amp;quot;x&amp;quot;&lt;/li&gt;&lt;/ul&gt;</content></entry>
+</feed>"#;
+        let (notes, updated) = extract_atom_release(atom, "v0.0.4").expect("entry");
+        assert_eq!(updated.as_deref(), Some("2026-12-21T15:30:00Z"));
+        let notes = notes.unwrap();
+        assert!(notes.contains("Highlights"), "{notes}");
+        assert!(notes.contains("Theme toggle & more"), "{notes}");
+        assert!(notes.contains("Fix \"x\""), "{notes}");
+        assert!(!notes.contains("<"), "tags should be stripped: {notes}");
+        assert!(extract_atom_release(atom, "v9.9.9").is_none());
+    }
 
     #[test]
     fn version_comparison() {

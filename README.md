@@ -124,7 +124,8 @@
 - 发现新版本后显示更新说明与发布页链接；点击「下载并升级」需二次确认，随后实时显示下载进度、校验与安装阶段。
 - 下载的发布包必须带 `.sha256` 校验文件，校验通过才会解压并替换当前可执行文件（无写权限时新文件保存在 `<数据目录>/updates/` 并提示手动替换）。
 - 安装完成后可选择「立即重启并更新」（Unix 原地 `exec` 重启，Windows 拉起新进程后退出旧进程），或「下次启动时更新」（不中断当前服务，新版本在下次启动时自动生效）。
-- 环境变量：`SSH_MCP_UPDATE_REPO` 可覆盖仓库（默认取 `Cargo.toml` 的 `repository`），`SSH_MCP_GITHUB_TOKEN` 用于提高 API 配额或访问私有仓库。
+- 环境变量：`SSH_MCP_UPDATE_REPO` 可覆盖仓库（默认取 `Cargo.toml` 的 `repository`），`SSH_MCP_GITHUB_TOKEN` 用于提高 API 配额或访问私有仓库，`SSH_MCP_UPDATE_FORCE_WEB=1` 跳过 API 直接走网页查询。
+- **API 限流（HTTP 403）**：GitHub REST API 匿名调用每 IP 每小时仅 60 次，共享出口 IP 很容易耗尽。此时会自动回退到不占用 API 配额的网页查询（`/releases/latest` 重定向取版本标签 + 探测发布包与 `.sha256` + `/releases.atom` 取更新说明），界面「上次检查」会标注「网页回退查询」，功能不受影响。
 
 ---
 

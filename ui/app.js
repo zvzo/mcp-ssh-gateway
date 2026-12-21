@@ -1604,14 +1604,37 @@
     const latest = u.latest || {};
     const platform = u.platform || '';
     const sourceLabel = { manual: '手动检查', startup: '首次启动后台检查', daily: '每日后台检查' }[u.last_checked_by] || u.last_checked_by || '';
+    const pendingRestart = !!u.restart_required;
+    const pendingVersion = u.installed_version || latest.version || '';
+    const releaseLink = '<a class="btn btn-sm" href="' + esc(latest.url || '#') + '" target="_blank" rel="noopener noreferrer">' + icon('arrow', 14) + ' 查看 Release</a>';
+    const notesBlock = latest.notes ? '<details class="release-notes"><summary>查看更新说明</summary><pre>' + esc(latest.notes) + '</pre></details>' : '';
+    const published = latest.published_at ? '<span class="hint">发布于 ' + esc(fmtFull(latest.published_at)) + '</span>' : '';
+
     let status = '';
-    if (u.has_update) {
+    let progressHtml = '';
+    if (pendingRestart) {
+      // Already downloaded & installed: the only remaining step is a restart,
+      // so the "download & upgrade" prompt and the finished progress bar are
+      // replaced by a single pending-restart panel.
+      const restartActions = u.restart_deferred
+        ? '<span class="form-note" style="margin:0">' + icon('clock', 15) + '<span>新版本已安装，将在下次启动 ssh-mcp-gateway 时自动生效</span></span>' + releaseLink
+        : '<button class="btn btn-primary btn-sm" type="button" data-action="update-restart">' + icon('refresh', 14) + ' 立即重启并更新</button>' +
+          '<button class="btn btn-sm" type="button" data-action="update-defer">' + icon('clock', 14) + ' 下次启动时更新</button>' + releaseLink;
+      status = '<div class="update-box pending">' +
+        '<div class="update-box-head"><span class="badge warn"><span class="dot"></span>' + (u.restart_deferred ? '下次启动生效' : '已安装，待重启生效') + '</span><b class="mono">v' + esc(pendingVersion) + '</b>' + published + '</div>' +
+        '<div class="form-note" style="margin-top:10px">' + icon(u.restart_deferred ? 'clock' : 'alert', 15) + '<span>' +
+          (u.restart_deferred
+            ? '新版本 v' + esc(pendingVersion) + ' 已安装，下次启动服务时自动生效，当前服务不受影响。'
+            : '新版本 v' + esc(pendingVersion) + ' 已下载并安装完成。重启服务后生效（会断开当前 SSH 连接，管理员需重新登录）；也可以选择下次启动时生效。') +
+        '</span></div>' + notesBlock +
+        '<div class="update-actions">' + restartActions + '</div>' +
+      '</div>';
+    } else if (u.has_update) {
       const upgradeBtn = u.can_self_install
         ? '<button class="btn btn-primary btn-sm" type="button" data-action="update-install">' + icon('download', 14) + ' 下载并升级到 v' + esc(latest.version) + '</button>'
         : '';
-      const links = '<a class="btn btn-sm" href="' + esc(latest.url || '#') + '" target="_blank" rel="noopener noreferrer">' + icon('arrow', 14) + ' 查看 Release</a>' +
+      const links = releaseLink +
         (latest.asset_url ? '<a class="btn btn-sm" href="' + esc(latest.asset_url) + '" target="_blank" rel="noopener noreferrer">' + icon('download', 14) + ' 手动下载</a>' : '');
-      const notes = latest.notes ? '<details class="release-notes"><summary>查看更新说明</summary><pre>' + esc(latest.notes) + '</pre></details>' : '';
       let warn = '';
       if (!u.can_self_install) {
         warn = '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>' +
@@ -1621,30 +1644,26 @@
           '</span></div>';
       }
       status = '<div class="update-box has-update">' +
-        '<div class="update-box-head"><span class="badge info"><span class="dot"></span>发现新版本</span><b class="mono">v' + esc(latest.version) + '</b>' +
-          (latest.published_at ? '<span class="hint">发布于 ' + esc(fmtFull(latest.published_at)) + '</span>' : '') + '</div>' +
-        notes + warn +
+        '<div class="update-box-head"><span class="badge info"><span class="dot"></span>发现新版本</span><b class="mono">v' + esc(latest.version) + '</b>' + published + '</div>' +
+        notesBlock + warn +
         '<div class="update-actions">' + upgradeBtn + links + '</div>' +
       '</div>';
     } else if (u.last_success_at) {
       status = '<div class="form-note" style="margin-top:12px">' + icon('check', 15) + '<span>当前已是最新版本' +
         (latest.version ? '（GitHub 最新发布：<b class="mono">v' + esc(latest.version) + '</b>）' : '') + '。</span></div>';
     }
-    const installing = u.install && u.install.phase && u.install.phase !== 'idle';
-    const errorNote = u.last_error && !(installing && u.install.phase === 'failed')
+
+    const job = u.install;
+    const phase = job && job.phase ? job.phase : 'idle';
+    const installing = phase !== 'idle' && !(phase === 'done' && pendingRestart);
+    progressHtml = installing ? renderUpdateProgress(job) : '';
+
+    const errorNote = u.last_error && phase !== 'failed'
       ? '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>上次检查失败：' + esc(u.last_error) + '</span></div>'
       : '';
-    const restartNote = u.restart_required
-      ? '<div class="update-restart">' +
-          '<div class="form-note warn">' + icon('alert', 15) + '<span>' + esc(u.install_message || ('新版本 v' + (u.installed_version || '') + ' 已安装，请重启网关服务后生效')) + '</span></div>' +
-          '<div class="update-actions">' +
-            '<button class="btn btn-primary btn-sm" type="button" data-action="update-restart">' + icon('refresh', 14) + ' 立即重启并更新</button>' +
-            (u.restart_deferred ? '' : '<button class="btn btn-sm" type="button" data-action="update-defer">' + icon('clock', 14) + ' 下次启动时更新</button>') +
-          '</div>' +
-        '</div>'
-      : '';
     const lastCheck = u.last_check_at
-      ? esc(fmtFull(u.last_check_at)) + ' · ' + esc(timeAgo(u.last_check_at)) + (sourceLabel ? ' · ' + esc(sourceLabel) : '')
+      ? esc(fmtFull(u.last_check_at)) + ' · ' + esc(timeAgo(u.last_check_at)) + (sourceLabel ? ' · ' + esc(sourceLabel) : '') +
+        (u.last_check_source === 'web' ? ' · 网页回退查询' : '')
       : '尚未检查';
     return '<div class="card"><div class="card-head"><div><h2>' + icon('download', 17) + ' 版本与更新</h2><p>通过 GitHub Releases 检查新版本；检查只提示，不会自动下载或安装。</p></div>' +
       '<button class="btn btn-sm" type="button" data-action="update-check">' + icon('refresh', 14) + ' 检查更新</button></div>' +
@@ -1653,10 +1672,10 @@
         '<div class="kv-list-row"><span class="k">运行平台</span><span class="v mono" style="font-size:11.5px">' + esc(platform) + '</span></div>' +
         '<div class="kv-list-row"><span class="k">发布仓库</span><span class="v mono" style="font-size:11.5px">' + esc(u.repo) + '</span></div>' +
         '<div class="kv-list-row"><span class="k">上次检查</span><span class="v" style="font-size:12px">' + lastCheck + '</span></div>' +
-      '</div>' + status + errorNote + restartNote +
-      '<div id="update-progress">' + renderUpdateProgress(u.install) + '</div>' +
+      '</div>' + status + errorNote +
+      '<div id="update-progress">' + progressHtml + '</div>' +
       '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b><span>首次启动后台检查一次，之后每 ' + esc(u.check_interval_hours || 24) + ' 小时检查一次；发现新版本仅记录并提示，不会自动下载。</span></span></label>' +
-      '<div class="hint" style="margin-top:10px">检查仅请求 GitHub Releases API，不发送本机数据。可用环境变量 <code class="inline-code">SSH_MCP_UPDATE_REPO</code> 指定仓库，<code class="inline-code">SSH_MCP_GITHUB_TOKEN</code> 提高 API 配额（私有仓库亦需）。</div>' +
+      '<div class="hint" style="margin-top:10px">检查只访问 GitHub 发布信息，不发送本机数据。GitHub API 匿名配额（每 IP 每小时 60 次）受限时会自动回退到发布页面查询，无需令牌即可继续检查；也可配置 <code class="inline-code">SSH_MCP_GITHUB_TOKEN</code> 提高配额（私有仓库必须配置），<code class="inline-code">SSH_MCP_UPDATE_REPO</code> 指定其他仓库，<code class="inline-code">SSH_MCP_UPDATE_FORCE_WEB=1</code> 跳过 API 直接走网页查询。</div>' +
       '</div></div>';
   }
 

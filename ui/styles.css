@@ -785,3 +785,7 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
 .side-theme:hover { background: rgba(255, 255, 255, .06); color: #f2f7fc; }
 .theme-fab { position: fixed; top: 18px; right: 18px; z-index: 60; width: 38px; height: 38px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid rgba(255, 255, 255, .14); background: rgba(12, 23, 38, .55); color: #dbe8f6; backdrop-filter: blur(8px); transition: background .15s ease, color .15s ease; }
 .theme-fab:hover { background: rgba(12, 23, 38, .82); color: #fff; }
+
+/* Pending restart panel after an update has been installed */
+.update-box.pending { background: var(--amber-soft); border-color: var(--amber-line); }
+.update-box.pending .update-actions { align-items: center; }
