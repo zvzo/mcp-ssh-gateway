@@ -1,6 +1,6 @@
 [package]
 name = "ssh-mcp-gateway"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 description = "A secure, auditable SSH gateway for MCP clients with multi-environment host pools and keepalive"
 license = "MIT"
