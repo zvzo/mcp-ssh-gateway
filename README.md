@@ -145,6 +145,7 @@
 
 - 管理界面各列表页统一使用单行紧凑筛选栏（参考审计日志）：主机为搜索 + 环境 + 状态 + 重置；数据库为搜索 + 环境 + 「更多筛选」（类型 / 状态）；审计日志为搜索 + 类型 + 状态 + 「更多筛选」（级别 / 环境 / 时间范围），已设置高级条件时自动展开并显示数量徽标。
 - 页面标题旁以 `?` 帮助图标承载说明，点击查看、点击外部或按 Esc 关闭；页面不再常驻大段提示文案，保持简洁。
+- 弹窗 / 抽屉遮罩使用纯半透明背景，不使用 `backdrop-filter`，状态点等装饰不使用常驻循环动画，避免在部分 macOS / Chrome GPU 合成环境下（尤其在弹窗内交互时）触发 WindowServer 无响应甚至黑屏退出。
 - **审计日志** 支持分页、查看详情抽屉（命令、输出预览、完整 JSON）、导出 CSV、清理旧日志。
 - 一次命令执行只记一条 `ssh / exec` 记录（来源写入 `detail.via`）；需要审批时另有 `approval / requested`（及 `approved`/`rejected`/`expired`）记录；只读类 MCP 工具调用记 `mcp / tools/call`，带工具名、参数摘要与目标主机。
 - 数据库操作：只读查询记 `db / query`（含 SQL、statement_kind、行数、脱敏列、耗时），立即执行的写入与批准后的数据库写入记 `db / exec`（含影响行数、耗时、审批关联）；数据库审批单的 `approval / requested`、`approval / approved` 记录带 `kind=db`、数据源与 SQL；越权端点/工具调用记 `security / mcp.forbidden`。
