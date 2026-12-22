@@ -89,6 +89,7 @@
     info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
     shield: '<path d="M12 3 4.5 6v5.5c0 4.4 3.1 7.7 7.5 9.5 4.4-1.8 7.5-5.1 7.5-9.5V6L12 3Z"/>',
     server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/>',
+    database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
     plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/>',
     filter: '<polygon points="22 3 2 3 10 12.5 10 19 14 21 14 12.5 22 3"/>',
     folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
@@ -116,6 +117,16 @@
     disabled: { label: '已停用', cls: 'neutral' }
   };
 
+  const DB_STATES = {
+    online: { label: '在线', cls: 'success' },
+    degraded: { label: '保活异常', cls: 'warn' },
+    connecting: { label: '连接中', cls: 'info' },
+    reconnecting: { label: '重连中', cls: 'warn' },
+    offline: { label: '离线', cls: 'danger' },
+    disconnected: { label: '未连接', cls: 'neutral' },
+    disabled: { label: '已停用', cls: 'neutral' }
+  };
+
   const APPROVAL_STATUS = {
     pending: { label: '待审批', cls: 'warn' },
     approving: { label: '执行中', cls: 'info' },
@@ -125,12 +136,13 @@
     expired: { label: '超时自动拒绝', cls: 'neutral' }
   };
 
-  const CATEGORY_LABELS = { ssh: 'SSH', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
+  const CATEGORY_LABELS = { ssh: 'SSH', db: '数据库', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
   const ACTION_LABELS = {
     exec: '执行命令', connect: '建立连接', disconnect: '断开连接', disconnected: '连接失效', reconnect: '重新连接', keepalive: '保活探测', test: '测试连接', host_key: '主机密钥',
     'tools/call': 'MCP 工具调用', requested: '发起审批申请', approved: '批准并执行', rejected: '拒绝审批', expired: '超时自动拒绝', blocked: '拦截危险命令',
     login: '管理员登录', logout: '退出登录', 'password.change': '修改密码', 'password.changed': '修改密码',
     'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境',
+    'datasource.created': '新增数据源', 'datasource.updated': '更新数据源', 'datasource.deleted': '删除数据源',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
     'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
@@ -142,7 +154,7 @@
     expired: { label: '已过期', cls: 'danger' }
   };
 
-  const CATEGORY_ICON = { ssh: 'terminal', approval: 'approval', policy: 'shield', mcp: 'zap', config: 'settings', auth: 'lock', security: 'alert', system: 'info' };
+  const CATEGORY_ICON = { ssh: 'terminal', db: 'database', approval: 'approval', policy: 'shield', mcp: 'zap', config: 'settings', auth: 'lock', security: 'alert', system: 'info' };
 
   const state = {
     authenticated: false,
@@ -151,6 +163,9 @@
     modalOnClose: null,
     environments: [],
     hosts: [],
+    datasources: [],
+    datasourceFilters: { q: '', env: '', type: '', state: 'all' },
+    policyCollapsed: false,
     overview: null,
     rules: null,
     settings: null,
@@ -267,9 +282,9 @@
   function categoryLabel(c) { return CATEGORY_LABELS[c] || c || '—'; }
   function fmtTarget(log) {
     const env = log.environment_name || '';
-    const host = log.host_name || '';
-    if (env && host) return env + ' / ' + host;
-    return host || env || '—';
+    const target = log.host_name || log.datasource_name || '';
+    if (env && target) return env + ' / ' + target;
+    return target || env || '—';
   }
 
   function opts(map, selected) {
@@ -498,7 +513,7 @@
               '<button class="btn btn-primary btn-block" type="submit"><span class="btn-label">进入控制台</span></button>' +
               '<div class="login-error' + (errorMessage ? '' : ' hidden') + '" id="login-error">' + (errorMessage ? icon('alert', 16) + '<span>' + esc(errorMessage) + '</span>' : '') + '</div>' +
             '</form>' +
-            '<div class="login-hint">首次启动时，管理员密码与 MCP 令牌会打印在终端，并保存到数据目录下的 <code>credentials.txt</code>（权限 0600）。登录后可在「设置」中修改密码或轮换令牌。</div>' +
+            '<div class="login-hint">首次启动时，管理员密码与 MCP 令牌会打印在终端，并保存到数据目录下的 <code>credentials.txt</code>（权限 0600）。登录后可在「MCP 接入」页面管理令牌，在「设置」中修改密码。</div>' +
             '<div class="login-foot">' + icon('shield', 14) + ' <span>会话 Cookie 仅 HttpOnly · 主机凭据加密存储</span></div>' +
           '</div>' +
         '</section>' +
@@ -548,15 +563,18 @@
           '<nav class="nav">' +
             navLink('overview', '总览', 'overview') +
             navLink('hosts', '主机', 'hosts') +
+            navLink('datasources', '数据库', 'database') +
             navLink('environments', '环境', 'env') +
             '<div class="nav-sep">策略与治理</div>' +
             navLink('approvals', '审批中心', 'approval', 'nav-approval-badge') +
             navLink('rules', '拦截规则', 'rules') +
             navLink('audit', '审计日志', 'audit') +
+            '<div class="nav-sep">接入与系统</div>' +
+            navLink('mcp', 'MCP 接入', 'plug') +
             navLink('settings', '设置', 'settings') +
           '</nav>' +
           '<div class="sidebar-foot">' +
-            '<div class="side-status"><span class="status-dot online"></span><div><b>Gateway 运行中</b><span>MCP · 持久 SSH 连接池</span></div></div>' +
+            '<div class="side-status"><span class="status-dot online"></span><div><b>Gateway 运行中</b><span>MCP · SSH 与数据库连接池</span></div></div>' +
             '<button class="side-theme" type="button" data-action="toggle-theme" data-theme-btn="side">' + icon(currentTheme() === 'dark' ? 'sun' : 'moon', 16) + ' ' + (currentTheme() === 'dark' ? '浅色模式' : '深色模式') + '</button>' +
             '<button class="side-logout" type="button" data-action="logout">' + icon('logout', 16) + ' 退出登录</button>' +
           '</div>' +
@@ -599,7 +617,7 @@
     const parts = raw.split('?');
     const route = parts[0] || 'overview';
     const params = new URLSearchParams(parts[1] || '');
-    const known = ['overview', 'hosts', 'environments', 'approvals', 'rules', 'audit', 'settings'];
+    const known = ['overview', 'hosts', 'datasources', 'environments', 'approvals', 'rules', 'audit', 'mcp', 'settings'];
     return { route: known.indexOf(route) >= 0 ? route : 'overview', params: params };
   }
 
@@ -789,7 +807,7 @@
         const data = await api('/overview');
         if (state.route !== route) return;
         state.overview = data;
-        state.environments = (data.environments || []).map(function (e) { return { id: e.id, name: e.name, description: e.description, host_count: e.host_count, created_at: e.created_at, updated_at: e.updated_at }; });
+        state.environments = (data.environments || []).map(function (e) { return { id: e.id, name: e.name, description: e.description, host_count: e.host_count, datasource_count: e.datasource_count || 0, created_at: e.created_at, updated_at: e.updated_at }; });
         state.lastPendingCount = data.stats.pending_approvals;
         updatePendingBadge(data.stats.pending_approvals);
       } else if (route === 'hosts') {
@@ -797,10 +815,20 @@
         if (state.route !== route) return;
         state.hosts = results[0].hosts || [];
         state.environments = results[1].environments || [];
+      } else if (route === 'datasources') {
+        const results = await Promise.all([api('/datasources'), api('/environments')]);
+        if (state.route !== route) return;
+        state.datasources = results[0].datasources || [];
+        state.environments = results[1].environments || [];
       } else if (route === 'environments') {
         const data = await api('/environments');
         if (state.route !== route) return;
         state.environments = data.environments || [];
+      } else if (route === 'mcp') {
+        const results = await Promise.all([api('/settings'), api('/tokens')]);
+        if (state.route !== route) return;
+        state.settings = results[0];
+        state.tokens = results[1];
       } else if (route === 'rules') {
         const data = await api('/rules');
         if (state.route !== route) return;
@@ -815,11 +843,10 @@
         await fetchAudit();
         if (state.route !== route) return;
       } else if (route === 'settings') {
-        const results = await Promise.all([api('/settings'), api('/tokens'), api('/update')]);
+        const results = await Promise.all([api('/settings'), api('/update')]);
         if (state.route !== route) return;
         state.settings = results[0];
-        state.tokens = results[1];
-        state.update = results[2];
+        state.update = results[1];
         if (state.update && state.update.install && state.update.install.running) startUpdatePolling();
       }
       state.loading = false;
@@ -867,10 +894,12 @@
     let html = '';
     if (state.route === 'overview') html = renderOverview();
     else if (state.route === 'hosts') html = renderHosts();
+    else if (state.route === 'datasources') html = renderDataSources();
     else if (state.route === 'environments') html = renderEnvironments();
     else if (state.route === 'approvals') html = renderApprovals();
     else if (state.route === 'rules') html = renderRules();
     else if (state.route === 'audit') html = renderAudit();
+    else if (state.route === 'mcp') html = renderMcpPage();
     else if (state.route === 'settings') html = renderSettings();
     if (state.pageRoute === state.route && state.pageRendered === 'content' && page.firstChild) {
       morphInto(page, html);
@@ -935,14 +964,18 @@
         '<button class="btn btn-sm" type="button" data-action="goto-approvals">' + icon('arrow', 14) + ' 去审批</button>' +
         '</div>';
     }
-    html += pageHead('总览', '统一管理多个环境与主机的 SSH 长连接；危险指令先拦截、人工审批后再执行。',
+    html += pageHead('总览', '统一管理多个环境的主机 SSH 长连接与数据库数据源；危险指令先拦截、人工审批后再执行。',
       '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
       '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>');
 
     const onlineSub = s.degraded > 0 ? ('其中 ' + s.degraded + ' 台保活异常，正在观察') : ((s.offline || 0) > 0 ? ((s.offline || 0) + ' 台离线或重连中') : '所有已连接主机心跳正常');
-    html += '<div class="stat-grid">' +
+    const dsTotal = s.datasources || 0;
+    const dsOnline = s.datasources_online || 0;
+    const dsSub = dsTotal === 0 ? '尚未接入数据库数据源' : ((s.datasources_degraded || 0) > 0 ? ('其中 ' + s.datasources_degraded + ' 个保活异常，正在观察') : ((s.datasources_offline || 0) > 0 ? ((s.datasources_offline || 0) + ' 个离线 / 重连中') : '所有数据源保活正常'));
+    html += '<div class="stat-grid five">' +
       '<div class="card stat-card teal"><div class="stat-top"><span class="stat-label">环境 / 主机</span><span class="stat-icon">' + icon('env', 18) + '</span></div><div class="stat-value">' + s.environments + ' <span style="font-size:16px;color:var(--text-3);font-weight:600">/ ' + s.hosts + '</span></div><div class="stat-sub">' + s.environments + ' 个环境 · ' + s.hosts + ' 台主机</div></div>' +
       '<div class="card stat-card green"><div class="stat-top"><span class="stat-label">在线连接</span><span class="stat-icon">' + icon('activity', 18) + '</span></div><div class="stat-value">' + s.online + '</div><div class="stat-sub">' + esc(onlineSub) + '</div></div>' +
+      '<div class="card stat-card purple"><div class="stat-top"><span class="stat-label">在线数据库</span><span class="stat-icon">' + icon('database', 18) + '</span></div><div class="stat-value">' + dsOnline + ' <span style="font-size:16px;color:var(--text-3);font-weight:600">/ ' + dsTotal + '</span></div><div class="stat-sub">' + esc(dsSub) + '</div></div>' +
       '<div class="card stat-card ' + (s.pending_approvals > 0 ? 'amber' : '') + '"><div class="stat-top"><span class="stat-label">待审批</span><span class="stat-icon">' + icon('approval', 18) + '</span></div><div class="stat-value">' + s.pending_approvals + '</div><div class="stat-sub">' + (s.pending_approvals > 0 ? '危险命令等待人工确认后执行' : '暂无待处理审批') + '</div></div>' +
       '<div class="card stat-card blue"><div class="stat-top"><span class="stat-label">今日执行</span><span class="stat-icon">' + icon('terminal', 18) + '</span></div><div class="stat-value">' + s.execs_today + '</div><div class="stat-sub">今日共 ' + s.events_today + ' 条审计事件</div></div>' +
       '</div>';
@@ -956,7 +989,7 @@
         const tiles = (env.hosts || []).length
           ? '<div class="host-tiles">' + env.hosts.map(hostTile).join('') + '</div>'
           : '<div class="mini-empty">该环境还没有主机，<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">添加第一台主机</button></div>';
-        return '<div class="env-block" data-key="env-' + esc(env.id) + '"><div class="env-head"><div><div class="env-title"><h3>' + esc(env.name) + '</h3><span class="env-count">' + (env.hosts || []).length + ' 台主机</span>' + (env.description ? '<span class="env-desc">' + esc(env.description) + '</span>' : '') + '</div></div>' +
+        return '<div class="env-block" data-key="env-' + esc(env.id) + '"><div class="env-head"><div><div class="env-title"><h3>' + esc(env.name) + '</h3><span class="env-count">' + (env.hosts || []).length + ' 台主机</span>' + (env.datasource_count ? '<span class="env-count">' + esc(env.datasource_count) + ' 个数据源</span>' : '') + (env.description ? '<span class="env-desc">' + esc(env.description) + '</span>' : '') + '</div></div>' +
           '<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">' + icon('plus', 13) + ' 添加主机</button></div>' + tiles + '</div>';
       }).join('');
     }
@@ -977,7 +1010,8 @@
     const mcpUrl = origin + '/mcp';
     const runCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' 运行信息</h2><p>MCP 接入与治理策略</p></div></div><div class="run-info">' +
       '<div><div class="field-label" style="margin-bottom:6px">MCP 端点（Streamable HTTP）</div><div class="endpoint-box"><code>' + esc(mcpUrl) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(mcpUrl) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
-      '<div class="run-row"><span class="k">保活策略</span><span class="v">独立心跳 + 指数退避重连</span></div>' +
+      '<div class="run-row"><span class="k">SSH 保活</span><span class="v">独立心跳 + 指数退避重连</span></div>' +
+      '<div class="run-row"><span class="k">数据库保活</span><span class="v">心跳探测 + 自动重连</span></div>' +
       '<div class="run-row"><span class="k">危险指令</span><span class="v">内置规则 + 自定义规则</span></div>' +
       '<div class="run-row"><span class="k">审批模式</span><span class="v">人工批准后执行 / 超时自动拒绝</span></div>' +
       '<div class="run-row"><span class="k">审计日志</span><span class="v">全量落库 · 支持 CSV 导出</span></div>' +
@@ -1086,7 +1120,7 @@
 
   function renderEnvironments() {
     const envs = state.environments || [];
-    const head = pageHead('环境', '用环境对主机分组（如生产、预发、客户环境）；host 在不同环境可重名，调用时用 environment 区分。',
+    const head = pageHead('环境', '用环境对主机与数据库数据源分组（如生产、预发、客户环境）；host 与数据源名称在不同环境可重名。',
       '<button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button>');
     if (envs.length === 0) {
       return head + '<div class="card"><div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>创建第一个环境，然后就可以在其中添加 SSH 主机。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div></div>';
@@ -1097,14 +1131,406 @@
         '<div class="env-card-top"><span class="stat-icon" style="--stat-tint:var(--accent-soft);--stat-color:var(--accent-2)">' + icon('env', 18) + '</span>' +
           '<div><h3>' + esc(env.name) + '</h3><div class="cell-sub">创建于 ' + esc(fmtTime(env.created_at)) + '</div></div></div>' +
         '<p class="env-card-desc">' + (env.description ? esc(env.description) : '<span class="muted">暂无描述</span>') + '</p>' +
-        '<div class="env-card-foot"><span class="env-count">' + esc(env.host_count) + ' 台主机</span>' +
+        '<div class="env-card-foot"><div class="env-counts"><span class="env-count">' + esc(env.host_count) + ' 台主机</span><span class="env-count">' + esc(env.datasource_count || 0) + ' 个数据源</span></div>' +
           '<div class="row-actions">' +
-            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '">查看主机 ' + icon('arrow', 13) + '</button>' +
+            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '">' + icon('server', 13) + ' 主机 ' + icon('arrow', 13) + '</button>' +
+            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-datasources" data-id="' + esc(env.id) + '">' + icon('database', 13) + ' 数据源 ' + icon('arrow', 13) + '</button>' +
             '<button class="icon-btn sm" type="button" data-action="edit-env" data-id="' + esc(env.id) + '" title="编辑环境">' + icon('edit', 15) + '</button>' +
             '<button class="icon-btn sm danger" type="button" data-action="delete-env" data-id="' + esc(env.id) + '" title="删除环境">' + icon('trash', 15) + '</button>' +
           '</div></div></div>';
     }).join('');
     return head + '<div class="env-cards-grid">' + cards + '</div>';
+  }
+
+  /* ======================================================================
+   * Database datasources
+   * ==================================================================== */
+
+  const DB_TYPE_OPTIONS = { postgres: 'PostgreSQL', mysql: 'MySQL / MariaDB', sqlite: 'SQLite', mssql: 'SQL Server', mongodb: 'MongoDB', redis: 'Redis' };
+  const DB_DEFAULT_PORTS = { postgres: 5432, mysql: 3306, mssql: 1433, mongodb: 27017, redis: 6379 };
+  const DB_MODE_BADGES = { readonly: { label: '只读', cls: 'info' }, readwrite: { label: '读写', cls: 'purple' } };
+  const DB_STATE_FILTERS = { all: '全部状态', online: '在线（含异常）', degraded: '保活异常', offline: '离线 / 重连中', connecting: '连接中', disconnected: '未连接', disabled: '已停用' };
+
+  function dbTypeLabel(t) { return DB_TYPE_OPTIONS[t] || t || '—'; }
+
+  function dbStateBadge(st) {
+    const item = DB_STATES[st] || { label: st || '未知', cls: 'neutral' };
+    return '<span class="badge ' + item.cls + '"><span class="dot"></span>' + esc(item.label) + '</span>';
+  }
+
+  function dbModeBadge(mode) {
+    const item = DB_MODE_BADGES[mode] || { label: mode || '—', cls: 'neutral' };
+    return '<span class="badge ' + item.cls + '">' + esc(item.label) + '</span>';
+  }
+
+  function dsEndpoint(d) {
+    if (d.db_type === 'sqlite') return d.sqlite_path || '—';
+    const auth = d.username ? d.username + '@' : '';
+    return auth + d.host + ':' + d.port + (d.database_name ? '/' + d.database_name : '');
+  }
+
+  function splitList(value) {
+    return String(value || '').split(/\r?\n/).map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
+  }
+
+  function dsStateInfo(d) {
+    const rt = d.runtime || {};
+    const st = rt.state || 'disconnected';
+    if (rt.last_error) return '<span class="ds-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 44)) + '</span>';
+    if (st === 'online' || st === 'degraded') {
+      const parts = [];
+      parts.push(rt.last_keepalive_at ? ('保活 ' + timeAgo(rt.last_keepalive_at)) : '已连接');
+      if (rt.last_latency_ms !== null && rt.last_latency_ms !== undefined) parts.push(rt.last_latency_ms + ' ms');
+      if (rt.keepalive_failures > 0) parts.push('连续失败 ' + rt.keepalive_failures + ' 次');
+      return '<span class="cell-sub">' + esc(parts.join(' · ')) + '</span>';
+    }
+    if (st === 'connecting' || st === 'reconnecting') return '<span class="cell-sub">正在建立连接…' + (rt.reconnect_attempts ? '（第 ' + esc(rt.reconnect_attempts) + ' 次）' : '') + '</span>';
+    if (st === 'disabled') return '<span class="cell-sub">数据源已停用</span>';
+    if (st === 'offline') return '<span class="cell-sub">连接失败，等待重新连接</span>';
+    return '<span class="cell-sub">' + (d.enabled && d.keepalive_enabled ? '等待后台建立连接' : '尚未连接') + '</span>';
+  }
+
+  function filteredDatasources() {
+    const f = state.datasourceFilters || {};
+    const q = String(f.q || '').trim().toLowerCase();
+    const stateSets = {
+      online: ['online', 'degraded'], degraded: ['degraded'], offline: ['offline', 'reconnecting', 'connecting'],
+      connecting: ['connecting'], disconnected: ['disconnected'], disabled: ['disabled']
+    };
+    return (state.datasources || []).filter(function (d) {
+      if (f.env && d.environment_id !== f.env) return false;
+      if (f.type && d.db_type !== f.type) return false;
+      if (f.state && f.state !== 'all' && (stateSets[f.state] || [f.state]).indexOf((d.runtime || {}).state) < 0) return false;
+      if (q) {
+        const hay = [d.name, d.environment_name, d.host, d.database_name, d.username, d.sqlite_path, d.description || '', d.db_type].join(' ').toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderDatasourceRow(d) {
+    const rt = d.runtime || {};
+    const st = rt.state || 'disconnected';
+    const canConnect = d.enabled && st !== 'online' && st !== 'degraded' && st !== 'connecting' && st !== 'reconnecting';
+    const canDisconnect = st === 'online' || st === 'degraded' || st === 'connecting' || st === 'reconnecting';
+    const keepalive = d.keepalive_enabled
+      ? '<div class="cell-main"><b>每 ' + esc(d.keepalive_interval_secs) + ' 秒</b><span class="cell-sub">连续 ' + esc(d.keepalive_max_missed) + ' 次失败判定失效' + (rt.reconnect_attempts ? ' · 重连 ' + esc(rt.reconnect_attempts) + ' 次' : '') + '</span></div>'
+      : '<span class="badge neutral">未启用保活</span>';
+    const actions =
+      '<button class="btn btn-sm" type="button" data-action="ds-test" data-id="' + esc(d.id) + '" title="使用当前配置测试连接">' + icon('zap', 13) + ' 测试</button>' +
+      (canConnect ? '<button class="icon-btn sm" type="button" data-action="ds-connect" data-id="' + esc(d.id) + '" title="建立连接' + (d.keepalive_enabled ? '并开始保活' : '') + '">' + icon('plug', 15) + '</button>' : '') +
+      (canDisconnect ? '<button class="icon-btn sm" type="button" data-action="ds-disconnect" data-id="' + esc(d.id) + '" title="断开连接并暂停保活">' + icon('power', 15) + '</button>' : '') +
+      (d.enabled ? '<button class="icon-btn sm" type="button" data-action="ds-reconnect" data-id="' + esc(d.id) + '" title="按当前配置重新连接">' + icon('refresh', 15) + '</button>' : '') +
+      '<button class="icon-btn sm" type="button" data-action="ds-edit" data-id="' + esc(d.id) + '" title="编辑数据源">' + icon('edit', 15) + '</button>' +
+      '<button class="icon-btn sm danger" type="button" data-action="ds-delete" data-id="' + esc(d.id) + '" title="删除数据源">' + icon('trash', 15) + '</button>';
+    return '<tr data-key="ds-' + esc(d.id) + '">' +
+      '<td><div class="cell-main"><b>' + esc(d.name) + '</b><span class="cell-sub">' + esc(d.environment_name) + (d.description ? ' · ' + esc(shortText(d.description, 26)) : '') + '</span></div></td>' +
+      '<td><div class="ds-type-cell"><span class="db-type-tag">' + esc(dbTypeLabel(d.db_type)) + '</span>' + dbModeBadge(d.mode) + '</div></td>' +
+      '<td><div class="cell-main"><span class="mono-sm ds-endpoint" title="' + esc(dsEndpoint(d)) + '">' + esc(shortText(dsEndpoint(d), 36)) + '</span><span class="cell-sub">' + (d.enabled ? (d.keepalive_enabled ? '自动保活' : '手动连接') : '已停用') + '</span></div></td>' +
+      '<td><div class="status-cell">' + dbStateBadge(st) + dsStateInfo(d) + '</div></td>' +
+      '<td>' + keepalive + '</td>' +
+      '<td><div class="row-actions ds-actions">' + actions + '</div></td>' +
+    '</tr>';
+  }
+
+  function renderDsTable() {
+    const all = state.datasources || [];
+    if (all.length === 0) {
+      return '<div class="empty"><div class="empty-ico">' + icon('database', 26) + '</div><b>还没有数据库数据源</b><p>添加一个数据库连接后，网关会按保活间隔发送心跳探测，连续失败自动重连；MCP 查询与写入工具将在后续版本开放。</p><button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button></div>';
+    }
+    const items = filteredDatasources();
+    if (items.length === 0) {
+      return '<div class="empty"><div class="empty-ico">' + icon('search', 24) + '</div><b>没有符合条件的数据源</b><p>调整筛选条件后再试。</p><button class="btn btn-sm" type="button" data-action="ds-clear-filters">清除筛选</button></div>';
+    }
+    return '<div class="table-wrap"><table class="data ds-table"><thead><tr><th>数据源</th><th>类型 / 模式</th><th>连接地址</th><th>状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+      items.map(renderDatasourceRow).join('') + '</tbody></table></div>';
+  }
+
+  function updateDsTableOnly() {
+    const c = document.getElementById('ds-table-container');
+    if (c) morphInto(c, renderDsTable());
+  }
+
+  function renderDataSources() {
+    const all = state.datasources || [];
+    const envs = state.environments || [];
+    const f = state.datasourceFilters || { q: '', env: '', type: '', state: 'all' };
+    const counts = { online: 0, degraded: 0, offline: 0, disabled: 0 };
+    all.forEach(function (d) {
+      const st = (d.runtime || {}).state || 'disconnected';
+      if (st === 'online') counts.online++;
+      else if (st === 'degraded') counts.degraded++;
+      else if (st === 'offline' || st === 'reconnecting' || st === 'connecting') counts.offline++;
+      else if (st === 'disabled') counts.disabled++;
+    });
+    const head = pageHead('数据库', '为 MCP 客户端接入 PostgreSQL、MySQL、SQLite、SQL Server、MongoDB 与 Redis 数据源；支持连通性测试、心跳保活与断线重连。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      '<button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button>');
+    const phaseNote = '<div class="form-note" style="margin-bottom:16px">' + icon('info', 15) + '<span>当前为数据库接入基础能力：配置管理、连通性测试与连接保活；MCP 数据库工具（列出库表、只读查询、受控写入与审批联动）将在后续阶段开放。</span></div>';
+    const stats = '<div class="stat-grid">' +
+      '<div class="card stat-card purple"><div class="stat-top"><span class="stat-label">数据源总数</span><span class="stat-icon">' + icon('database', 18) + '</span></div><div class="stat-value">' + all.length + '</div><div class="stat-sub">' + envs.length + ' 个环境 · 默认只读</div></div>' +
+      '<div class="card stat-card green"><div class="stat-top"><span class="stat-label">在线连接</span><span class="stat-icon">' + icon('activity', 18) + '</span></div><div class="stat-value">' + counts.online + '</div><div class="stat-sub">' + (counts.degraded > 0 ? '另有 ' + counts.degraded + ' 个保活异常' : '心跳探测正常') + '</div></div>' +
+      '<div class="card stat-card ' + (counts.offline > 0 ? 'amber' : '') + '"><div class="stat-top"><span class="stat-label">离线 / 重连中</span><span class="stat-icon">' + icon('refresh', 18) + '</span></div><div class="stat-value">' + counts.offline + '</div><div class="stat-sub">失败后按指数退避自动重连</div></div>' +
+      '<div class="card stat-card blue"><div class="stat-top"><span class="stat-label">已停用</span><span class="stat-icon">' + icon('power', 18) + '</span></div><div class="stat-value">' + counts.disabled + '</div><div class="stat-sub">' + (counts.disabled > 0 ? '停用后不建立连接' : '全部数据源均已启用') + '</div></div>' +
+      '</div>';
+    const envOptions = '<option value="">全部环境</option>' + envs.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (f.env === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
+    }).join('');
+    const typeOptions = '<option value="">全部类型</option>' + Object.keys(DB_TYPE_OPTIONS).map(function (t) {
+      return '<option value="' + t + '"' + (f.type === t ? ' selected' : '') + '>' + esc(DB_TYPE_OPTIONS[t]) + '</option>';
+    }).join('');
+    const filters = '<div class="filters-bar">' +
+      '<div class="search-wrap">' + icon('search', 16) + '<input class="input" id="ds-search" placeholder="搜索名称、地址、数据库、环境…" value="' + esc(f.q || '') + '" autocomplete="off" /></div>' +
+      '<select class="input" id="ds-filter-env" aria-label="按环境筛选">' + envOptions + '</select>' +
+      '<select class="input" id="ds-filter-type" aria-label="按类型筛选">' + typeOptions + '</select>' +
+      '<select class="input" id="ds-filter-state" aria-label="按状态筛选">' + opts(DB_STATE_FILTERS, f.state || 'all') + '</select>' +
+      '<span class="spacer"></span>' +
+      '</div>';
+    return head + phaseNote + stats + '<div class="card">' + filters + '<div id="ds-table-container">' + renderDsTable() + '</div></div>';
+  }
+
+  function toggleDsTypeFields(root) {
+    if (!root) return;
+    const sel = root.querySelector('#ds-type');
+    if (!sel) return;
+    const type = sel.value;
+    const isSqlite = type === 'sqlite';
+    root.querySelectorAll('.ds-net-fields').forEach(function (el) { el.classList.toggle('hidden', isSqlite); });
+    root.querySelectorAll('.ds-sqlite-fields').forEach(function (el) { el.classList.toggle('hidden', !isSqlite); });
+    const port = root.querySelector('#ds-port');
+    if (port) {
+      const def = DB_DEFAULT_PORTS[type];
+      port.placeholder = def ? ('默认 ' + def) : '默认端口按类型自动选择';
+      const isDefault = !port.value || Object.keys(DB_DEFAULT_PORTS).some(function (k) { return String(DB_DEFAULT_PORTS[k]) === String(port.value); });
+      if (!isSqlite && def && isDefault) port.value = String(def);
+    }
+  }
+
+  function openDataSourceModal(ds, presetEnvId) {
+    const envs = state.environments || [];
+    if (!envs.length) {
+      toast('请先创建一个环境，再添加数据库数据源', 'warning');
+      location.hash = '#/environments';
+      return;
+    }
+    const editing = !!ds;
+    const d = ds || {};
+    const envId = presetEnvId || d.environment_id || envs[0].id;
+    const dbType = d.db_type || 'postgres';
+    const isSqlite = dbType === 'sqlite';
+    const envOptions = envs.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (e.id === envId ? ' selected' : '') + '>' + esc(e.name) + '</option>';
+    }).join('');
+    const typeOptions = Object.keys(DB_TYPE_OPTIONS).map(function (t) {
+      return '<option value="' + t + '"' + (t === dbType ? ' selected' : '') + '>' + esc(DB_TYPE_OPTIONS[t]) + '</option>';
+    }).join('');
+    const portVal = editing ? d.port : (DB_DEFAULT_PORTS[dbType] || '');
+    const allowed = (d.allowed_databases || []).join('\n');
+    const masked = (d.masked_columns || []).join('\n');
+    const pwPlaceholder = editing ? (d.has_password ? '已保存密码，留空保持不变' : '未保存密码，可填写') : '请输入数据库密码（无密码可留空）';
+    const body =
+      '<form data-form="datasource-form" id="datasource-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(editing ? d.id : '') + '" />' +
+        '<div><div class="form-section-title">基本信息</div><div class="form-grid">' +
+          '<div class="field"><label>所属环境 <span class="req">*</span></label><select class="input" name="environment_id" required>' + envOptions + '</select></div>' +
+          '<div class="field"><label>数据源名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="64" value="' + esc(editing ? d.name : '') + '" placeholder="例如：orders-prod" /><div class="hint">同一环境内不可重名；后续 MCP 工具按环境 + 名称引用。</div></div>' +
+          '<div class="field"><label>数据库类型 <span class="req">*</span></label><select class="input" name="db_type" id="ds-type">' + typeOptions + '</select></div>' +
+          '<div class="field"><label>备注</label><input class="input" name="description" maxlength="500" value="' + esc(editing ? (d.description || '') : '') + '" placeholder="可选，例如：订单库（只读从库）" /></div>' +
+        '</div></div>' +
+        '<div class="ds-net-fields' + (isSqlite ? ' hidden' : '') + '"><div class="form-grid">' +
+          '<div class="field"><label>主机地址 <span class="req">*</span></label><input class="input mono" name="host" value="' + esc(editing ? d.host : '') + '" placeholder="db.internal 或 10.0.0.20" /></div>' +
+          '<div class="field"><label>端口</label><input class="input" type="number" name="port" id="ds-port" min="1" max="65535" value="' + esc(portVal) + '" placeholder="默认端口按类型自动选择" /></div>' +
+          '<div class="field"><label>默认数据库</label><input class="input mono" name="database_name" value="' + esc(editing ? d.database_name : '') + '" placeholder="可选；PostgreSQL 留空时使用 postgres" /></div>' +
+          '<div class="field"><label>用户名</label><input class="input mono" name="username" value="' + esc(editing ? d.username : '') + '" placeholder="例如：readonly_user" /><div class="hint">PostgreSQL / MySQL / SQL Server 必填；MongoDB / Redis 可留空。</div></div>' +
+        '</div></div>' +
+        '<div class="ds-sqlite-fields' + (isSqlite ? '' : ' hidden') + '"><div class="field"><label>SQLite 数据库文件路径 <span class="req">*</span></label><input class="input mono" name="sqlite_path" value="' + esc(editing ? d.sqlite_path : '') + '" placeholder="/absolute/path/app.db 或相对数据目录的路径" /><div class="hint">相对路径以网关数据目录为基准；文件不存在时连接会失败。SQLite 仅支持本地文件，无需端口与用户名。</div></div></div>' +
+        '<div class="field"><label>密码 ' + (editing && d.has_password ? '<span class="badge success">已保存</span>' : '') + '</label><input class="input" type="password" name="password" autocomplete="new-password" placeholder="' + esc(pwPlaceholder) + '" /><div class="hint">使用 XChaCha20-Poly1305 加密存储，接口与界面均不会回显。</div></div>' +
+        '<div><div class="form-section-title">安全与查询限制</div><div class="form-stack">' +
+          '<div class="field"><label>访问模式</label><div class="segmented">' +
+            '<label><input type="radio" name="mode" value="readonly"' + ((d.mode || 'readonly') === 'readonly' ? ' checked' : '') + ' /><span>' + icon('lock', 14) + ' 只读</span></label>' +
+            '<label><input type="radio" name="mode" value="readwrite"' + (d.mode === 'readwrite' ? ' checked' : '') + ' /><span>' + icon('edit', 14) + ' 读写（写操作默认审批）</span></label>' +
+          '</div><div class="hint">只读模式仅允许 SELECT / 读命令；读写模式下的写操作默认进入人工审批。</div></div>' +
+          '<div class="form-grid">' +
+            '<div class="field"><label>允许访问的数据库</label><textarea class="input mono" name="allowed_databases" rows="2" spellcheck="false" placeholder="每行一个数据库名；留空表示不限制">' + esc(allowed) + '</textarea><div class="hint">MCP 工具只允许列出与查询这些库（最多 64 项）。</div></div>' +
+            '<div class="field"><label>脱敏列</label><textarea class="input mono" name="masked_columns" rows="2" spellcheck="false" placeholder="每行一个列名或 table.column">' + esc(masked) + '</textarea><div class="hint">查询结果中这些列的值会被隐藏（最多 200 项）。</div></div>' +
+            '<div class="field"><label>最大返回行数</label><div class="input-affix"><input class="input" type="number" name="max_rows" min="1" max="10000" value="' + esc(editing ? d.max_rows : 100) + '" /><span class="affix">行</span></div><div class="hint">单次查询最多返回的行数（1–10000）。</div></div>' +
+            '<div class="field"><label>查询超时</label><div class="input-affix"><input class="input" type="number" name="timeout_seconds" min="1" max="300" value="' + esc(editing ? d.timeout_seconds : 15) + '" /><span class="affix">秒</span></div><div class="hint">单条查询的最长执行时间（1–300 秒）。</div></div>' +
+          '</div>' +
+        '</div></div>' +
+        '<div><div class="form-section-title">连接与保活</div><div class="form-grid">' +
+          '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? d.connect_timeout_secs : 10) + '" /><div class="hint">建立连接与探测的总超时（1–60 秒）。</div></div>' +
+          '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="5" max="600" required value="' + esc(editing ? d.keepalive_interval_secs : 30) + '" /><div class="hint">每隔该时间执行一次轻量心跳（SELECT 1 / PING，5–600 秒）。</div></div>' +
+          '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? d.keepalive_max_missed : 3) + '" /><div class="hint">连续失败达到该次数即判定连接失效并自动重连（1–10 次）。</div></div>' +
+        '</div>' +
+        '<div class="check-grid section-gap">' +
+          '<label class="check-row"><input type="checkbox" name="keepalive_enabled"' + ((editing ? d.keepalive_enabled : true) ? ' checked' : '') + ' /><span><b>启用保活与自动重连</b><span>保存后自动建立连接并周期探测；连续失败自动按指数退避重连</span></span></label>' +
+          '<label class="check-row"><input type="checkbox" name="enabled"' + ((editing ? d.enabled : true) ? ' checked' : '') + ' /><span><b>启用该数据源</b><span>停用后不建立连接，测试与 MCP 调用也会被拒绝</span></span></label>' +
+        '</div></div>' +
+        '<div class="form-note">' + icon('info', 15) + '<span>每个数据源由独立 supervisor 维护连接：按「保活间隔」发送心跳，失败时标记为「保活异常」，连续失败达到阈值后丢弃旧连接并按 1s → 2s → 4s … 最长 60s 的指数退避自动重连。保存修改会按新配置重置该数据源的连接。</span></div>' +
+        '<div id="ds-test-result" data-morph-skip></div>' +
+        '<div class="form-error hidden"></div>' +
+      '</div></form>';
+    openModal({
+      title: editing ? '编辑数据源' : '新增数据源',
+      subtitle: editing ? (d.environment_name + ' / ' + d.name + ' · 保存后按新配置重置连接') : '保存后凭据加密入库；开启保活时立即在后台建立连接',
+      size: 'modal-lg',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" style="margin-right:auto" type="button" data-action="ds-test-draft">' + icon('zap', 14) + ' 测试连接</button>' +
+        '<button class="btn btn-ghost" type="button" data-modal-close>取消</button>' +
+        '<button class="btn btn-primary" type="submit" form="datasource-form">' + (editing ? '保存修改' : '创建数据源') + '</button>',
+      onMount: function (root) {
+        toggleDsTypeFields(root);
+        const nameInput = root.querySelector('input[name=name]');
+        if (nameInput) setTimeout(function () { try { nameInput.focus(); } catch (e) { /* ignore */ } }, 50);
+      }
+    });
+  }
+
+  function collectDataSourcePayload(form) {
+    const fd = new FormData(form);
+    const dbType = String(fd.get('db_type') || 'postgres');
+    const payload = {
+      environment_id: String(fd.get('environment_id') || ''),
+      name: String(fd.get('name') || '').trim(),
+      db_type: dbType,
+      host: String(fd.get('host') || '').trim(),
+      port: Number(fd.get('port') || 0),
+      database_name: String(fd.get('database_name') || '').trim(),
+      username: String(fd.get('username') || '').trim(),
+      sqlite_path: String(fd.get('sqlite_path') || '').trim(),
+      mode: String(fd.get('mode') || 'readonly'),
+      max_rows: Number(fd.get('max_rows') || 100),
+      timeout_seconds: Number(fd.get('timeout_seconds') || 15),
+      connect_timeout_secs: Number(fd.get('connect_timeout_secs') || 10),
+      keepalive_enabled: fd.get('keepalive_enabled') === 'on',
+      keepalive_interval_secs: Number(fd.get('keepalive_interval_secs') || 30),
+      keepalive_max_missed: Number(fd.get('keepalive_max_missed') || 3),
+      allowed_databases: splitList(fd.get('allowed_databases')),
+      masked_columns: splitList(fd.get('masked_columns')),
+      enabled: fd.get('enabled') === 'on',
+      description: String(fd.get('description') || '').trim()
+    };
+    const pw = fd.get('password');
+    if (pw) payload.password = String(pw);
+    return { id: String(fd.get('id') || ''), payload: payload };
+  }
+
+  function validateDataSourcePayload(p) {
+    if (!p.environment_id) return '请选择所属环境';
+    if (!p.name) return '请输入数据源名称';
+    if (p.db_type === 'sqlite') {
+      if (!p.sqlite_path) return 'SQLite 数据源必须填写数据库文件路径';
+    } else {
+      if (!p.host) return '请填写数据库主机地址';
+      if (p.port !== 0 && !(p.port >= 1 && p.port <= 65535)) return '端口必须在 1–65535 之间（留空使用默认端口）';
+      if (['postgres', 'mysql', 'mssql'].indexOf(p.db_type) >= 0 && !p.username) return '该数据库类型必须填写用户名';
+    }
+    if (!(p.max_rows >= 1 && p.max_rows <= 10000)) return '最大返回行数必须在 1–10000 之间';
+    if (!(p.timeout_seconds >= 1 && p.timeout_seconds <= 300)) return '查询超时必须在 1–300 秒之间';
+    if (!(p.connect_timeout_secs >= 1 && p.connect_timeout_secs <= 60)) return '连接超时必须在 1–60 秒之间';
+    if (!(p.keepalive_interval_secs >= 5 && p.keepalive_interval_secs <= 600)) return '保活间隔必须在 5–600 秒之间';
+    if (!(p.keepalive_max_missed >= 1 && p.keepalive_max_missed <= 10)) return '保活最大连续失败次数必须在 1–10 之间';
+    return '';
+  }
+
+  async function dsTestDraft(btn) {
+    const form = document.getElementById('datasource-form');
+    const box = document.getElementById('ds-test-result');
+    if (!form || !box) return;
+    clearFormError(form);
+    const got = collectDataSourcePayload(form);
+    const err = validateDataSourcePayload(got.payload);
+    if (err) {
+      box.innerHTML = '<div class="ds-test-result bad">' + icon('alert', 15) + '<span>' + esc(err) + '</span></div>';
+      return;
+    }
+    const body = Object.assign({}, got.payload);
+    if (got.id) body.id = got.id;
+    setBtnLoading(btn, true, '测试中…');
+    box.innerHTML = '<div class="ds-test-result pending"><span class="btn-spinner"></span><span>正在连接数据库…</span></div>';
+    try {
+      const res = await api('/datasources/test-connection', { method: 'POST', body: body });
+      const r = res.result || {};
+      box.innerHTML = '<div class="ds-test-result ok">' + icon('check', 15) + '<span>连接成功' + (r.latency_ms !== undefined ? ' · ' + esc(r.latency_ms) + ' ms' : '') + (r.message ? ' · ' + esc(r.message) : '') + '</span></div>';
+    } catch (e) {
+      if (e && e.status === 401) return;
+      box.innerHTML = '<div class="ds-test-result bad">' + icon('alert', 15) + '<span>连接失败：' + esc(e.message || '未知错误') + '</span></div>';
+    } finally {
+      setBtnLoading(btn, false);
+    }
+  }
+
+  async function handleDataSourceForm(form) {
+    clearFormError(form);
+    const got = collectDataSourcePayload(form);
+    const err = validateDataSourcePayload(got.payload);
+    if (err) { showFormError(form, err); return; }
+    const btn = document.querySelector('button[form="datasource-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      if (got.id) {
+        await api('/datasources/' + encodeURIComponent(got.id), { method: 'PUT', body: got.payload });
+        toast('数据源配置已更新，连接已按新配置重置', 'success');
+      } else {
+        await api('/datasources', { method: 'POST', body: got.payload });
+        toast('数据源已创建' + (got.payload.keepalive_enabled && got.payload.enabled ? '，正在后台建立保活连接' : ''), 'success');
+      }
+      closeModal();
+      await refreshRoute(true);
+    } catch (e) {
+      if (e && e.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, e.message || '保存失败');
+      const el = form.querySelector('.form-error');
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  async function datasourceAction(id, action, btn) {
+    const ds = (state.datasources || []).find(function (d) { return d.id === id; });
+    iconLoading(btn, true);
+    try {
+      if (action === 'test') {
+        const res = await api('/datasources/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+        const r = res.result || {};
+        toast('连接测试成功' + (r.latency_ms !== undefined ? '：' + r.latency_ms + ' ms' : '') + (r.message ? ' · ' + r.message : ''), 'success');
+      } else {
+        const res = await api('/datasources/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+        const d = res.datasource || {};
+        const st = (d.runtime && d.runtime.state) || '';
+        const name = (ds && ds.name) || '数据源';
+        if (action === 'connect') toast(name + ' 已连接（' + (((DB_STATES[st] || {}).label) || st) + '）', 'success');
+        else if (action === 'reconnect') toast(name + ' 已重新连接（' + (((DB_STATES[st] || {}).label) || st) + '）', 'success');
+        else if (action === 'disconnect') toast(name + ' 已断开连接并暂停保活', 'success');
+      }
+    } catch (e) {
+      if (e && e.status === 401) return;
+      toast(e.message || '操作失败', 'error');
+    } finally {
+      iconLoading(btn, false);
+    }
+    if ((state.route === 'datasources' || state.route === 'overview') && !state.modalOpen) {
+      await refreshRoute(true);
+    }
+  }
+
+  async function handleDeleteDataSource(id) {
+    const ds = (state.datasources || []).find(function (d) { return d.id === id; });
+    if (!ds) return;
+    openConfirm({
+      title: '删除数据源？',
+      message: '确定要删除数据源 <b>' + esc(ds.environment_name + ' / ' + ds.name) + '</b> 吗？',
+      body: '<p class="confirm-text" style="margin-top:8px">删除后将立即关闭该数据源的连接、停止保活，并从数据库中移除已加密保存的密码；历史审计日志会保留。此操作不可恢复。</p>',
+      confirmLabel: '删除数据源',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/datasources/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('数据源已删除', 'success');
+      }
+    });
   }
 
   /* ======================================================================
@@ -1291,7 +1717,7 @@
     } else {
       body = '<div class="approval-list">' + a.items.map(renderApprovalCard).join('') + '</div>';
     }
-    return head + tabsHtml + hint + body;
+    return head + renderPolicyCard() + tabsHtml + hint + body;
   }
 
   async function refreshApprovals(silent) {
@@ -1306,7 +1732,12 @@
       if (filter !== 'all') params.set('status', filter);
       params.set('limit', '30');
       params.set('offset', String(state.approvals.offset || 0));
-      const data = await api('/approvals?' + params.toString());
+      const results = await Promise.all([
+        api('/approvals?' + params.toString()),
+        api('/settings').catch(function () { return null; })
+      ]);
+      const data = results[0];
+      if (results[1]) state.settings = results[1];
       if (state.route !== 'approvals') return;
       const prevFilter = state.approvals.filter;
       const prevIds = {};
@@ -1397,7 +1828,7 @@
     }
   }
 
-  const AUDIT_CATEGORIES = { '': '全部类型', ssh: 'SSH', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
+  const AUDIT_CATEGORIES = { '': '全部类型', ssh: 'SSH', db: '数据库', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
   const AUDIT_STATUSES = { '': '全部状态', success: '成功', error: '失败', denied: '已拒绝', pending: '待处理' };
   const AUDIT_LEVELS = { '': '全部级别', info: '信息', warn: '警告', error: '错误' };
   const AUDIT_SINCE = { all: '全部时间', '1h': '最近 1 小时', '24h': '最近 24 小时', '7d': '最近 7 天', '30d': '最近 30 天' };
@@ -1414,7 +1845,7 @@
       '<button class="btn btn-danger btn-sm" type="button" data-action="audit-prune">' + icon('trash', 14) + ' 清理旧日志</button>');
     const filterCard = '<div class="card" style="margin-bottom:16px"><form data-form="audit-filter-form" id="audit-filter-form">' +
       '<div class="filters-bar" style="border-bottom:none">' +
-        '<div class="search-wrap">' + icon('search', 16) + '<input class="input" name="q" placeholder="搜索命令、动作、主机、详情…" value="' + esc(f.q) + '" autocomplete="off" /></div>' +
+        '<div class="search-wrap">' + icon('search', 16) + '<input class="input" name="q" placeholder="搜索命令、动作、主机、数据源、详情…" value="' + esc(f.q) + '" autocomplete="off" /></div>' +
         '<select class="input" name="category" aria-label="类型">' + opts(AUDIT_CATEGORIES, f.category) + '</select>' +
         '<select class="input" name="status" aria-label="状态">' + opts(AUDIT_STATUSES, f.status) + '</select>' +
         '<select class="input" name="level" aria-label="级别">' + opts(AUDIT_LEVELS, f.level) + '</select>' +
@@ -1480,7 +1911,8 @@
         '<div class="kv-grid">' +
           '<div class="kv"><span class="k">时间</span><span class="v">' + esc(fmtFull(log.ts)) + '</span></div>' +
           '<div class="kv"><span class="k">类型 / 动作</span><span class="v">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + ((log.category === 'mcp' && d.tool) ? ' · ' + esc(d.tool) : '') + '</span></div>' +
-          '<div class="kv"><span class="k">环境 / 主机</span><span class="v">' + esc(fmtTarget(log)) + '</span></div>' +
+          '<div class="kv"><span class="k">环境 / 对象</span><span class="v">' + esc(fmtTarget(log)) + '</span></div>' +
+          (log.datasource_name ? '<div class="kv"><span class="k">数据源</span><span class="v">' + esc(log.datasource_name) + (log.datasource_id ? ' <span class="muted mono" style="font-size:11px">' + esc(shortText(log.datasource_id, 12)) + '</span>' : '') + '</span></div>' : '') +
           '<div class="kv"><span class="k">操作者</span><span class="v">' + esc(log.actor) + (log.source_ip ? '（' + esc(log.source_ip) + '）' : '') + '</span></div>' +
           '<div class="kv"><span class="k">耗时 / 退出码</span><span class="v">' + esc(fmtDuration(log.duration_ms)) + (log.exit_code !== null && log.exit_code !== undefined ? ' · exit ' + esc(log.exit_code) : '') + '</span></div>' +
           '<div class="kv"><span class="k">日志 ID</span><span class="v mono">#' + esc(log.id) + '</span></div>' +
@@ -1557,32 +1989,17 @@
   function renderSettings() {
     const s = state.settings;
     if (!s) return loadingHtml();
-    const head = pageHead('设置', 'MCP 令牌、接入方式、审计保留策略、审批超时时间与管理员密码。');
-    const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + s.mcp_url + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
-    const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + s.mcp_url + ' --token <MCP_TOKEN>';
-    const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' MCP 接入</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div></div>' +
-      '<div class="card-body form-stack">' +
-        '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="copy-row"><code>' + esc(s.mcp_url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(s.mcp_url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
-        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre><div class="hint" style="margin-top:6px">把 <code class="inline-code">&lt;MCP_TOKEN&gt;</code> 替换为下方「MCP 令牌管理」中为对应客户端创建的令牌。</div></div>' +
-        '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div>' +
-          '<div class="hint" style="margin-top:6px">用于只支持 stdio 的 MCP 客户端：本机启动桥接进程，把 stdin/stdout 上的 JSON-RPC 转发到网关。</div></div>' +
-      '</div></div>';
-    const policyCard = '<div class="card"><div class="card-head"><div><h2>' + icon('shield', 17) + ' 审计与审批策略</h2><p>危险指令审批超时与审计日志保留周期</p></div></div><div class="card-body">' +
-      '<form data-form="settings-form" id="settings-form"><div class="form-grid">' +
-        '<div class="field"><label>审计日志保留天数</label><div class="input-affix"><input class="input" type="number" name="audit_retention_days" min="0" max="3650" value="' + esc(s.audit_retention_days) + '" /><span class="affix">天</span></div><div class="hint">后台每 6 小时清理一次超期日志；填 <b>0</b> 表示永久保留（上限 3650 天）。</div></div>' +
-        '<div class="field"><label>人工审批超时（自动拒绝）</label><div class="input-affix"><input class="input" type="number" name="approval_timeout_secs" min="30" max="3600" value="' + esc(s.approval_timeout_secs) + '" /><span class="affix">秒</span></div><div class="hint">新创建的审批单超过该时间未处理，系统自动拒绝且不执行命令（30–3600 秒）。</div></div>' +
-      '</div><div class="form-error hidden"></div><div class="section-gap" style="display:flex;justify-content:flex-end"><button class="btn btn-primary" type="submit">' + icon('check', 15) + ' 保存策略设置</button></div></form>' +
-      '<div class="form-note section-gap">' + icon('info', 15) + '<span>需要调整内置或自定义危险指令规则？前往 <a href="#/rules" style="color:var(--accent);font-weight:650">拦截规则</a> 页面。</span></div>' +
-      '</div></div>';
+    const head = pageHead('设置', '版本更新与自升级、网关运行信息与管理员密码。');
     const runtimeCard = '<div class="card"><div class="card-head"><div><h2>' + icon('info', 17) + ' 运行信息</h2><p>网关实例与数据目录</p></div></div><div class="card-body"><div class="kv-list">' +
       '<div class="kv-list-row"><span class="k">版本</span><span class="v mono">v' + esc(s.version) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">监听地址</span><span class="v mono">' + esc(s.bind) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">MCP 端点</span><span class="v mono" style="font-size:11.5px">' + esc(s.mcp_url) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">管理界面</span><span class="v">' + (s.ui_enabled ? '<span class="badge success"><span class="dot"></span>已启用</span>' : '<span class="badge warn"><span class="dot"></span>已通过 --no-ui 禁用</span>') + '</span></div>' +
       '<div class="kv-list-row"><span class="k">启动时间</span><span class="v">' + esc(fmtFull(s.started_at)) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">已运行</span><span class="v">' + esc(fmtUptime(s.uptime_secs)) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">数据目录</span><span class="v mono" style="font-size:11.5px">' + esc(s.data_dir) + '</span></div>' +
       '<div class="kv-list-row"><span class="k">凭据文件</span><span class="v mono" style="font-size:11.5px">' + esc(s.credentials_file) + '</span></div>' +
-      '<div class="kv-list-row"><span class="k">令牌模式</span><span class="v">' + (s.token_mode === 'stored' ? '数据库哈希存储（可在界面管理多令牌）' : '启动参数 / 环境变量覆盖') + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">令牌模式</span><span class="v">' + (s.token_mode === 'stored' ? '数据库哈希存储（可在「MCP 接入」管理多令牌）' : '启动参数 / 环境变量覆盖') + '</span></div>' +
       '</div></div></div>';
     const passwordCard = '<div class="card"><div class="card-head"><div><h2>' + icon('lock', 17) + ' 修改管理员密码</h2><p>修改后其他所有登录会话立即失效</p></div></div><div class="card-body">' +
       '<form data-form="password-form" id="password-form" autocomplete="off"><div class="form-stack">' +
@@ -1591,7 +2008,52 @@
         '<div class="field"><label>确认新密码</label><input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="再次输入新密码" /></div></div>' +
         '<div class="form-error hidden"></div><div style="display:flex;justify-content:flex-end"><button class="btn btn-dark" type="submit">' + icon('check', 15) + ' 更新密码</button></div>' +
       '</div></form></div></div>';
-    return head + '<div class="settings-grid"><div class="stack">' + renderTokensCard() + mcpCard + policyCard + '</div><div class="stack">' + renderUpdateCard() + runtimeCard + passwordCard + '</div></div>';
+    const movedNote = '<div class="form-note" style="margin-bottom:16px">' + icon('info', 15) + '<span>MCP 接入与令牌管理已移至 <a href="#/mcp" class="inline-link">MCP 接入</a> 页面；审计与审批策略已移至 <a href="#/approvals" class="inline-link">审批中心</a>。</span></div>';
+    return head + movedNote + '<div class="settings-grid"><div class="stack">' + renderUpdateCard() + '</div><div class="stack">' + runtimeCard + passwordCard + '</div></div>';
+  }
+
+  /* ======================================================================
+   * MCP access page (endpoint config + tokens) & policy card
+   * ==================================================================== */
+
+  function renderMcpPage() {
+    const s = state.settings;
+    if (!s) return loadingHtml();
+    const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + s.mcp_url + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
+    const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + s.mcp_url + ' --token <MCP_TOKEN>';
+    const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('plug', 17) + ' MCP 接入</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div></div>' +
+      '<div class="card-body form-stack">' +
+        '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="copy-row"><code>' + esc(s.mcp_url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(s.mcp_url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre><div class="hint" style="margin-top:6px">把 <code class="inline-code">&lt;MCP_TOKEN&gt;</code> 替换为下方「MCP 令牌管理」中为对应客户端创建的令牌。</div></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div>' +
+          '<div class="hint" style="margin-top:6px">用于只支持 stdio 的 MCP 客户端：本机启动桥接进程，把 stdin/stdout 上的 JSON-RPC 转发到网关。</div></div>' +
+      '</div></div>';
+    const head = pageHead('MCP 接入', '查看 MCP 端点与客户端接入配置，并为不同 AI 客户端分配独立令牌。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
+    return head + '<div class="stack">' + mcpCard + renderTokensCard() + '</div>';
+  }
+
+  function renderPolicyCard() {
+    const s = state.settings;
+    if (!s) return '';
+    const days = Number(s.audit_retention_days) || 0;
+    const timeout = Number(s.approval_timeout_secs) || 0;
+    const meta = '审批超时 ' + timeout + ' 秒 · 审计日志保留 ' + (days > 0 ? days + ' 天' : '永久');
+    const collapsed = !!state.policyCollapsed;
+    return '<section class="card policy-card' + (collapsed ? ' collapsed' : '') + '">' +
+      '<button class="policy-summary" type="button" data-action="toggle-policy" aria-expanded="' + (collapsed ? 'false' : 'true') + '">' +
+        '<span class="policy-title">' + icon('shield', 16) + '<b>审计与审批策略</b><span class="hint">' + esc(meta) + '</span></span>' +
+        '<span class="policy-toggle">' + (collapsed ? '展开' : '收起') + icon('chevron', 14) + '</span>' +
+      '</button>' +
+      '<div class="card-body policy-body">' +
+        '<form data-form="settings-form" id="settings-form"><div class="form-grid">' +
+          '<div class="field"><label>审计日志保留天数</label><div class="input-affix"><input class="input" type="number" name="audit_retention_days" min="0" max="3650" value="' + esc(s.audit_retention_days) + '" /><span class="affix">天</span></div><div class="hint">后台每 6 小时清理一次超期日志；填 <b>0</b> 表示永久保留（上限 3650 天）。</div></div>' +
+          '<div class="field"><label>人工审批超时（自动拒绝）</label><div class="input-affix"><input class="input" type="number" name="approval_timeout_secs" min="30" max="3600" value="' + esc(s.approval_timeout_secs) + '" /><span class="affix">秒</span></div><div class="hint">新创建的审批单超过该时间未处理，系统自动拒绝且不执行命令（30–3600 秒）。</div></div>' +
+        '</div><div class="form-error hidden"></div>' +
+        '<div class="section-gap policy-actions"><span class="hint">修改后对之后创建的审批单与下一次日志清理生效。</span><button class="btn btn-primary btn-sm" type="submit">' + icon('check', 14) + ' 保存策略设置</button></div>' +
+        '</form>' +
+        '<div class="form-note" style="margin-top:12px">' + icon('info', 15) + '<span>需要调整内置或自定义危险指令规则？前往 <a href="#/rules" class="inline-link">拦截规则</a> 页面。</span></div>' +
+      '</div></section>';
   }
 
   /* ======================================================================
@@ -2422,7 +2884,7 @@
     openConfirm({
       title: '删除环境？',
       message: '确定要删除环境 <b>' + esc(env.name) + '</b> 吗？',
-      body: '<p class="confirm-text" style="margin-top:8px">仅当该环境下没有主机时才能删除；如果仍有主机，请先迁移或删除这些主机。</p>',
+      body: '<p class="confirm-text" style="margin-top:8px">仅当该环境下没有主机且没有数据库数据源时才能删除；如果仍有资源，请先迁移或删除这些主机 / 数据源。</p>',
       confirmLabel: '删除环境',
       danger: true,
       refresh: true,
@@ -2763,7 +3225,7 @@
       return;
     }
     await pollPendingCount();
-    if ((state.route === 'overview' || state.route === 'hosts') && !state.modalOpen && !isTyping()) {
+    if ((state.route === 'overview' || state.route === 'hosts' || state.route === 'datasources') && !state.modalOpen && !isTyping()) {
       await refreshRoute(true);
     }
   }
@@ -2791,6 +3253,7 @@
     }
     if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
     if (action === 'confirm-token-rotate') { e.preventDefault(); await confirmTokenRotate(el, el.dataset.id); return; }
+    if (action === 'ds-test-draft') { e.preventDefault(); await dsTestDraft(el); return; }
 
     // If the click is inside a modal, only handle specific modal-related actions above.
     if (el.closest('#modal-root')) return;
@@ -2800,7 +3263,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.hosts = []; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling();
+        state.overview = null; state.hosts = []; state.datasources = []; state.policyCollapsed = false; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling();
         renderLogin();
         break;
       }
@@ -2813,6 +3276,19 @@
       case 'refresh-route': await refreshRoute(true); break;
       case 'retry-route': await refreshRoute(false); break;
       case 'open-add-host': openHostModal(null, el.dataset.env || null); break;
+      case 'open-add-datasource': openDataSourceModal(null, el.dataset.env || null); break;
+      case 'ds-edit': {
+        const ds = (state.datasources || []).find(function (d) { return d.id === id; });
+        if (ds) openDataSourceModal(ds);
+        break;
+      }
+      case 'ds-delete': await handleDeleteDataSource(id); break;
+      case 'ds-test': await datasourceAction(id, 'test', el); break;
+      case 'ds-connect': await datasourceAction(id, 'connect', el); break;
+      case 'ds-disconnect': await datasourceAction(id, 'disconnect', el); break;
+      case 'ds-reconnect': await datasourceAction(id, 'reconnect', el); break;
+      case 'ds-clear-filters': state.datasourceFilters = { q: '', env: '', type: '', state: 'all' }; renderPage(); break;
+      case 'toggle-policy': state.policyCollapsed = !state.policyCollapsed; renderPage(); break;
       case 'edit-host': {
         const host = (state.hosts || []).find(function (h) { return h.id === id; });
         if (host) openHostModal(host);
@@ -2845,6 +3321,11 @@
       case 'env-view-hosts': {
         state.hostFilters = { q: '', env: id, status: 'all' };
         if (state.route === 'hosts') await refreshRoute(true); else location.hash = '#/hosts';
+        break;
+      }
+      case 'env-view-datasources': {
+        state.datasourceFilters = { q: '', env: id, type: '', state: 'all' };
+        if (state.route === 'datasources') await refreshRoute(true); else location.hash = '#/datasources';
         break;
       }
       case 'open-add-rule': openRuleModal(null); break;
@@ -2910,6 +3391,10 @@
     if (!t) return;
     if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; updateHostsTableOnly(); return; }
     if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; updateHostsTableOnly(); return; }
+    if (t.id === 'ds-type') { toggleDsTypeFields(t.closest('form')); return; }
+    if (t.id === 'ds-filter-env') { state.datasourceFilters.env = t.value; updateDsTableOnly(); return; }
+    if (t.id === 'ds-filter-type') { state.datasourceFilters.type = t.value; updateDsTableOnly(); return; }
+    if (t.id === 'ds-filter-state') { state.datasourceFilters.state = t.value; updateDsTableOnly(); return; }
     if (t.dataset && t.dataset.change === 'toggle-builtin-rule') { await toggleBuiltinRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
     if (t.dataset && t.dataset.change === 'update-auto-check') { await handleUpdateAutoChange(t); return; }
@@ -2922,6 +3407,10 @@
       state.hostFilters.q = t.value;
       updateHostsTableOnly();
     }
+    if (t.id === 'ds-search') {
+      state.datasourceFilters.q = t.value;
+      updateDsTableOnly();
+    }
   }
 
   async function onSubmit(e) {
@@ -2933,6 +3422,7 @@
       switch (kind) {
         case 'login': await handleLogin(form); break;
         case 'host-form': await handleHostForm(form); break;
+        case 'datasource-form': await handleDataSourceForm(form); break;
         case 'env-form': await handleEnvForm(form); break;
         case 'rule-form': await handleRuleForm(form); break;
         case 'rule-test-form': await handleRuleTest(form); break;

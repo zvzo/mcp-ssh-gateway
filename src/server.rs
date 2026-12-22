@@ -84,6 +84,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hosts/{id}/reconnect", post(api::reconnect_host))
         .route("/api/hosts/{id}/test", post(api::test_host))
         .route("/api/hosts/{id}/exec", post(api::quick_exec))
+        // Database datasources
+        .route(
+            "/api/datasources",
+            get(api::list_datasources).post(api::create_datasource),
+        )
+        .route(
+            "/api/datasources/{id}",
+            get(api::get_datasource)
+                .put(api::update_datasource)
+                .delete(api::delete_datasource),
+        )
+        .route("/api/datasources/test-connection", post(api::test_datasource_draft))
+        .route("/api/datasources/{id}/test", post(api::test_datasource))
+        .route("/api/datasources/{id}/connect", post(api::connect_datasource))
+        .route("/api/datasources/{id}/disconnect", post(api::disconnect_datasource))
+        .route("/api/datasources/{id}/reconnect", post(api::reconnect_datasource))
         // Rules
         .route("/api/rules", get(api::list_rules))
         .route("/api/rules/builtin/{id}", put(api::toggle_builtin_rule))

@@ -19,6 +19,8 @@ pub struct AuditEvent {
     pub environment_name: Option<String>,
     pub host_id: Option<String>,
     pub host_name: Option<String>,
+    pub datasource_id: Option<String>,
+    pub datasource_name: Option<String>,
     pub status: String,
     pub duration_ms: Option<i64>,
     pub command: Option<String>,
@@ -38,6 +40,8 @@ impl AuditEvent {
             environment_name: None,
             host_id: None,
             host_name: None,
+            datasource_id: None,
+            datasource_name: None,
             status: "success".into(),
             duration_ms: None,
             command: None,
@@ -64,6 +68,20 @@ impl AuditEvent {
     pub fn host(mut self, host_id: &str, host_name: &str, env_id: &str, env_name: &str) -> Self {
         self.host_id = Some(host_id.into());
         self.host_name = Some(host_name.into());
+        self.environment_id = Some(env_id.into());
+        self.environment_name = Some(env_name.into());
+        self
+    }
+
+    pub fn datasource(
+        mut self,
+        datasource_id: &str,
+        datasource_name: &str,
+        env_id: &str,
+        env_name: &str,
+    ) -> Self {
+        self.datasource_id = Some(datasource_id.into());
+        self.datasource_name = Some(datasource_name.into());
         self.environment_id = Some(env_id.into());
         self.environment_name = Some(env_name.into());
         self
@@ -103,6 +121,8 @@ pub struct AuditLog {
     pub environment_name: Option<String>,
     pub host_id: Option<String>,
     pub host_name: Option<String>,
+    pub datasource_id: Option<String>,
+    pub datasource_name: Option<String>,
     pub status: String,
     pub duration_ms: Option<i64>,
     pub command: Option<String>,

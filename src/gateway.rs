@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
 use crate::audit::{preview, truncate_chars, AuditEvent};
+use crate::dbconn::DbSourceManager;
 use crate::crypto::{
     constant_time_eq, generate_token, hash_password, restrict_dir_permissions,
     restrict_file_permissions, token_hash, token_hint, verify_password, Crypto,
@@ -23,7 +24,8 @@ use crate::db::{
 };
 use crate::models::{
     token_expiry_from_days, validate_token_name, validate_token_note, ApprovalPage, ApprovalRow,
-    ApprovalStatus, ApprovalView, ExecOutcome, ExecRequest, McpTokenRow, McpTokenView, RuleMatch,
+    ApprovalStatus, ApprovalView, DataSourceRow, ExecOutcome, ExecRequest, McpTokenRow,
+    McpTokenView, RuleMatch,
     DEFAULT_TOKEN_NAME, MAX_MCP_TOKENS,
 };
 use crate::ssh::{SshError, SshErrorKind, SshManager};
@@ -113,6 +115,7 @@ pub struct AppInner {
     pub db: Db,
     pub crypto: Crypto,
     pub manager: Arc<SshManager>,
+    pub db_sources: Arc<DbSourceManager>,
     pub runtime: RuntimeConfig,
     pub mcp_token_mode: TokenMode,
     /// Token supplied via CLI flag / environment; only set in `Override` mode.
@@ -157,6 +160,10 @@ impl AppState {
 
     pub fn manager(&self) -> &Arc<SshManager> {
         &self.inner.manager
+    }
+
+    pub fn db_sources(&self) -> &Arc<DbSourceManager> {
+        &self.inner.db_sources
     }
 
     pub fn runtime(&self) -> &RuntimeConfig {
@@ -542,6 +549,7 @@ impl AppState {
             task.abort();
         }
         self.manager().shutdown().await;
+        self.db_sources().shutdown().await;
     }
 }
 
@@ -637,10 +645,12 @@ impl Gateway {
         }
 
         let manager = SshManager::new(db.clone(), crypto.clone());
+        let db_sources = DbSourceManager::new(db.clone(), crypto.clone(), data_dir.clone());
         let inner = AppInner {
             db,
             crypto,
             manager: Arc::clone(&manager),
+            db_sources: Arc::clone(&db_sources),
             runtime: opts.runtime,
             mcp_token_mode: token_mode,
             mcp_token_override: override_token,
@@ -654,6 +664,7 @@ impl Gateway {
         };
 
         manager.init().await;
+        db_sources.init().await;
         spawn_background_workers(&state);
 
         let report = BootstrapReport {
@@ -746,11 +757,11 @@ fn write_credentials_file(
     match mcp_token {
         Some(token) => content.push_str(&format!("默认 MCP 令牌（本次生效）: {token}\n")),
         None => content.push_str(
-            "MCP 令牌: （本次未变更；可在管理界面「设置 → MCP 令牌管理」查看指纹或轮换）\n",
+            "MCP 令牌: （本次未变更；可在管理界面「MCP 接入」页面查看指纹或轮换）\n",
         ),
     }
     content.push_str("------------------------------------------------------------\n");
-    content.push_str("提示: 在管理界面的「设置」中可修改密码、管理多个 MCP 令牌（按 AI 客户端区分）与查看接入命令。\n");
+    content.push_str("提示: 管理界面的「MCP 接入」页面可管理多个 MCP 令牌（按 AI 客户端区分）与查看接入命令；「设置」中可修改密码。\n");
     std::fs::write(&path, content)?;
     restrict_file_permissions(&path);
     Ok(path)
@@ -832,6 +843,21 @@ pub fn host_view(state: &AppState, row: &HostRow) -> crate::models::HostView {
     let mut view = row.to_view();
     view.runtime = state.manager().runtime(row);
     view
+}
+
+pub fn datasource_view(state: &AppState, row: &DataSourceRow) -> crate::models::DataSourceView {
+    let runtime = state.db_sources().runtime(row);
+    row.to_view(runtime)
+}
+
+pub fn list_datasource_views(
+    state: &AppState,
+) -> Result<Vec<crate::models::DataSourceView>, String> {
+    let rows = state
+        .db()
+        .list_datasources()
+        .map_err(|e| format!("读取数据源列表失败：{e}"))?;
+    Ok(rows.iter().map(|r| datasource_view(state, r)).collect())
 }
 
 pub fn list_host_views(state: &AppState) -> Result<Vec<crate::models::HostView>, String> {

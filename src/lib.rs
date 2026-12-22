@@ -4,6 +4,7 @@ pub mod api;
 pub mod audit;
 pub mod crypto;
 pub mod db;
+pub mod dbconn;
 pub mod gateway;
 pub mod mcp;
 pub mod models;

@@ -73,6 +73,7 @@ pub struct Environment {
     pub created_at: String,
     pub updated_at: String,
     pub host_count: i64,
+    pub datasource_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -762,6 +763,503 @@ pub fn token_expiry_from_days(
             "有效期天数必须在 1-{MAX_TOKEN_TTL_DAYS} 之间（0 或留空表示永不过期）"
         )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Database datasources (phase 1: config, connectivity and keepalive only)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_DB_KEEPALIVE_INTERVAL_SECS: u32 = 30;
+pub const DEFAULT_DB_KEEPALIVE_MAX_MISSED: u32 = 3;
+pub const DEFAULT_DB_CONNECT_TIMEOUT_SECS: u32 = 10;
+pub const DEFAULT_DB_QUERY_TIMEOUT_SECS: u32 = 15;
+pub const DEFAULT_DB_MAX_ROWS: u32 = 100;
+pub const MAX_DATA_SOURCES: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DbType {
+    #[serde(rename = "postgres")]
+    Postgres,
+    #[serde(rename = "mysql")]
+    MySql,
+    #[serde(rename = "sqlite")]
+    Sqlite,
+    #[serde(rename = "mssql")]
+    Mssql,
+    #[serde(rename = "mongodb")]
+    Mongodb,
+    #[serde(rename = "redis")]
+    Redis,
+}
+
+impl DbType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DbType::Postgres => "postgres",
+            DbType::MySql => "mysql",
+            DbType::Sqlite => "sqlite",
+            DbType::Mssql => "mssql",
+            DbType::Mongodb => "mongodb",
+            DbType::Redis => "redis",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Ok(DbType::Postgres),
+            "mysql" | "mariadb" => Ok(DbType::MySql),
+            "sqlite" | "sqlite3" => Ok(DbType::Sqlite),
+            "mssql" | "sqlserver" => Ok(DbType::Mssql),
+            "mongodb" | "mongo" => Ok(DbType::Mongodb),
+            "redis" => Ok(DbType::Redis),
+            other => Err(format!("不支持的数据库类型：{other}")),
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            DbType::Postgres => 5432,
+            DbType::MySql => 3306,
+            DbType::Sqlite => 0,
+            DbType::Mssql => 1433,
+            DbType::Mongodb => 27017,
+            DbType::Redis => 6379,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DbType::Postgres => "PostgreSQL",
+            DbType::MySql => "MySQL / MariaDB",
+            DbType::Sqlite => "SQLite",
+            DbType::Mssql => "SQL Server",
+            DbType::Mongodb => "MongoDB",
+            DbType::Redis => "Redis",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbAccessMode {
+    Readonly,
+    Readwrite,
+}
+
+impl DbAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DbAccessMode::Readonly => "readonly",
+            DbAccessMode::Readwrite => "readwrite",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "readonly" | "read_only" => Ok(DbAccessMode::Readonly),
+            "readwrite" | "read_write" => Ok(DbAccessMode::Readwrite),
+            other => Err(format!("不支持的访问模式：{other}（可选 readonly / readwrite）")),
+        }
+    }
+}
+
+/// Raw datasource payload accepted by the admin API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DataSourceInput {
+    pub environment_id: String,
+    pub name: String,
+    pub db_type: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub database_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub sqlite_path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub max_rows: Option<u32>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u32>,
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub keepalive_enabled: Option<bool>,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub keepalive_max_missed: Option<u32>,
+    #[serde(default)]
+    pub allowed_databases: Option<Vec<String>>,
+    #[serde(default)]
+    pub masked_columns: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Validated datasource payload with concrete defaults.
+#[derive(Debug, Clone)]
+pub struct ValidatedDataSourceInput {
+    pub environment_id: String,
+    pub name: String,
+    pub db_type: DbType,
+    pub host: String,
+    pub port: u16,
+    pub database_name: String,
+    pub username: String,
+    pub password: Option<String>,
+    pub sqlite_path: String,
+    pub mode: DbAccessMode,
+    pub max_rows: u32,
+    pub timeout_seconds: u32,
+    pub connect_timeout_secs: u32,
+    pub keepalive_enabled: bool,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_max_missed: u32,
+    pub allowed_databases: Vec<String>,
+    pub masked_columns: Vec<String>,
+    pub enabled: bool,
+    pub description: Option<String>,
+}
+
+fn clean_string_list(values: &[String], label: &str, max_items: usize) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in values {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if item.chars().count() > 128 {
+            return Err(format!("{label}中的单项不能超过 128 个字符"));
+        }
+        if item.chars().any(|c| c.is_control()) {
+            return Err(format!("{label}不能包含控制字符"));
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+            out.push(item.to_string());
+        }
+        if out.len() > max_items {
+            return Err(format!("{label}最多 {max_items} 项"));
+        }
+    }
+    Ok(out)
+}
+
+impl DataSourceInput {
+    pub fn validate(&self) -> Result<ValidatedDataSourceInput, String> {
+        let environment_id = self.environment_id.trim().to_string();
+        if environment_id.is_empty() {
+            return Err("必须选择所属环境".into());
+        }
+        let name = validate_identifier(&self.name, "数据源名称", 64)?;
+        let db_type = DbType::parse(&self.db_type)?;
+
+        let mut host = self.host.clone().unwrap_or_default().trim().to_string();
+        let mut username = self.username.clone().unwrap_or_default().trim().to_string();
+        let mut sqlite_path = self.sqlite_path.clone().unwrap_or_default().trim().to_string();
+        let mut port = self.port.unwrap_or(0);
+
+        match db_type {
+            DbType::Sqlite => {
+                if sqlite_path.is_empty() {
+                    return Err("SQLite 数据源必须填写数据库文件路径".into());
+                }
+                if sqlite_path.chars().count() > 1024 {
+                    return Err("SQLite 文件路径过长".into());
+                }
+                if sqlite_path.chars().any(|c| c.is_control()) {
+                    return Err("SQLite 文件路径不能包含控制字符".into());
+                }
+                host.clear();
+                username.clear();
+                port = 0;
+            }
+            _ => {
+                if host.is_empty() {
+                    return Err("数据库主机地址不能为空".into());
+                }
+                if host.len() > 253
+                    || host.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/')
+                {
+                    return Err("数据库主机地址格式不合法".into());
+                }
+                sqlite_path.clear();
+                if port == 0 {
+                    port = db_type.default_port();
+                }
+                if username.chars().count() > 128
+                    || username
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err("数据库用户名格式不合法".into());
+                }
+                if matches!(db_type, DbType::Postgres | DbType::MySql | DbType::Mssql)
+                    && username.is_empty()
+                {
+                    return Err("该数据库类型必须填写用户名".into());
+                }
+            }
+        }
+
+        let database_name = self.database_name.clone().unwrap_or_default().trim().to_string();
+        if database_name.chars().count() > 128 {
+            return Err("默认数据库名不能超过 128 个字符".into());
+        }
+        if database_name.chars().any(|c| c.is_control()) {
+            return Err("默认数据库名不能包含控制字符".into());
+        }
+
+        let password = self.password.clone().filter(|s| !s.is_empty());
+        if let Some(pw) = &password {
+            if pw.chars().count() > 512 {
+                return Err("数据库密码过长".into());
+            }
+        }
+
+        let mode = DbAccessMode::parse(self.mode.as_deref().unwrap_or("readonly"))?;
+
+        let max_rows = self.max_rows.unwrap_or(DEFAULT_DB_MAX_ROWS);
+        if !(1..=10_000).contains(&max_rows) {
+            return Err("最大返回行数必须在 1-10000 之间".into());
+        }
+        let timeout_seconds = self.timeout_seconds.unwrap_or(DEFAULT_DB_QUERY_TIMEOUT_SECS);
+        if !(1..=300).contains(&timeout_seconds) {
+            return Err("查询超时必须在 1-300 秒之间".into());
+        }
+        let connect_timeout_secs = self
+            .connect_timeout_secs
+            .unwrap_or(DEFAULT_DB_CONNECT_TIMEOUT_SECS);
+        if !(1..=60).contains(&connect_timeout_secs) {
+            return Err("连接超时必须在 1-60 秒之间".into());
+        }
+        let keepalive_interval_secs = self
+            .keepalive_interval_secs
+            .unwrap_or(DEFAULT_DB_KEEPALIVE_INTERVAL_SECS);
+        if !(5..=600).contains(&keepalive_interval_secs) {
+            return Err("保活间隔必须在 5-600 秒之间".into());
+        }
+        let keepalive_max_missed = self
+            .keepalive_max_missed
+            .unwrap_or(DEFAULT_DB_KEEPALIVE_MAX_MISSED);
+        if !(1..=10).contains(&keepalive_max_missed) {
+            return Err("保活最大连续失败次数必须在 1-10 之间".into());
+        }
+
+        let allowed_databases =
+            clean_string_list(self.allowed_databases.as_deref().unwrap_or(&[]), "允许访问的数据库", 64)?;
+        let masked_columns =
+            clean_string_list(self.masked_columns.as_deref().unwrap_or(&[]), "脱敏列", 200)?;
+
+        let description = self
+            .description
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(desc) = &description {
+            if desc.chars().count() > 500 {
+                return Err("备注不能超过 500 个字符".into());
+            }
+        }
+
+        Ok(ValidatedDataSourceInput {
+            environment_id,
+            name,
+            db_type,
+            host,
+            port,
+            database_name,
+            username,
+            password,
+            sqlite_path,
+            mode,
+            max_rows,
+            timeout_seconds,
+            connect_timeout_secs,
+            keepalive_enabled: self.keepalive_enabled.unwrap_or(true),
+            keepalive_interval_secs,
+            keepalive_max_missed,
+            allowed_databases,
+            masked_columns,
+            enabled: self.enabled.unwrap_or(true),
+            description,
+        })
+    }
+}
+
+/// Raw datasource row including encrypted secret material. Never serialize directly.
+#[derive(Debug, Clone)]
+pub struct DataSourceRow {
+    pub id: String,
+    pub environment_id: String,
+    pub environment_name: String,
+    pub name: String,
+    pub db_type: String,
+    pub host: String,
+    pub port: u16,
+    pub database_name: String,
+    pub username: String,
+    pub password_enc: Option<String>,
+    pub sqlite_path: String,
+    pub extra_options: String,
+    pub mode: String,
+    pub max_rows: u32,
+    pub timeout_seconds: u32,
+    pub connect_timeout_secs: u32,
+    pub keepalive_enabled: bool,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_max_missed: u32,
+    pub allowed_databases: Vec<String>,
+    pub masked_columns: Vec<String>,
+    pub enabled: bool,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl DataSourceRow {
+    pub fn db_type(&self) -> DbType {
+        DbType::parse(&self.db_type).unwrap_or(DbType::Postgres)
+    }
+
+    pub fn mode(&self) -> DbAccessMode {
+        DbAccessMode::parse(&self.mode).unwrap_or(DbAccessMode::Readonly)
+    }
+
+    /// Resolve the effective SQLite file path (relative paths are rooted at the data dir).
+    pub fn sqlite_path_resolved(&self, data_dir: &std::path::Path) -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(&self.sqlite_path);
+        if p.is_absolute() {
+            p
+        } else {
+            data_dir.join(p)
+        }
+    }
+
+    /// Short endpoint label for UI / audit target (never includes secrets).
+    pub fn endpoint_label(&self) -> String {
+        match self.db_type() {
+            DbType::Sqlite => self.sqlite_path.clone(),
+            _ => {
+                let auth = if self.username.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}@", self.username)
+                };
+                let db = if self.database_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", self.database_name)
+                };
+                format!("{auth}{}:{}{db}", self.host, self.port)
+            }
+        }
+    }
+
+    pub fn to_view(&self, runtime: DataSourceRuntime) -> DataSourceView {
+        DataSourceView {
+            id: self.id.clone(),
+            environment_id: self.environment_id.clone(),
+            environment_name: self.environment_name.clone(),
+            name: self.name.clone(),
+            db_type: self.db_type.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            database_name: self.database_name.clone(),
+            username: self.username.clone(),
+            has_password: self.password_enc.is_some(),
+            sqlite_path: self.sqlite_path.clone(),
+            mode: self.mode.clone(),
+            max_rows: self.max_rows,
+            timeout_seconds: self.timeout_seconds,
+            connect_timeout_secs: self.connect_timeout_secs,
+            keepalive_enabled: self.keepalive_enabled,
+            keepalive_interval_secs: self.keepalive_interval_secs,
+            keepalive_max_missed: self.keepalive_max_missed,
+            allowed_databases: self.allowed_databases.clone(),
+            masked_columns: self.masked_columns.clone(),
+            enabled: self.enabled,
+            description: self.description.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+            runtime,
+        }
+    }
+}
+
+/// Live connectivity / keepalive status of a datasource connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataSourceRuntime {
+    /// disabled | disconnected | connecting | online | degraded | reconnecting | offline
+    pub state: String,
+    pub connected_at: Option<String>,
+    pub last_keepalive_at: Option<String>,
+    pub last_latency_ms: Option<u32>,
+    pub last_error: Option<String>,
+    pub keepalive_failures: u32,
+    pub reconnect_attempts: u32,
+}
+
+impl Default for DataSourceRuntime {
+    fn default() -> Self {
+        Self {
+            state: "disconnected".into(),
+            connected_at: None,
+            last_keepalive_at: None,
+            last_latency_ms: None,
+            last_error: None,
+            keepalive_failures: 0,
+            reconnect_attempts: 0,
+        }
+    }
+}
+
+impl DataSourceRuntime {
+    pub fn disabled() -> Self {
+        Self {
+            state: "disabled".into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Public (API/UI) representation of a database datasource. Never contains secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataSourceView {
+    pub id: String,
+    pub environment_id: String,
+    pub environment_name: String,
+    pub name: String,
+    pub db_type: String,
+    pub host: String,
+    pub port: u16,
+    pub database_name: String,
+    pub username: String,
+    pub has_password: bool,
+    pub sqlite_path: String,
+    /// readonly | readwrite
+    pub mode: String,
+    pub max_rows: u32,
+    pub timeout_seconds: u32,
+    pub connect_timeout_secs: u32,
+    pub keepalive_enabled: bool,
+    pub keepalive_interval_secs: u32,
+    pub keepalive_max_missed: u32,
+    pub allowed_databases: Vec<String>,
+    pub masked_columns: Vec<String>,
+    pub enabled: bool,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub runtime: DataSourceRuntime,
 }
 
 #[cfg(test)]
