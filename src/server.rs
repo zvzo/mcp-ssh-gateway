@@ -115,6 +115,8 @@ pub fn build_router(state: AppState) -> Router {
         // Rules
         .route("/api/rules", get(api::list_rules))
         .route("/api/rules/builtin/{id}", put(api::toggle_builtin_rule))
+        .route("/api/rules/sql/{id}", put(api::toggle_sql_rule))
+        .route("/api/rules/sql-test", post(api::test_sql_rule))
         .route("/api/rules/custom", post(api::create_custom_rule))
         .route(
             "/api/rules/custom/{id}",

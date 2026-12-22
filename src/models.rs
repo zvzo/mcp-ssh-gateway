@@ -475,6 +475,20 @@ pub struct RuleView {
     pub updated_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlRuleView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Representative SQL statement that triggers this rule.
+    pub example: String,
+    pub severity: RuleSeverity,
+    pub action: RuleAction,
+    pub category: String,
+    pub enabled: bool,
+    pub builtin: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CustomRuleInput {
     pub name: String,

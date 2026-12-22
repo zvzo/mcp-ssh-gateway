@@ -2329,7 +2329,7 @@ impl DbSourceManager {
             .map_err(|e| DbError::new(DbErrorKind::Config, e));
         let result = match &effective {
             Ok(eff) => {
-                let guard = sqlguard::assess(sql)
+                let guard = sqlguard::assess_with_disabled(sql, &self.db.disabled_sql_rules())
                     .map_err(|e| DbError::new(DbErrorKind::Config, e))
                     .and_then(|a| {
                         if a.is_read_only {
@@ -2514,7 +2514,7 @@ impl DbSourceManager {
             .resolve_database(database)
             .map_err(|e| DbError::new(DbErrorKind::Config, e));
         let result: Result<DbExecResult, DbError> = match &effective {
-            Ok(eff) => match sqlguard::assess(sql) {
+            Ok(eff) => match sqlguard::assess_with_disabled(sql, &self.db.disabled_sql_rules()) {
                 Err(e) => Err(DbError::new(DbErrorKind::Config, e)),
                 Ok(a) => {
                     if !a.is_write {

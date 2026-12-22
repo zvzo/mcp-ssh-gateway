@@ -2176,7 +2176,7 @@ async fn tool_execute_write(
             json!({"datasource": ds_brief(&row), "sql": sql}),
         ));
     }
-    let assessment = match sqlguard::assess(&sql) {
+    let assessment = match sqlguard::assess_with_disabled(&sql, &state.db().disabled_sql_rules()) {
         Ok(a) => a,
         Err(e) => {
             return Ok(ds_tool_err(

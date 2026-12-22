@@ -22,6 +22,7 @@ pub const SETTING_MCP_TOKEN_ENC: &str = "mcp_token_enc";
 pub const SETTING_AUDIT_RETENTION_DAYS: &str = "audit_retention_days";
 pub const SETTING_APPROVAL_TIMEOUT_SECS: &str = "approval_timeout_secs";
 pub const SETTING_DISABLED_BUILTIN_RULES: &str = "disabled_builtin_rules";
+pub const SETTING_DISABLED_SQL_RULES: &str = "disabled_sql_rules";
 
 pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
@@ -442,6 +443,14 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
 
     pub fn disabled_builtin_rules(&self) -> Vec<String> {
         self.get_setting(SETTING_DISABLED_BUILTIN_RULES)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn disabled_sql_rules(&self) -> Vec<String> {
+        self.get_setting(SETTING_DISABLED_SQL_RULES)
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())

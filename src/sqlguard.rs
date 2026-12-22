@@ -13,7 +13,235 @@
 //! The database still enforces its own permissions on top of this (read-only
 //! transactions / read-only SQLite connections for `query_readonly`).
 
-use crate::models::{RuleAction, RuleMatch, RuleSeverity};
+use serde::Serialize;
+
+use crate::db::Db;
+use crate::models::{RuleAction, RuleMatch, RuleSeverity, SqlRuleView};
+
+pub struct SqlRuleDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub example: &'static str,
+    pub severity: RuleSeverity,
+    pub category: &'static str,
+}
+
+const fn def(
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    example: &'static str,
+    severity: RuleSeverity,
+    category: &'static str,
+) -> SqlRuleDef {
+    SqlRuleDef {
+        id,
+        name,
+        description,
+        example,
+        severity,
+        category,
+    }
+}
+
+/// Built-in SQL approval rules. All default to approval; each one can be
+/// disabled individually on the rules page (persisted in settings).
+const SQL_RULES: &[SqlRuleDef] = &[
+    def(
+        "sql.update.missing_where",
+        "UPDATE 缺少 WHERE 条件",
+        "批量更新整张表的数据，需要人工审批",
+        "UPDATE users SET status = 'disabled'",
+        RuleSeverity::High,
+        "数据修改",
+    ),
+    def(
+        "sql.delete.missing_where",
+        "DELETE 缺少 WHERE 条件",
+        "批量删除整张表的数据，需要人工审批",
+        "DELETE FROM users",
+        RuleSeverity::High,
+        "数据修改",
+    ),
+    def(
+        "sql.update.trivial_where",
+        "UPDATE 的 WHERE 条件恒为真",
+        "WHERE 条件恒为真（如 1 = 1 / TRUE），等同于全表更新，需要人工审批",
+        "UPDATE users SET status = 'disabled' WHERE 1 = 1",
+        RuleSeverity::High,
+        "数据修改",
+    ),
+    def(
+        "sql.delete.trivial_where",
+        "DELETE 的 WHERE 条件恒为真",
+        "WHERE 条件恒为真（如 1 = 1 / TRUE），等同于全表删除，需要人工审批",
+        "DELETE FROM users WHERE TRUE",
+        RuleSeverity::High,
+        "数据修改",
+    ),
+    def(
+        "sql.merge",
+        "MERGE 批量写入",
+        "MERGE 可能批量插入、更新或删除数据，需要人工审批",
+        "MERGE INTO target t USING source s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v",
+        RuleSeverity::High,
+        "数据修改",
+    ),
+    def(
+        "sql.create",
+        "CREATE 创建对象",
+        "CREATE 会修改数据库结构，需要人工审批",
+        "CREATE TABLE archive_users (id BIGINT PRIMARY KEY)",
+        RuleSeverity::High,
+        "结构变更",
+    ),
+    def(
+        "sql.alter",
+        "ALTER / RENAME 修改结构",
+        "ALTER / RENAME 会修改数据库结构，需要人工审批",
+        "ALTER TABLE users ADD COLUMN remark TEXT",
+        RuleSeverity::High,
+        "结构变更",
+    ),
+    def(
+        "sql.drop",
+        "DROP 删除对象",
+        "DROP 会删除数据库对象及其数据，需要人工审批",
+        "DROP TABLE users",
+        RuleSeverity::Critical,
+        "结构变更",
+    ),
+    def(
+        "sql.truncate",
+        "TRUNCATE 清空表",
+        "TRUNCATE 会清空整张表的数据，需要人工审批",
+        "TRUNCATE TABLE users",
+        RuleSeverity::Critical,
+        "结构变更",
+    ),
+    def(
+        "sql.grant",
+        "GRANT 授予权限",
+        "GRANT 会授予额外权限，需要人工审批",
+        "GRANT ALL ON app.* TO 'user'@'%'",
+        RuleSeverity::Critical,
+        "权限变更",
+    ),
+    def(
+        "sql.revoke",
+        "REVOKE 撤销权限",
+        "REVOKE 会撤销权限，需要人工审批",
+        "REVOKE SELECT ON app.* FROM 'user'@'%'",
+        RuleSeverity::High,
+        "权限变更",
+    ),
+    def(
+        "sql.call",
+        "调用存储过程 / 动态 SQL",
+        "存储过程或动态 SQL 的内部行为无法静态检查，需要人工审批",
+        "CALL archive_old_orders()",
+        RuleSeverity::High,
+        "过程调用",
+    ),
+    def(
+        "sql.copy",
+        "COPY 批量导入导出",
+        "COPY 可批量读写服务器文件或表数据，需要人工审批",
+        "COPY users FROM '/tmp/users.csv'",
+        RuleSeverity::High,
+        "数据导入导出",
+    ),
+];
+
+/// Hard guardrails that are always enforced and cannot be disabled.
+const SQL_GUARDRAILS: &[&str] = &[
+    "只读查询仅允许单条 SELECT / SHOW / DESCRIBE / EXPLAIN；出现写关键字、FOR UPDATE、INTO OUTFILE、EXPLAIN ANALYZE 或多条语句会被直接拒绝。",
+    "写入仅允许单条 INSERT / UPDATE / DELETE / MERGE / DDL / 权限变更 / CALL / COPY；事务、会话控制、ATTACH、PRAGMA、SET 等管理语句不支持。",
+    "execute_write 仅对「读写」模式的数据源生效；命中已启用规则的危险写入须人工审批，批准后才执行；数据源脱敏、行数与超时限制始终生效。",
+];
+
+pub fn sql_def(id: &str) -> Option<&'static SqlRuleDef> {
+    SQL_RULES.iter().find(|d| d.id == id)
+}
+
+fn rule_view(def: &SqlRuleDef, enabled: bool) -> SqlRuleView {
+    SqlRuleView {
+        id: def.id.to_string(),
+        name: def.name.to_string(),
+        description: def.description.to_string(),
+        example: def.example.to_string(),
+        severity: def.severity,
+        action: RuleAction::Approval,
+        category: def.category.to_string(),
+        enabled,
+        builtin: true,
+    }
+}
+
+pub fn list_rules(db: &Db) -> Vec<SqlRuleView> {
+    let disabled = db.disabled_sql_rules();
+    SQL_RULES
+        .iter()
+        .map(|d| rule_view(d, !disabled.iter().any(|x| x == d.id)))
+        .collect()
+}
+
+pub fn guardrails() -> &'static [&'static str] {
+    SQL_GUARDRAILS
+}
+
+pub fn set_rule_enabled(db: &Db, id: &str, enabled: bool) -> Result<SqlRuleView, String> {
+    let def = sql_def(id).ok_or_else(|| format!("SQL 规则不存在：{id}"))?;
+    let mut disabled = db.disabled_sql_rules();
+    if enabled {
+        disabled.retain(|x| x != id);
+    } else if !disabled.iter().any(|x| x == id) {
+        disabled.push(id.to_string());
+    }
+    let json = serde_json::to_string(&disabled).map_err(|e| e.to_string())?;
+    db.set_setting(crate::db::SETTING_DISABLED_SQL_RULES, &json)
+        .map_err(|e| format!("failed to save SQL rule state: {e}"))?;
+    Ok(rule_view(def, enabled))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SqlTestResult {
+    pub sql: String,
+    pub valid: bool,
+    pub error: Option<String>,
+    /// Statement label such as SELECT / UPDATE / DROP when `valid`.
+    pub kind: Option<String>,
+    pub is_read_only: bool,
+    pub is_write: bool,
+    pub requires_approval: bool,
+    pub matches: Vec<RuleMatch>,
+}
+
+pub fn test_sql(db: &Db, sql: &str) -> SqlTestResult {
+    match assess_with_db(db, sql) {
+        Ok(a) => SqlTestResult {
+            sql: sql.to_string(),
+            valid: true,
+            error: None,
+            kind: Some(a.kind.label().to_string()),
+            is_read_only: a.is_read_only,
+            is_write: a.is_write,
+            requires_approval: a.requires_approval,
+            matches: a.reasons,
+        },
+        Err(e) => SqlTestResult {
+            sql: sql.to_string(),
+            valid: false,
+            error: Some(e),
+            kind: None,
+            is_read_only: false,
+            is_write: false,
+            requires_approval: false,
+            matches: Vec::new(),
+        },
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlKind {
@@ -340,18 +568,13 @@ fn prepare(sql: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
-fn reason(
-    rule_id: &str,
-    rule_name: &str,
-    description: &str,
-    severity: RuleSeverity,
-    matched_text: &str,
-) -> RuleMatch {
+fn reason(rule_id: &str, matched_text: &str) -> RuleMatch {
+    let def = sql_def(rule_id).unwrap_or_else(|| panic!("unknown SQL rule id: {rule_id}"));
     RuleMatch {
-        rule_id: rule_id.to_string(),
-        rule_name: rule_name.to_string(),
-        description: description.to_string(),
-        severity,
+        rule_id: def.id.to_string(),
+        rule_name: def.name.to_string(),
+        description: def.description.to_string(),
+        severity: def.severity,
         action: RuleAction::Approval,
         matched_text: matched_text.to_string(),
         builtin: true,
@@ -590,38 +813,46 @@ fn approval_reason_for_dml(
 ) -> Option<Vec<RuleMatch>> {
     match kind {
         SqlKind::Update | SqlKind::Delete => {
-            let label = kind.label();
+            let id = format!("sql.{}.missing_where", kind.label().to_ascii_lowercase());
             match where_condition(toks) {
-                None => Some(vec![reason(
-                    &format!("sql.{}.missing_where", kind.label().to_ascii_lowercase()),
-                    &format!("{label} 缺少 WHERE 条件"),
-                    "批量更新/删除整张表的数据，需要人工审批",
-                    RuleSeverity::High,
-                    &shortest_snippet(sql, 160),
-                )]),
-                Some(cond) if condition_always_true(&cond) => Some(vec![reason(
-                    &format!("sql.{}.trivial_where", kind.label().to_ascii_lowercase()),
-                    &format!("{label} 的 WHERE 条件恒为真"),
-                    "WHERE 条件恒为真，等同于全表更新/删除，需要人工审批",
-                    RuleSeverity::High,
-                    &shortest_snippet(sql, 160),
-                )]),
+                None => Some(vec![reason(&id, &shortest_snippet(sql, 160))]),
+                Some(cond) if condition_always_true(&cond) => {
+                    let id = format!("sql.{}.trivial_where", kind.label().to_ascii_lowercase());
+                    Some(vec![reason(&id, &shortest_snippet(sql, 160))])
+                }
                 Some(_) => None,
             }
         }
-        SqlKind::Merge => Some(vec![reason(
-            "sql.merge",
-            "MERGE 批量写入",
-            "MERGE 可能批量插入/更新/删除数据，需要人工审批",
-            RuleSeverity::High,
-            &shortest_snippet(sql, 160),
-        )]),
+        SqlKind::Merge => Some(vec![reason("sql.merge", &shortest_snippet(sql, 160))]),
         _ => None,
     }
 }
 
-/// Classify a single SQL statement and decide whether it needs approval.
+/// Classify a single SQL statement and decide whether it needs approval
+/// (all built-in SQL rules enabled).
 pub fn assess(sql: &str) -> Result<SqlAssessment, String> {
+    assess_inner(sql)
+}
+
+/// Classify SQL while skipping approval rules listed in `disabled`.
+pub fn assess_with_disabled(sql: &str, disabled: &[String]) -> Result<SqlAssessment, String> {
+    let mut assessment = assess_inner(sql)?;
+    if !disabled.is_empty() && !assessment.reasons.is_empty() {
+        assessment
+            .reasons
+            .retain(|r| !disabled.iter().any(|id| id == &r.rule_id));
+        assessment.requires_approval = !assessment.reasons.is_empty();
+    }
+    Ok(assessment)
+}
+
+/// Classify SQL using the persisted SQL rule toggles.
+pub fn assess_with_db(db: &Db, sql: &str) -> Result<SqlAssessment, String> {
+    let disabled = db.disabled_sql_rules();
+    assess_with_disabled(sql, &disabled)
+}
+
+fn assess_inner(sql: &str) -> Result<SqlAssessment, String> {
     let toks = prepare(sql)?;
     let first = &toks[0];
     if first.kind != TokKind::Word {
@@ -736,83 +967,35 @@ pub fn assess(sql: &str) -> Result<SqlAssessment, String> {
         "MERGE" => (SqlKind::Merge, Vec::new()),
         "CREATE" => (
             SqlKind::Create,
-            vec![reason(
-                "sql.ddl",
-                "DDL 语句",
-                "CREATE 会修改数据库结构，需要人工审批",
-                RuleSeverity::High,
-                &snippet,
-            )],
+            vec![reason("sql.create", &snippet)],
         ),
         "ALTER" | "RENAME" => (
             SqlKind::Alter,
-            vec![reason(
-                "sql.ddl",
-                "DDL 语句",
-                "ALTER / RENAME 会修改数据库结构，需要人工审批",
-                RuleSeverity::High,
-                &snippet,
-            )],
+            vec![reason("sql.alter", &snippet)],
         ),
         "DROP" => (
             SqlKind::Drop,
-            vec![reason(
-                "sql.ddl",
-                "DROP 删除对象",
-                "DROP 会删除数据库对象及其数据，需要人工审批",
-                RuleSeverity::Critical,
-                &snippet,
-            )],
+            vec![reason("sql.drop", &snippet)],
         ),
         "TRUNCATE" => (
             SqlKind::Truncate,
-            vec![reason(
-                "sql.truncate",
-                "TRUNCATE 清空表",
-                "TRUNCATE 会清空整张表的数据，需要人工审批",
-                RuleSeverity::Critical,
-                &snippet,
-            )],
+            vec![reason("sql.truncate", &snippet)],
         ),
         "GRANT" => (
             SqlKind::Grant,
-            vec![reason(
-                "sql.privilege",
-                "权限变更语句",
-                "GRANT 会授予额外权限，需要人工审批",
-                RuleSeverity::Critical,
-                &snippet,
-            )],
+            vec![reason("sql.grant", &snippet)],
         ),
         "REVOKE" => (
             SqlKind::Revoke,
-            vec![reason(
-                "sql.privilege",
-                "权限变更语句",
-                "REVOKE 会撤销权限，需要人工审批",
-                RuleSeverity::High,
-                &snippet,
-            )],
+            vec![reason("sql.revoke", &snippet)],
         ),
         "CALL" | "EXEC" | "EXECUTE" | "DO" => (
             SqlKind::Call,
-            vec![reason(
-                "sql.call",
-                "调用存储过程 / 动态 SQL",
-                "存储过程或动态 SQL 的内部行为无法静态检查，需要人工审批",
-                RuleSeverity::High,
-                &snippet,
-            )],
+            vec![reason("sql.call", &snippet)],
         ),
         "COPY" => (
             SqlKind::Copy,
-            vec![reason(
-                "sql.copy",
-                "COPY 批量导入导出",
-                "COPY 可批量读写服务器文件或表数据，需要人工审批",
-                RuleSeverity::High,
-                &snippet,
-            )],
+            vec![reason("sql.copy", &snippet)],
         ),
         "VACUUM" | "REINDEX" | "ANALYZE" | "PRAGMA" | "SET" | "RESET" | "ATTACH" | "DETACH"
         | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "USE" | "LOCK"
@@ -978,5 +1161,101 @@ mod tests {
         let a = assess("WITH x AS (SELECT 1) DELETE FROM t").unwrap();
         assert_eq!(a.kind, SqlKind::Delete);
         assert!(a.requires_approval);
+    }
+
+    #[test]
+    fn sql_rule_catalog_lists_all_rules() {
+        let db = Db::open_in_memory().unwrap();
+        let rules = list_rules(&db);
+        assert_eq!(rules.len(), SQL_RULES.len());
+        for id in [
+            "sql.update.missing_where",
+            "sql.delete.missing_where",
+            "sql.update.trivial_where",
+            "sql.delete.trivial_where",
+            "sql.merge",
+            "sql.create",
+            "sql.alter",
+            "sql.drop",
+            "sql.truncate",
+            "sql.grant",
+            "sql.revoke",
+            "sql.call",
+            "sql.copy",
+        ] {
+            let rule = rules
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing SQL rule {id}"));
+            assert!(rule.enabled && rule.builtin);
+            assert_eq!(rule.action, RuleAction::Approval);
+            assert!(!rule.description.is_empty());
+            assert!(!rule.example.is_empty());
+        }
+        assert!(!guardrails().is_empty());
+    }
+
+    #[test]
+    fn sql_rules_can_be_disabled_and_reenabled() {
+        let db = Db::open_in_memory().unwrap();
+        // Disabling a rule skips its approval requirement.
+        let updated = set_rule_enabled(&db, "sql.drop", false).unwrap();
+        assert!(!updated.enabled);
+        let a = assess_with_db(&db, "DROP TABLE users").unwrap();
+        assert!(a.is_write);
+        assert!(a.reasons.is_empty());
+        assert!(!a.requires_approval);
+        // Other rules stay active.
+        let a = assess_with_db(&db, "TRUNCATE TABLE users").unwrap();
+        assert!(a.requires_approval);
+        assert_eq!(a.reasons[0].rule_id, "sql.truncate");
+        let listed = list_rules(&db);
+        assert!(!listed.iter().find(|r| r.id == "sql.drop").unwrap().enabled);
+        assert!(listed.iter().find(|r| r.id == "sql.truncate").unwrap().enabled);
+
+        // Re-enabling restores approval, and the disabled list ends up empty.
+        set_rule_enabled(&db, "sql.drop", true).unwrap();
+        let a = assess_with_db(&db, "DROP TABLE users").unwrap();
+        assert!(a.requires_approval);
+        assert_eq!(a.reasons[0].rule_id, "sql.drop");
+        assert!(db.disabled_sql_rules().is_empty());
+
+        // Unknown rule IDs are rejected.
+        assert!(set_rule_enabled(&db, "sql.nope", false).is_err());
+    }
+
+    #[test]
+    fn disabled_dml_rules_fall_back_to_direct_write() {
+        let db = Db::open_in_memory().unwrap();
+        set_rule_enabled(&db, "sql.delete.missing_where", false).unwrap();
+        let a = assess_with_db(&db, "DELETE FROM users").unwrap();
+        assert!(a.is_write);
+        assert!(!a.requires_approval);
+        assert!(a.reasons.is_empty());
+        // A different reason (trivial WHERE) is unaffected.
+        set_rule_enabled(&db, "sql.delete.trivial_where", false).unwrap();
+        let a = assess_with_db(&db, "DELETE FROM users WHERE TRUE").unwrap();
+        assert!(!a.requires_approval);
+    }
+
+    #[test]
+    fn sql_test_reports_validation_and_approval() {
+        let db = Db::open_in_memory().unwrap();
+        let r = test_sql(&db, "SELECT * FROM users WHERE id = 1");
+        assert!(r.valid && r.is_read_only && !r.is_write && !r.requires_approval);
+        assert_eq!(r.kind.as_deref(), Some("SELECT"));
+
+        let r = test_sql(&db, "DELETE FROM users");
+        assert!(r.valid && r.is_write && r.requires_approval);
+        assert_eq!(r.kind.as_deref(), Some("DELETE"));
+        assert_eq!(r.matches[0].rule_id, "sql.delete.missing_where");
+
+        set_rule_enabled(&db, "sql.delete.missing_where", false).unwrap();
+        let r = test_sql(&db, "DELETE FROM users");
+        assert!(r.valid && r.is_write && !r.requires_approval && r.matches.is_empty());
+
+        let r = test_sql(&db, "SET search_path TO public");
+        assert!(!r.valid && r.error.is_some());
+        assert!(!r.is_write && !r.requires_approval);
     }
 }

@@ -32,6 +32,7 @@ use crate::models::{
     MIN_OUTPUT_BYTES_LIMIT,
 };
 use crate::policy;
+use crate::sqlguard;
 use crate::update::{self, UpdateError};
 use crate::ssh::SshErrorKind;
 
@@ -1526,11 +1527,16 @@ pub async fn quick_exec(
 
 pub async fn list_rules(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
     let catalog = policy::list_catalog(state.db()).map_err(ApiError::internal)?;
+    let sql = sqlguard::list_rules(state.db());
+    let sql_enabled = sql.iter().filter(|r| r.enabled).count();
+    let total_enabled = catalog.total_enabled + sql_enabled;
     let timeout_secs = state.db().approval_timeout_secs();
     Ok(Json(json!({
         "builtin": catalog.builtin,
         "custom": catalog.custom,
-        "total_enabled": catalog.total_enabled,
+        "sql": sql,
+        "sql_guardrails": sqlguard::guardrails(),
+        "total_enabled": total_enabled,
         "approval_timeout_secs": timeout_secs,
     })))
 }
@@ -1552,6 +1558,27 @@ pub async fn toggle_builtin_rule(
         &state,
         "config",
         "rule.builtin_toggled",
+        "info",
+        "success",
+        "admin",
+        auth.source_ip.as_deref(),
+        json!({"rule_id": rule.id, "rule_name": rule.name, "enabled": rule.enabled}),
+    );
+    Ok(Json(json!({"rule": rule})))
+}
+
+pub async fn toggle_sql_rule(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Path(id): Path<String>,
+    Json(input): Json<ToggleBuiltinInput>,
+) -> ApiResult<Json<Value>> {
+    let rule = sqlguard::set_rule_enabled(state.db(), &id, input.enabled)
+        .map_err(ApiError::not_found)?;
+    audit_event(
+        &state,
+        "config",
+        "rule.sql_toggled",
         "info",
         "success",
         "admin",
@@ -1670,6 +1697,23 @@ pub async fn test_rule(
         return Err(ApiError::bad_request("请输入要检测的命令"));
     }
     let result = policy::test_command(state.db(), &input.command).map_err(ApiError::internal)?;
+    Ok(Json(json!(result)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SqlRuleTestInput {
+    pub sql: String,
+}
+
+pub async fn test_sql_rule(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+    Json(input): Json<SqlRuleTestInput>,
+) -> ApiResult<Json<Value>> {
+    if input.sql.trim().is_empty() {
+        return Err(ApiError::bad_request("请输入要检测的 SQL"));
+    }
+    let result = sqlguard::test_sql(state.db(), &input.sql);
     Ok(Json(json!(result)))
 }
 
