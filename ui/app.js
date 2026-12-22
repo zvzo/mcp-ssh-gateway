@@ -2219,39 +2219,75 @@
     return head + tabs + mcpCard;
   }
 
+  function lanModeLabel(mode) {
+    if (mode === 'whitelist') return '仅允许白名单';
+    if (mode === 'blacklist') return '仅禁止黑名单';
+    return '允许全部（黑名单除外）';
+  }
+
+  function lanModeHint(mode) {
+    if (mode === 'whitelist') return '仅允许白名单中的来源访问；黑名单优先，命中的来源仍会被拒绝。';
+    if (mode === 'blacklist') return '默认允许所有来源，仅拒绝黑名单中的来源。';
+    return '允许所有来源访问，仅黑名单中的来源会被拒绝。';
+  }
+
+  function lanRuleChips(list, emptyText, dimmed) {
+    const arr = Array.isArray(list) ? list : [];
+    if (!arr.length) return '<span class="hint">' + esc(emptyText) + '</span>';
+    return '<div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end' + (dimmed ? ';opacity:.55' : '') + '">' +
+      arr.map(function (r) { return '<span class="badge neutral mono" style="font-weight:500">' + esc(r) + '</span>'; }).join('') +
+      '</div>';
+  }
+
   function renderLanAccessCard() {
     const lan = state.lanAccess;
     if (!lan) return '<div class="card"><div class="card-body">' + loadingHtml() + '</div></div>';
     const listener = lan.listener || {};
     const mode = lan.mode === 'whitelist' || lan.mode === 'blacklist' ? lan.mode : 'all';
     const enabled = !!lan.enabled;
-    const statusBadge = enabled
-      ? (listener.active
-        ? '<span class="badge success"><span class="dot"></span>监听中 ' + esc(listener.bind || ('0.0.0.0:' + lan.port)) + '</span>'
-        : '<span class="badge warn"><span class="dot"></span>已启用（未监听）</span>')
-      : '<span class="badge neutral">未开启</span>';
+    const active = !!listener.active;
+    const primaryOnlyLoopback = !!lan.primary_loopback_only;
+    const statusBadge = !enabled
+      ? '<span class="badge neutral">未开启</span>'
+      : (active
+        ? '<span class="badge success"><span class="dot"></span>运行中</span>'
+        : '<span class="badge warn"><span class="dot"></span>已启用 · 未监听</span>');
+    const listenerValue = !enabled
+      ? '<span class="hint">未开启</span>'
+      : (active
+        ? '<span class="mono">' + esc(listener.bind || ('0.0.0.0:' + lan.port)) + '</span>'
+        : '<span class="badge warn">等待监听</span>');
     const listenerNote = listener.error
       ? '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>监听异常：' + esc(listener.error) + '</span></div>'
       : '';
-    const modeOptions = [
-      ['all', '允许全部（黑名单除外）'],
-      ['whitelist', '仅允许白名单'],
-      ['blacklist', '仅禁止黑名单']
-    ].map(function (o) {
-      return '<option value="' + o[0] + '"' + (mode === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
-    }).join('');
-    const wl = (lan.whitelist || []).join('\n');
-    const bl = (lan.blacklist || []).join('\n');
-    const ruleHelp = '每行一条规则：单个 IP（192.168.1.20）、CIDR（192.168.1.0/24）、通配（192.168.1.*）、区间（192.168.1.10-192.168.1.100）或 IPv6；# 开头为注释。黑名单优先于白名单，本机 127.0.0.1 / ::1 始终放行。';
+    const rulesHelp = '支持单个 IP、CIDR（192.168.1.0/24）、通配（192.168.1.*）、区间（192.168.1.10-192.168.1.100）与 IPv6；黑名单优先于白名单，本机回环来源始终放行。';
+    const wl = Array.isArray(lan.whitelist) ? lan.whitelist : [];
+    const bl = Array.isArray(lan.blacklist) ? lan.blacklist : [];
+    const wlDim = mode !== 'whitelist' && wl.length > 0;
+    const kv = '<div class="kv-list">' +
+      '<div class="kv-list-row"><span class="k">局域网 MCP 访问</span><span class="v">' + (enabled
+        ? '<span class="badge success"><span class="dot"></span>已开启</span>'
+        : '<span class="badge neutral">已关闭</span>') + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">管理界面监听 ' + helpTip('由启动参数 --bind 决定，管理页面与 API 只通过该地址访问。') + '</span><span class="v"><span class="mono">' + esc(lan.primary_bind || '—') + '</span> ' + (primaryOnlyLoopback ? '<span class="hint">仅本机</span>' : '<span class="badge warn">非回环绑定</span>') + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">局域网 MCP 监听 ' + helpTip('开启后监听 0.0.0.0:' + (lan.port || '') + '，仅暴露 /mcp、/mcp/ssh、/mcp/db 与 /healthz。') + '</span><span class="v">' + listenerValue + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">IP 访问控制模式 ' + helpTip(rulesHelp) + '</span><span class="v">' + esc(lanModeLabel(mode)) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">白名单' + (wlDim ? ' <span class="hint">当前模式不生效</span>' : '') + '</span><span class="v">' + lanRuleChips(wl, '未配置', wlDim) + '</span></div>' +
+      '<div class="kv-list-row"><span class="k">黑名单</span><span class="v">' + lanRuleChips(bl, '未配置', false) + '</span></div>' +
+      '</div>';
+    const configCard = '<div class="card"><div class="card-head"><div><h2>' + icon('server', 17) + ' 局域网访问 ' + helpTip('开启后除本机回环地址外，局域网内设备也可通过本机 IP 访问 /mcp 端点；所有 MCP 请求仍需携带有效令牌。IP 访问控制只作用于非环回来源。') + '</h2></div>' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' + statusBadge +
+        '<button class="btn btn-sm" type="button" data-action="lan-edit">' + icon('edit', 14) + ' 编辑设置</button></div></div>' +
+      '<div class="card-body">' + kv + listenerNote + '</div></div>';
+
     const addresses = lan.addresses || [];
     const urlRow = function (label, url) {
       if (!url) return '';
       return '<div class="copy-row light" style="margin-top:6px"><span class="hint" style="flex:none;min-width:68px">' + esc(label) + '</span><code>' + esc(url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(url) + '" title="复制地址">' + icon('copy', 15) + '</button></div>';
     };
-    const addrHtml = addresses.length
+    const addrRows = addresses.length
       ? addresses.map(function (a) {
         const urls = a.urls || {};
-        return '<div style="padding:10px 0;border-bottom:1px solid var(--border)">' +
+        return '<div style="padding:10px 0;border-top:1px solid var(--border)">' +
           '<div style="display:flex;align-items:center;gap:8px;margin-bottom:2px;flex-wrap:wrap">' +
             '<b class="mono">' + esc(a.ip) + '</b>' +
             (a.private ? '<span class="badge success">局域网</span>' : '<span class="badge neutral">网卡</span>') +
@@ -2261,26 +2297,48 @@
         '</div>';
       }).join('')
       : '<div class="form-note">' + icon('info', 15) + '<span>未检测到可用的局域网 IPv4 地址，请确认本机已连接局域网。</span></div>';
-    const lanCard = '<div class="card"><div class="card-head"><div><h2>' + icon('server', 17) + ' 局域网访问 ' + helpTip('开启后除本机回环地址外，局域网内设备也可通过本机 IP 访问 /mcp 端点；所有 MCP 请求仍需携带有效令牌。IP 访问控制只作用于非环回来源。') + '</h2></div><div>' + statusBadge + '</div></div>' +
-      '<div class="card-body form-stack">' +
-        '<form data-form="lan-access-form" id="lan-access-form" autocomplete="off">' +
-          '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>开启局域网 MCP 访问</b><span>监听 0.0.0.0:' + esc(lan.port) + '（仅暴露 /mcp、/mcp/ssh、/mcp/db 与 /healthz），控制台仍仅通过本机地址访问。</span></span></label>' +
-          listenerNote +
-          '<div class="form-grid" style="margin-top:12px">' +
-            '<div class="field"><label>IP 访问控制模式</label><select class="input" name="mode" id="lan-mode">' + modeOptions + '</select></div>' +
-            '<div class="field"><label>当前监听绑定</label><div class="input-affix" style="min-height:38px;align-items:center"><span class="mono" style="font-size:12px">' + esc(lan.primary_bind || '—') + '</span></div></div>' +
-          '</div>' +
-          '<div class="field lan-whitelist-field' + (mode === 'whitelist' ? '' : ' hidden') + '" style="margin-top:12px"><label>IP 白名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="whitelist" rows="4" spellcheck="false" placeholder="每行一条，例如：&#10;192.168.1.0/24&#10;192.168.1.10-192.168.1.20">' + esc(wl) + '</textarea></div>' +
-          '<div class="field" style="margin-top:12px"><label>IP 黑名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="blacklist" rows="4" spellcheck="false" placeholder="每行一条被禁止的来源 IP / 网段 / 区间">' + esc(bl) + '</textarea></div>' +
-          '<div class="form-error hidden"></div>' +
-          '<div class="section-gap"><button class="btn btn-primary btn-sm" type="submit">' + icon('check', 14) + ' 保存局域网设置</button></div>' +
-        '</form>' +
-        '<div>' +
-          '<div class="field-label" style="margin-bottom:4px">本机局域网地址 ' + helpTip('将下方地址复制到局域网内客户端的 MCP 配置中，并把 Authorization 替换为有效令牌。若系统防火墙拦截，请放行对应端口。') + '</div>' +
-          '<div>' + addrHtml + '</div>' +
-        '</div>' +
-      '</div></div>';
-    return lanCard;
+    const note = enabled
+      ? '<div class="form-note" style="margin-bottom:2px">' + icon('info', 15) + '<span>局域网客户端请使用下方地址访问 MCP 端点，并携带有效令牌。</span></div>'
+      : '<div class="form-note" style="margin-bottom:2px">' + icon('info', 15) + '<span>局域网访问未开启，下方地址暂不可用；开启后局域网设备即可通过它们访问 MCP 端点。</span></div>';
+    const addressCard = '<div class="card"><div class="card-head"><div><h2>' + icon('plug', 17) + ' 本机局域网地址 ' + helpTip('将地址复制到局域网内客户端的 MCP 配置中，并把 Authorization 替换为有效令牌。若系统防火墙拦截，请放行对应端口。') + '</h2></div></div>' +
+      '<div class="card-body">' + note + addrRows + '</div></div>';
+    return configCard + addressCard;
+  }
+
+  function openLanAccessModal() {
+    const lan = state.lanAccess;
+    if (!lan) return;
+    const mode = lan.mode === 'whitelist' || lan.mode === 'blacklist' ? lan.mode : 'all';
+    const enabled = !!lan.enabled;
+    const modeOptions = [
+      ['all', '允许全部（黑名单除外）'],
+      ['whitelist', '仅允许白名单'],
+      ['blacklist', '仅禁止黑名单']
+    ].map(function (o) {
+      return '<option value="' + o[0] + '"' + (mode === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+    }).join('');
+    const ruleHelp = '每行一条规则：单个 IP（192.168.1.20）、CIDR（192.168.1.0/24）、通配（192.168.1.*）、区间（192.168.1.10-192.168.1.100）或 IPv6；# 开头为注释。黑名单优先于白名单，本机 127.0.0.1 / ::1 始终放行。';
+    const wl = (lan.whitelist || []).join('\n');
+    const bl = (lan.blacklist || []).join('\n');
+    const body =
+      '<form data-form="lan-access-form" id="lan-access-form" autocomplete="off"><div class="form-stack">' +
+        '<div class="form-note">' + icon('info', 15) + '<span>当前生效：<b>' + (enabled ? '已开启' : '已关闭') + '</b> · ' + esc(lanModeLabel(mode)) + '。保存后立即生效。</span></div>' +
+        '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>开启局域网 MCP 访问</b><span>监听 0.0.0.0:' + esc(lan.port) + '，仅暴露 /mcp、/mcp/ssh、/mcp/db 与 /healthz；管理界面仍仅通过 ' + esc(lan.primary_bind || '--bind 地址') + ' 访问。</span></span></label>' +
+        '<div class="field"><label>IP 访问控制模式 ' + helpTip(ruleHelp) + '</label><select class="input" name="mode" id="lan-mode">' + modeOptions + '</select><div class="hint" id="lan-mode-hint">' + esc(lanModeHint(mode)) + '</div></div>' +
+        '<div class="field lan-whitelist-field' + (mode === 'whitelist' ? '' : ' hidden') + '"><label>IP 白名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="whitelist" rows="5" spellcheck="false" placeholder="每行一条，例如：&#10;192.168.1.0/24&#10;192.168.1.10-192.168.1.20">' + esc(wl) + '</textarea></div>' +
+        '<div class="field"><label>IP 黑名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="blacklist" rows="5" spellcheck="false" placeholder="每行一条被禁止的来源 IP / 网段 / 区间">' + esc(bl) + '</textarea></div>' +
+        '<div class="form-error hidden"></div>' +
+      '</div></form>';
+    openModal({
+      title: '编辑局域网访问设置',
+      subtitle: '当前状态：' + (enabled ? '已开启' : '已关闭') + ' · ' + lanModeLabel(mode),
+      size: '',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button>' +
+        '<button class="btn btn-primary" type="submit" form="lan-access-form">' + icon('check', 15) + ' 保存设置</button>',
+      onMount: function (root) { toggleLanModeFields(root); }
+    });
   }
 
   function toggleLanModeFields(root) {
@@ -2290,6 +2348,8 @@
     root.querySelectorAll('.lan-whitelist-field').forEach(function (el) {
       el.classList.toggle('hidden', mode !== 'whitelist');
     });
+    const hint = root.querySelector('#lan-mode-hint');
+    if (hint) hint.textContent = lanModeHint(mode);
   }
 
   function renderPolicyCard() {
@@ -3402,11 +3462,12 @@
       showFormError(form, '白名单模式下至少需要填写一条允许的 IP、网段或范围');
       return;
     }
-    const btn = form.querySelector('button[type="submit"]');
+    const btn = document.querySelector('button[form="lan-access-form"]');
     setBtnLoading(btn, true, '保存中…');
     try {
       const res = await api('/lan-access', { method: 'PUT', body: payload });
       state.lanAccess = res;
+      closeModal();
       toast('局域网访问设置已保存', 'success');
       await refreshRoute(true);
     } catch (e) {
@@ -3627,6 +3688,7 @@
       case 'ds-clear-filters': state.datasourceFilters = { q: '', env: '', type: '', state: 'all' }; state.dsMoreOpen = false; state.dsPage = 0; renderPage(); break;
       case 'toggle-policy': state.policyCollapsed = !state.policyCollapsed; renderPage(); break;
       case 'mcp-tab': state.mcpTab = el.dataset.tab === 'tokens' ? 'tokens' : el.dataset.tab === 'lan' ? 'lan' : 'connect'; renderPage(); break;
+      case 'lan-edit': openLanAccessModal(); break;
       case 'rule-tab': {
         const tab = el.dataset.tab;
         state.ruleTab = (tab === 'custom' || tab === 'test' || tab === 'sql') ? tab : 'builtin';
