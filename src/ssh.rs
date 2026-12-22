@@ -614,42 +614,55 @@ impl SshManager {
         }
     }
 
-    /// Test a saved host config with an ephemeral connection; does not touch the pool.
+    /// Test a saved host by running a harmless command on the existing pooled
+    /// connection. Does not open a temporary connection or reset the pool; when
+    /// the host is not connected the test fails without reconnecting.
     pub async fn test_host(
         self: &Arc<Self>,
         host: &HostRow,
         actor: &str,
         source_ip: Option<&str>,
     ) -> Result<TestConnectionResult, SshError> {
+        if !host.enabled {
+            return Err(SshError::new(SshErrorKind::Disabled, "主机已停用"));
+        }
         let started = Instant::now();
-        match self.connect_once(host, "test").await {
-            Ok((handle, observed_fp)) => {
-                let latency_ms = started.elapsed().as_millis() as u64;
-                let _ = timeout(
-                    Duration::from_secs(2),
-                    handle.disconnect(Disconnect::ByApplication, "", "en"),
-                )
-                .await;
-                if host.host_key_policy() == HostKeyPolicy::AcceptNew
-                    && host.host_key_fingerprint.is_none()
-                {
-                    if let Some(fp) = &observed_fp {
-                        if let Err(e) = self.db.set_host_fingerprint(&host.id, fp) {
-                            tracing::warn!("failed to pin learned host key fingerprint: {e}");
-                        } else {
-                            self.audit(
-                                host,
-                                "host_key",
-                                "info",
-                                "success",
-                                actor,
-                                source_ip,
-                                json!({"message": "已首次信任并固定主机密钥指纹", "fingerprint": fp}),
-                            );
-                        }
-                    }
-                }
-                let fingerprint = observed_fp.or_else(|| host.host_key_fingerprint.clone());
+        let conn = self.entry(&host.id, host.max_sessions);
+        let handle = conn.live_handle().ok_or_else(|| {
+            SshError::connection("主机当前未连接，无法在现有连接上执行测试命令")
+        })?;
+
+        let sem = conn.semaphore();
+        let permit = match timeout(Duration::from_secs(5), sem.acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                return Err(SshError::new(
+                    SshErrorKind::Busy,
+                    "主机连接已关闭，无法执行测试命令",
+                ))
+            }
+            Err(_) => {
+                return Err(SshError::new(
+                    SshErrorKind::Busy,
+                    "主机并发会话已满，请稍后再试",
+                ))
+            }
+        };
+
+        let req = ExecRequest {
+            command: "echo ok".into(),
+            timeout_secs: 10,
+            max_output_bytes: 4096,
+        };
+        conn.add_active(1);
+        let result = run_channel(&handle, &req).await;
+        conn.add_active(-1);
+        drop(permit);
+
+        match result {
+            Ok(outcome) if !outcome.timed_out && outcome.exit_code == Some(0) => {
+                let latency_ms = outcome.duration_ms;
+                let fingerprint = host.host_key_fingerprint.clone();
                 self.audit(
                     host,
                     "test",
@@ -657,16 +670,36 @@ impl SshManager {
                     "success",
                     actor,
                     source_ip,
-                    json!({"latency_ms": latency_ms, "fingerprint": fingerprint}),
+                    json!({
+                        "via": "existing_connection",
+                        "command": req.command,
+                        "exit_code": outcome.exit_code,
+                        "latency_ms": latency_ms,
+                        "fingerprint": fingerprint,
+                    }),
                 );
                 Ok(TestConnectionResult {
                     ok: true,
                     latency_ms,
                     fingerprint,
-                    message: "连接与认证成功".into(),
+                    message: "命令执行成功".into(),
                 })
             }
-            Err(e) => {
+            Ok(outcome) => {
+                let reason = if outcome.timed_out {
+                    "测试命令执行超时".to_string()
+                } else {
+                    let code = outcome
+                        .exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "未知".into());
+                    let stderr: String = outcome.stderr.trim().chars().take(120).collect();
+                    if stderr.is_empty() {
+                        format!("测试命令执行失败（退出码 {code}）")
+                    } else {
+                        format!("测试命令执行失败（退出码 {code}）：{stderr}")
+                    }
+                };
                 self.audit(
                     host,
                     "test",
@@ -674,9 +707,41 @@ impl SshManager {
                     "error",
                     actor,
                     source_ip,
-                    json!({"error": e.message, "duration_ms": started.elapsed().as_millis() as u64}),
+                    json!({
+                        "via": "existing_connection",
+                        "command": req.command,
+                        "exit_code": outcome.exit_code,
+                        "timed_out": outcome.timed_out,
+                        "error": reason,
+                        "duration_ms": started.elapsed().as_millis() as u64,
+                    }),
                 );
-                Err(e)
+                Err(SshError::connection(reason))
+            }
+            Err(RunError::Retryable(msg)) | Err(RunError::Fatal(msg)) => {
+                self.invalidate_handle(
+                    &conn,
+                    Some(&handle),
+                    &format!("测试命令执行失败：{msg}"),
+                    actor,
+                    source_ip,
+                )
+                .await;
+                let reason = format!("测试命令执行失败：{msg}");
+                self.audit(
+                    host,
+                    "test",
+                    "warn",
+                    "error",
+                    actor,
+                    source_ip,
+                    json!({
+                        "via": "existing_connection",
+                        "command": req.command,
+                        "error": reason,
+                    }),
+                );
+                Err(SshError::connection(reason))
             }
         }
     }
@@ -1580,5 +1645,28 @@ mod tests {
             mutate(&mut new);
             assert!(host_connection_changed(&old, &new));
         }
+    }
+
+    #[tokio::test]
+    async fn test_host_uses_existing_connection_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("gateway");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+        let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+        let host = sample_host();
+        let manager = SshManager::new(db, crypto);
+
+        // Not connected: fail without opening a temporary connection.
+        let err = manager.test_host(&host, "admin", None).await.unwrap_err();
+        assert_eq!(err.kind, SshErrorKind::Connection);
+        assert!(err.message.contains("未连接"));
+        assert!(manager.connections.read().get(&host.id).map(|c| c.live_handle().is_none()).unwrap_or(true));
+
+        // Disabled host: rejected up front.
+        let mut disabled = sample_host();
+        disabled.enabled = false;
+        let err = manager.test_host(&disabled, "admin", None).await.unwrap_err();
+        assert_eq!(err.kind, SshErrorKind::Disabled);
     }
 }

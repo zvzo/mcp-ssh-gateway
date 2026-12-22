@@ -207,6 +207,8 @@
     dsPage: 0,
     auditMoreOpen: false,
     overview: null,
+    overviewEnv: '',
+    actionBusy: 0,
     rules: null,
     settings: null,
     tokens: null,
@@ -974,6 +976,13 @@
     return '<button class="btn btn-ghost btn-sm filter-more-btn' + (open ? ' open' : '') + '" type="button" data-action="filter-toggle-advanced" aria-expanded="' + (open ? 'true' : 'false') + '">' + icon('chevron', 13) + ' 更多筛选' + (count ? '<span class="filter-more-badge">' + count + '</span>' : '') + '</button>';
   }
 
+  function revealAdvancedForError(form, message) {
+    if (!form || !message) return;
+    if (/密钥|指纹|保活|并发|超时|返回行数|脱敏|允许访问|数据库名/.test(message)) {
+      form.querySelectorAll('details.form-advanced').forEach(function (d) { d.open = true; });
+    }
+  }
+
   function closeHelpPops() {
     document.querySelectorAll('.help-pop:not(.hidden)').forEach(function (p) { p.classList.add('hidden'); });
     document.querySelectorAll('.help-btn.open').forEach(function (b) { b.classList.remove('open'); });
@@ -983,102 +992,122 @@
    * Overview
    * ==================================================================== */
 
-  function recentIcon(category) { return CATEGORY_ICON[category] || 'info'; }
+  function overviewStateTone(st) {
+    if (st === 'online') return 'ok';
+    if (st === 'offline') return 'bad';
+    if (st === 'degraded' || st === 'reconnecting' || st === 'connecting') return 'warn';
+    return 'idle';
+  }
 
-  function hostTile(h) {
+  function overviewHostRow(h) {
     const rt = h.runtime || {};
     const st = rt.state || 'disconnected';
-    let foot;
-    if (rt.last_error) {
-      foot = '<span class="tile-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 26)) + '</span>';
-    } else if (rt.last_keepalive_at) {
-      foot = '<span>保活 ' + esc(timeAgo(rt.last_keepalive_at)) + '</span>';
-    } else if (st === 'online') {
-      foot = '<span>已连接 · 等待首次保活</span>';
-    } else if (st === 'disabled') {
-      foot = '<span>主机已停用</span>';
-    } else if (st === 'connecting' || st === 'reconnecting') {
-      foot = '<span>正在建立连接…</span>';
-    } else {
-      foot = '<span>尚未连接</span>';
+    const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
+    return '<button class="ov-conn-item" type="button" data-action="overview-open-host" data-id="' + esc(h.id) + '"' + title + '>' +
+      '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('server', 17) + '</span>' +
+      '<span class="ov-conn-main">' +
+        '<span class="ov-conn-title">' + esc(h.name) + '<span class="env-pill">' + esc(h.environment_name) + '</span></span>' +
+        '<span class="ov-conn-sub mono">' + esc(h.username + '@' + h.host + ':' + h.port) + '</span>' +
+      '</span>' +
+      '<span class="ov-conn-state">' + hostStatusBadge(st) + '</span>' +
+      '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
+    '</button>';
+  }
+
+  function overviewDsRow(d) {
+    const rt = d.runtime || {};
+    const st = rt.state || 'disconnected';
+    const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
+    const sub = dbTypeLabel(d.db_type) + ' · ' + dsEndpoint(d);
+    return '<button class="ov-conn-item" type="button" data-action="overview-open-ds" data-id="' + esc(d.id) + '"' + title + '>' +
+      '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('database', 17) + '</span>' +
+      '<span class="ov-conn-main">' +
+        '<span class="ov-conn-title">' + esc(d.name) + '<span class="env-pill">' + esc(d.environment_name) + '</span></span>' +
+        '<span class="ov-conn-sub mono" title="' + esc(sub) + '">' + esc(sub) + '</span>' +
+      '</span>' +
+      '<span class="ov-conn-state">' + dbStateBadge(st) + '</span>' +
+      '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
+    '</button>';
+  }
+
+  function overviewEmpty(kind, envSelected, envId) {
+    const isHost = kind === 'host';
+    const label = isHost ? 'SSH 主机' : '数据库数据源';
+    if (envSelected) {
+      return '<div class="ov-empty">该环境下还没有' + label + '</div>';
     }
-    return '<div class="host-tile state-' + esc(st) + '" data-key="host-' + esc(h.id) + '">' +
-      '<div class="host-tile-top"><span class="status-dot ' + esc(st) + '"></span><span class="host-tile-name" title="' + esc(h.name) + '">' + esc(h.name) + '</span>' +
-        '<button class="icon-btn sm" type="button" data-action="host-exec" data-id="' + esc(h.id) + '" title="快速执行命令">' + icon('terminal', 15) + '</button></div>' +
-      '<div class="host-tile-addr" title="' + esc(h.username + '@' + h.host + ':' + h.port) + '">' + esc(h.username) + '@' + esc(h.host) + ':' + esc(h.port) + '</div>' +
-      '<div class="host-tile-meta">' + hostStatusBadge(st) + '<span class="muted">保活 ' + esc(h.keepalive_interval_secs) + 's</span></div>' +
-      '<div class="host-tile-foot">' + foot + '<button class="btn-link" type="button" data-action="host-reconnect" data-id="' + esc(h.id) + '">重连</button></div>' +
-      '</div>';
+    return '<div class="ov-empty"><span>还没有' + label + '</span>' +
+      '<button class="btn btn-soft btn-sm" type="button" data-action="' + (isHost ? 'open-add-host' : 'open-add-datasource') + '"' + (envId ? ' data-env="' + esc(envId) + '"' : '') + '>' + icon('plus', 14) + ' 新增' + (isHost ? '主机' : '数据源') + '</button></div>';
   }
 
   function renderOverview() {
     if (!state.overview) return loadingHtml();
     const o = state.overview;
     const s = o.stats || {};
-    let html = '';
-    if (s.pending_approvals > 0) {
-      const first = (o.pending_approval_items || [])[0];
-      html += '<div class="alert-banner">' +
-        '<div class="alert-ico">' + icon('shield', 20) + '</div>' +
-        '<div class="alert-main"><b>' + s.pending_approvals + ' 条危险命令等待人工审批</b>' +
-          '<span>' + (first ? '最近一条：<code>' + esc(shortText(first.command, 90)) + '</code> · ' + esc((first.environment_name || '') + ' / ' + first.host_name) : '超时未处理将自动拒绝，命令不会执行') + '</span></div>' +
-        '<button class="btn btn-sm" type="button" data-action="goto-approvals">' + icon('arrow', 14) + ' 去审批</button>' +
-        '</div>';
+    const envs = o.environments || [];
+    const allHosts = [];
+    envs.forEach(function (env) { (env.hosts || []).forEach(function (h) { allHosts.push(h); }); });
+    const allDs = o.datasources || [];
+    let envFilter = state.overviewEnv || '';
+    if (envFilter && !envs.some(function (e) { return e.id === envFilter; })) {
+      envFilter = '';
+      state.overviewEnv = '';
     }
-    html += pageHead('总览', '统一管理多环境的 SSH 主机与数据库数据源；危险指令与 SQL 默认先拦截、人工审批后执行。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
-      '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>');
+    const hosts = envFilter ? allHosts.filter(function (h) { return h.environment_id === envFilter; }) : allHosts;
+    const dss = envFilter ? allDs.filter(function (d) { return d.environment_id === envFilter; }) : allDs;
+    const pending = Number(s.pending_approvals || 0);
+    const execs = Number(s.execs_today || 0);
 
-    const onlineSub = s.degraded > 0 ? ('其中 ' + s.degraded + ' 台保活异常，正在观察') : ((s.offline || 0) > 0 ? ((s.offline || 0) + ' 台离线或重连中') : '所有已连接主机心跳正常');
-    const dsTotal = s.datasources || 0;
-    const dsOnline = s.datasources_online || 0;
-    const dsSub = dsTotal === 0 ? '尚未接入数据库数据源' : ((s.datasources_degraded || 0) > 0 ? ('其中 ' + s.datasources_degraded + ' 个保活异常，正在观察') : ((s.datasources_offline || 0) > 0 ? ((s.datasources_offline || 0) + ' 个离线 / 重连中') : '所有数据源保活正常'));
-    html += '<div class="stat-grid five">' +
-      '<div class="card stat-card teal"><div class="stat-top"><span class="stat-label">环境 / 主机</span><span class="stat-icon">' + icon('env', 18) + '</span></div><div class="stat-value">' + s.environments + ' <span style="font-size:16px;color:var(--text-3);font-weight:600">/ ' + s.hosts + '</span></div><div class="stat-sub">' + s.environments + ' 个环境 · ' + s.hosts + ' 台主机</div></div>' +
-      '<div class="card stat-card green"><div class="stat-top"><span class="stat-label">在线连接</span><span class="stat-icon">' + icon('activity', 18) + '</span></div><div class="stat-value">' + s.online + '</div><div class="stat-sub">' + esc(onlineSub) + '</div></div>' +
-      '<div class="card stat-card purple"><div class="stat-top"><span class="stat-label">在线数据库</span><span class="stat-icon">' + icon('database', 18) + '</span></div><div class="stat-value">' + dsOnline + ' <span style="font-size:16px;color:var(--text-3);font-weight:600">/ ' + dsTotal + '</span></div><div class="stat-sub">' + esc(dsSub) + '</div></div>' +
-      '<div class="card stat-card ' + (s.pending_approvals > 0 ? 'amber' : '') + '"><div class="stat-top"><span class="stat-label">待审批</span><span class="stat-icon">' + icon('approval', 18) + '</span></div><div class="stat-value">' + s.pending_approvals + '</div><div class="stat-sub">' + (s.pending_approvals > 0 ? '危险命令等待人工确认后执行' : '暂无待处理审批') + '</div></div>' +
-      '<div class="card stat-card blue"><div class="stat-top"><span class="stat-label">今日执行</span><span class="stat-icon">' + icon('terminal', 18) + '</span></div><div class="stat-value">' + s.execs_today + '</div><div class="stat-sub">今日共 ' + s.events_today + ' 条审计事件</div></div>' +
-      '</div>';
+    const head = pageHead('总览', '按环境查看 SSH 主机与数据库连接状态；点击条目可跳转到对应列表并筛选为该主机 / 数据源。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
 
-    let matrix = '<div class="card"><div class="card-head"><div><h2>' + icon('server', 17) + ' 主机连接矩阵 ' + helpTip('按环境分组，展示在线状态、保活心跳与最近错误，每 4 秒自动刷新。') + '</h2></div>' +
-      '<span class="legend"><span><span class="status-dot online"></span>在线</span><span><span class="status-dot degraded"></span>异常</span><span><span class="status-dot offline"></span>离线</span><span><span class="status-dot disabled"></span>未连接</span></span></div>';
-    if (!o.environments || o.environments.length === 0) {
-      matrix += '<div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>先创建环境（如 prod、staging），再把 SSH 主机添加进去。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div>';
-    } else {
-      matrix += o.environments.map(function (env) {
-        const tiles = (env.hosts || []).length
-          ? '<div class="host-tiles">' + env.hosts.map(hostTile).join('') + '</div>'
-          : '<div class="mini-empty">该环境还没有主机，<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">添加第一台主机</button></div>';
-        return '<div class="env-block" data-key="env-' + esc(env.id) + '"><div class="env-head"><div><div class="env-title"><h3>' + esc(env.name) + '</h3><span class="env-count">' + (env.hosts || []).length + ' 台主机</span>' + (env.datasource_count ? '<span class="env-count">' + esc(env.datasource_count) + ' 个数据源</span>' : '') + (env.description ? '<span class="env-desc">' + esc(env.description) + '</span>' : '') + '</div></div>' +
-          '<button class="btn-link" type="button" data-action="open-add-host" data-env="' + esc(env.id) + '">' + icon('plus', 13) + ' 添加主机</button></div>' + tiles + '</div>';
-      }).join('');
+    let html = head;
+    html += '<div class="ov-summary-grid">' +
+      '<button class="card ov-summary-card' + (pending > 0 ? ' amber' : '') + '" type="button" data-action="goto-approvals">' +
+        '<span class="ov-summary-ico">' + icon('approval', 20) + '</span>' +
+        '<span class="ov-summary-main">' +
+          '<span class="ov-summary-label">待审批</span>' +
+          '<span class="ov-summary-value">' + pending + '</span>' +
+          '<span class="ov-summary-sub">' + (pending > 0 ? '危险命令 / SQL 等待人工确认' : '暂无待处理审批') + '</span>' +
+        '</span>' +
+        '<span class="ov-summary-go">审批中心 ' + icon('arrow', 14) + '</span>' +
+      '</button>' +
+      '<button class="card ov-summary-card blue" type="button" data-action="goto-audit">' +
+        '<span class="ov-summary-ico">' + icon('terminal', 20) + '</span>' +
+        '<span class="ov-summary-main">' +
+          '<span class="ov-summary-label">今日执行</span>' +
+          '<span class="ov-summary-value">' + execs + '</span>' +
+          '<span class="ov-summary-sub">今日已执行的命令与 SQL</span>' +
+        '</span>' +
+        '<span class="ov-summary-go">审计日志 ' + icon('arrow', 14) + '</span>' +
+      '</button>' +
+    '</div>';
+
+    if (envs.length) {
+      const countFor = function (envId) {
+        const hc = allHosts.filter(function (h) { return h.environment_id === envId; }).length;
+        const dc = allDs.filter(function (d) { return d.environment_id === envId; }).length;
+        return hc + dc;
+      };
+      html += '<div class="ov-env-bar"><span class="ov-env-label">' + icon('filter', 14) + ' 环境</span>' +
+        '<button class="ov-env-chip' + (!envFilter ? ' active' : '') + '" type="button" data-action="overview-env" data-env="">全部<span class="n">' + (allHosts.length + allDs.length) + '</span></button>' +
+        envs.map(function (e) {
+          return '<button class="ov-env-chip' + (envFilter === e.id ? ' active' : '') + '" type="button" data-action="overview-env" data-env="' + esc(e.id) + '">' + esc(e.name) + '<span class="n">' + countFor(e.id) + '</span></button>';
+        }).join('') + '</div>';
     }
-    matrix += '</div>';
 
-    const recent = (o.recent_audits || []).length
-      ? o.recent_audits.map(function (log) {
-          const sub = fmtTarget(log) + (log.command ? ' · ' + shortText(log.command, 46) : '');
-          return '<button class="recent-item" type="button" data-key="audit-' + esc(log.id) + '" data-action="open-audit" data-id="' + esc(log.id) + '">' +
-            '<span class="recent-ico ' + esc(log.status) + '">' + icon(recentIcon(log.category), 15) + '</span>' +
-            '<span class="recent-main"><span class="recent-title">' + esc(categoryLabel(log.category)) + ' · ' + esc(actionLabel(log.action)) + '</span><span class="recent-sub">' + esc(sub) + '</span></span>' +
-            '<span class="recent-time">' + esc(timeAgo(log.ts)) + '</span></button>';
-        }).join('')
-      : '<div class="mini-empty">暂无审计记录</div>';
-    const recentCard = '<div class="card"><div class="card-head"><div><h2>' + icon('audit', 17) + ' 最近审计</h2></div><a class="btn-link" href="#/audit">查看全部 ' + icon('arrow', 13) + '</a></div><div class="recent-list">' + recent + '</div></div>';
-
-    const origin = location.origin;
-    const mcpUrl = origin + '/mcp';
-    const runCard = '<div class="card"><div class="card-head"><div><h2>' + icon('zap', 17) + ' 运行信息</h2></div></div><div class="run-info">' +
-      '<div><div class="field-label" style="margin-bottom:6px">MCP 端点（Streamable HTTP）</div><div class="endpoint-box"><code>' + esc(mcpUrl) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(mcpUrl) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
-      '<div class="run-row"><span class="k">SSH 保活</span><span class="v">独立心跳 + 指数退避重连</span></div>' +
-      '<div class="run-row"><span class="k">数据库保活</span><span class="v">心跳探测 + 自动重连</span></div>' +
-      '<div class="run-row"><span class="k">危险指令</span><span class="v">内置规则 + 自定义规则</span></div>' +
-      '<div class="run-row"><span class="k">审批模式</span><span class="v">人工批准后执行 / 超时自动拒绝</span></div>' +
-      '<div class="run-row"><span class="k">审计日志</span><span class="v">全量落库 · 支持 CSV 导出</span></div>' +
-      '</div></div>';
-
-    html += '<div class="overview-grid"><div class="stack">' + matrix + '</div><div class="stack">' + recentCard + runCard + '</div></div>';
+    const hostOnline = hosts.filter(function (h) { const st = (h.runtime || {}).state; return st === 'online' || st === 'degraded'; }).length;
+    const dsNormal = dss.filter(function (d) { const st = (d.runtime || {}).state; return st === 'online' || st === 'degraded'; }).length;
+    const hostList = hosts.length ? hosts.map(overviewHostRow).join('') : overviewEmpty('host', !!envFilter, envFilter);
+    const dsList = dss.length ? dss.map(overviewDsRow).join('') : overviewEmpty('ds', !!envFilter, envFilter);
+    html += '<div class="ov-conn-grid">' +
+      '<section class="card ov-conn-card"><div class="card-head"><div><h2>' + icon('server', 17) + ' SSH 主机</h2></div>' +
+        '<span class="ov-card-sum"><span class="status-dot online"></span>在线 <b>' + hostOnline + '</b> / ' + hosts.length + '</span></div>' +
+        '<div class="ov-conn-list">' + hostList + '</div></section>' +
+      '<section class="card ov-conn-card"><div class="card-head"><div><h2>' + icon('database', 17) + ' 数据库连接</h2></div>' +
+        '<span class="ov-card-sum"><span class="status-dot online"></span>正常 <b>' + dsNormal + '</b> / ' + dss.length + '</span></div>' +
+        '<div class="ov-conn-list">' + dsList + '</div></section>' +
+    '</div>';
     return html;
   }
 
@@ -1129,6 +1158,8 @@
       const rt = h.runtime || {};
       const st = rt.state || 'disconnected';
       const active = ['online', 'degraded', 'connecting', 'reconnecting'].indexOf(st) >= 0;
+      const canConnect = h.enabled && !active;
+      const canDisconnect = active;
       const statusLine = rt.last_error
         ? '<span class="status-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 42)) + '</span>'
         : (rt.last_keepalive_at ? '<span class="cell-sub">上次保活 ' + esc(timeAgo(rt.last_keepalive_at)) + '</span>' : '<span class="cell-sub">' + (st === 'online' ? '已连接，等待首次保活' : '—') + '</span>');
@@ -1140,11 +1171,11 @@
         '<td><div class="cell-main"><span class="mono-sm">每 ' + esc(h.keepalive_interval_secs) + 's · 阈值 ' + esc(h.keepalive_max_missed) + '</span><span class="cell-sub">' + (h.enabled ? (h.auto_connect ? '自动连接' : '按需连接') : '已停用') + (rt.reconnect_attempts > 0 ? ' · 重连尝试 ' + rt.reconnect_attempts : '') + '</span></div></td>' +
         '<td><div class="row-actions">' +
           '<button class="icon-btn sm" type="button" data-action="host-exec" data-id="' + esc(h.id) + '" title="快速执行命令">' + icon('terminal', 15) + '</button>' +
-          '<button class="icon-btn sm" type="button" data-action="host-test" data-id="' + esc(h.id) + '" title="测试连接（使用临时连接，不影响连接池）">' + icon('zap', 15) + '</button>' +
-          '<button class="icon-btn sm" type="button" data-action="host-reconnect" data-id="' + esc(h.id) + '" title="重连">' + icon('refresh', 15) + '</button>' +
-          (active
-            ? '<button class="icon-btn sm" type="button" data-action="host-disconnect" data-id="' + esc(h.id) + '" title="断开连接">' + icon('plug', 15) + '</button>'
-            : '<button class="icon-btn sm" type="button" data-action="host-connect" data-id="' + esc(h.id) + '" title="建立连接">' + icon('play', 15) + '</button>') +
+          '<button class="icon-btn sm" type="button" data-action="host-test" data-id="' + esc(h.id) + '" title="测试连接（在现有连接上执行测试命令）">' + icon('zap', 15) + '</button>' +
+          (canDisconnect
+            ? '<button class="icon-btn sm" type="button" data-action="host-disconnect" data-id="' + esc(h.id) + '" title="断开连接">' + icon('power', 15) + '</button>'
+            : (canConnect ? '<button class="icon-btn sm" type="button" data-action="host-connect" data-id="' + esc(h.id) + '" title="建立连接">' + icon('plug', 15) + '</button>' : '')) +
+          (h.enabled ? '<button class="icon-btn sm" type="button" data-action="host-reconnect" data-id="' + esc(h.id) + '" title="重连">' + icon('refresh', 15) + '</button>' : '') +
           '<button class="icon-btn sm" type="button" data-action="edit-host" data-id="' + esc(h.id) + '" title="编辑配置">' + icon('edit', 15) + '</button>' +
           '<button class="icon-btn sm danger" type="button" data-action="delete-host" data-id="' + esc(h.id) + '" title="删除主机">' + icon('trash', 15) + '</button>' +
         '</div></td></tr>';
@@ -1282,9 +1313,10 @@
       ? '<div class="cell-main"><b>每 ' + esc(d.keepalive_interval_secs) + ' 秒</b><span class="cell-sub">连续 ' + esc(d.keepalive_max_missed) + ' 次失败判定失效' + (rt.reconnect_attempts ? ' · 重连 ' + esc(rt.reconnect_attempts) + ' 次' : '') + '</span></div>'
       : '<span class="badge neutral">未启用保活</span>';
     const actions =
-      '<button class="btn btn-sm" type="button" data-action="ds-test" data-id="' + esc(d.id) + '" title="使用当前配置测试连接">' + icon('zap', 13) + ' 测试</button>' +
-      (canConnect ? '<button class="icon-btn sm" type="button" data-action="ds-connect" data-id="' + esc(d.id) + '" title="建立连接' + (d.keepalive_enabled ? '并开始保活' : '') + '">' + icon('plug', 15) + '</button>' : '') +
-      (canDisconnect ? '<button class="icon-btn sm" type="button" data-action="ds-disconnect" data-id="' + esc(d.id) + '" title="断开连接并暂停保活">' + icon('power', 15) + '</button>' : '') +
+      '<button class="icon-btn sm" type="button" data-action="ds-test" data-id="' + esc(d.id) + '" title="测试连接（在当前数据源上执行 SELECT 1 探测）">' + icon('zap', 15) + '</button>' +
+      (canDisconnect
+        ? '<button class="icon-btn sm" type="button" data-action="ds-disconnect" data-id="' + esc(d.id) + '" title="断开连接并暂停保活">' + icon('power', 15) + '</button>'
+        : (canConnect ? '<button class="icon-btn sm" type="button" data-action="ds-connect" data-id="' + esc(d.id) + '" title="建立连接' + (d.keepalive_enabled ? '并开始保活' : '') + '">' + icon('plug', 15) + '</button>' : '')) +
       (d.enabled ? '<button class="icon-btn sm" type="button" data-action="ds-reconnect" data-id="' + esc(d.id) + '" title="按当前配置重新连接">' + icon('refresh', 15) + '</button>' : '') +
       '<button class="icon-btn sm" type="button" data-action="ds-edit" data-id="' + esc(d.id) + '" title="编辑数据源">' + icon('edit', 15) + '</button>' +
       '<button class="icon-btn sm danger" type="button" data-action="ds-delete" data-id="' + esc(d.id) + '" title="删除数据源">' + icon('trash', 15) + '</button>';
@@ -1294,7 +1326,7 @@
       '<td><div class="cell-main"><span class="mono-sm ds-endpoint" title="' + esc(dsEndpoint(d)) + '">' + esc(shortText(dsEndpoint(d), 36)) + '</span><span class="cell-sub">' + (d.enabled ? (d.keepalive_enabled ? '自动保活' : '手动连接') : '已停用') + '</span></div></td>' +
       '<td><div class="status-cell">' + dbStateBadge(st) + dsStateInfo(d) + '</div></td>' +
       '<td>' + keepalive + '</td>' +
-      '<td><div class="row-actions ds-actions">' + actions + '</div></td>' +
+      '<td><div class="row-actions">' + actions + '</div></td>' +
     '</tr>';
   }
 
@@ -1406,33 +1438,38 @@
         '</div></div>' +
         '<div class="ds-sqlite-fields' + (isSqlite ? '' : ' hidden') + '"><div class="field"><label>SQLite 数据库文件路径 <span class="req">*</span></label><input class="input mono" name="sqlite_path" value="' + esc(editing ? d.sqlite_path : '') + '" placeholder="/absolute/path/app.db 或相对数据目录的路径" /><div class="hint">相对路径以网关数据目录为基准。</div></div></div>' +
         '<div class="field"><label>密码 ' + (editing && d.has_password ? '<span class="badge success">已保存</span>' : '') + '</label><input class="input" type="password" name="password" autocomplete="new-password" placeholder="' + esc(pwPlaceholder) + '" /></div>' +
-        '<div><div class="form-section-title">安全与查询限制</div><div class="form-stack">' +
-          '<div class="field"><label>访问模式</label><div class="segmented">' +
+        '<div><div class="form-section-title">访问模式</div>' +
+          '<div class="field"><div class="segmented">' +
             '<label><input type="radio" name="mode" value="readonly"' + ((d.mode || 'readonly') === 'readonly' ? ' checked' : '') + ' /><span>' + icon('lock', 14) + ' 只读</span></label>' +
             '<label><input type="radio" name="mode" value="readwrite"' + (d.mode === 'readwrite' ? ' checked' : '') + ' /><span>' + icon('edit', 14) + ' 读写（写操作默认审批）</span></label>' +
           '</div><div class="hint">只读模式拒绝写入；读写模式下危险 SQL 需人工审批。</div></div>' +
-          '<div class="form-grid">' +
-            '<div class="field"><label>允许访问的数据库</label><textarea class="input mono" name="allowed_databases" rows="2" spellcheck="false" placeholder="每行一个数据库名；留空表示不限制">' + esc(allowed) + '</textarea></div>' +
-            '<div class="field"><label>脱敏列</label><textarea class="input mono" name="masked_columns" rows="2" spellcheck="false" placeholder="每行一个列名或 table.column">' + esc(masked) + '</textarea></div>' +
-            '<div class="field"><label>最大返回行数</label><div class="input-affix"><input class="input" type="number" name="max_rows" min="1" max="10000" value="' + esc(editing ? d.max_rows : 100) + '" /><span class="affix">行</span></div></div>' +
-            '<div class="field"><label>查询超时</label><div class="input-affix"><input class="input" type="number" name="timeout_seconds" min="1" max="300" value="' + esc(editing ? d.timeout_seconds : 15) + '" /><span class="affix">秒</span></div></div>' +
-          '</div>' +
-        '</div></div>' +
-        '<div><div class="form-section-title">连接与保活</div><div class="form-grid">' +
-          '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? d.connect_timeout_secs : 10) + '" /></div>' +
-          '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="5" max="600" required value="' + esc(editing ? d.keepalive_interval_secs : 30) + '" /></div>' +
-          '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? d.keepalive_max_missed : 3) + '" /></div>' +
         '</div>' +
-        '<div class="check-grid section-gap">' +
-          '<label class="check-row"><input type="checkbox" name="keepalive_enabled"' + ((editing ? d.keepalive_enabled : true) ? ' checked' : '') + ' /><span><b>启用保活与自动重连</b><span>失败达阈值后按指数退避重连</span></span></label>' +
-          '<label class="check-row"><input type="checkbox" name="enabled"' + ((editing ? d.enabled : true) ? ' checked' : '') + ' /><span><b>启用该数据源</b><span>停用后不建立连接，MCP 调用也会被拒绝</span></span></label>' +
-        '</div></div>' +
+        '<details class="form-advanced">' +
+          '<summary><span class="form-advanced-title">高级设置</span><span class="form-advanced-sub">查询限制 · 连接与保活 · 启用开关</span><span class="form-advanced-chev">' + icon('chevron', 16) + '</span></summary>' +
+          '<div class="form-advanced-body">' +
+            '<div class="form-section-title">查询限制</div><div class="form-grid">' +
+              '<div class="field"><label>允许访问的数据库</label><textarea class="input mono" name="allowed_databases" rows="2" spellcheck="false" placeholder="每行一个数据库名；留空表示不限制">' + esc(allowed) + '</textarea></div>' +
+              '<div class="field"><label>脱敏列</label><textarea class="input mono" name="masked_columns" rows="2" spellcheck="false" placeholder="每行一个列名或 table.column">' + esc(masked) + '</textarea></div>' +
+              '<div class="field"><label>最大返回行数</label><div class="input-affix"><input class="input" type="number" name="max_rows" min="1" max="10000" value="' + esc(editing ? d.max_rows : 100) + '" /><span class="affix">行</span></div></div>' +
+              '<div class="field"><label>查询超时</label><div class="input-affix"><input class="input" type="number" name="timeout_seconds" min="1" max="300" value="' + esc(editing ? d.timeout_seconds : 15) + '" /><span class="affix">秒</span></div></div>' +
+            '</div>' +
+            '<div class="form-section-title">连接与保活</div><div class="form-grid">' +
+              '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? d.connect_timeout_secs : 10) + '" /></div>' +
+              '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="5" max="600" required value="' + esc(editing ? d.keepalive_interval_secs : 30) + '" /></div>' +
+              '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? d.keepalive_max_missed : 3) + '" /></div>' +
+            '</div>' +
+            '<div class="check-grid section-gap">' +
+              '<label class="check-row"><input type="checkbox" name="keepalive_enabled"' + ((editing ? d.keepalive_enabled : true) ? ' checked' : '') + ' /><span><b>启用保活与自动重连</b><span>失败达阈值后按指数退避重连</span></span></label>' +
+              '<label class="check-row"><input type="checkbox" name="enabled"' + ((editing ? d.enabled : true) ? ' checked' : '') + ' /><span><b>启用该数据源</b><span>停用后不建立连接，MCP 调用也会被拒绝</span></span></label>' +
+            '</div>' +
+          '</div>' +
+        '</details>' +
         '<div id="ds-test-result" data-morph-skip></div>' +
         '<div class="form-error hidden"></div>' +
       '</div></form>';
     openModal({
       title: editing ? '编辑数据源' : '新增数据源',
-      subtitle: editing ? (d.environment_name + ' / ' + d.name + ' · 保存后按新配置重置连接') : '保存后凭据加密入库；开启保活时立即在后台建立连接',
+      subtitle: editing ? (d.environment_name + ' / ' + d.name + ' · 仅连接信息变化时重置连接') : '保存后凭据加密入库；开启保活时立即在后台建立连接',
       size: 'modal-lg',
       noAutoFocus: true,
       body: body,
@@ -1525,7 +1562,7 @@
     clearFormError(form);
     const got = collectDataSourcePayload(form);
     const err = validateDataSourcePayload(got.payload);
-    if (err) { showFormError(form, err); return; }
+    if (err) { showFormError(form, err); revealAdvancedForError(form, err); return; }
     const btn = document.querySelector('button[form="datasource-form"]');
     setBtnLoading(btn, true, '保存中…');
     try {
@@ -1542,6 +1579,7 @@
       if (e && e.status === 401) return;
       setBtnLoading(btn, false);
       showFormError(form, e.message || '保存失败');
+      revealAdvancedForError(form, e.message || '');
       const el = form.querySelector('.form-error');
       if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
@@ -1549,6 +1587,7 @@
 
   async function datasourceAction(id, action, btn) {
     const ds = (state.datasources || []).find(function (d) { return d.id === id; });
+    state.actionBusy = (state.actionBusy || 0) + 1;
     iconLoading(btn, true);
     try {
       if (action === 'test') {
@@ -1569,6 +1608,7 @@
       toast(e.message || '操作失败', 'error');
     } finally {
       iconLoading(btn, false);
+      state.actionBusy = Math.max(0, (state.actionBusy || 0) - 1);
     }
     if ((state.route === 'datasources' || state.route === 'overview') && !state.modalOpen) {
       await refreshRoute(true);
@@ -1951,7 +1991,13 @@
     if (f.q && f.q.trim()) p.set('q', f.q.trim());
     ['category', 'status', 'level', 'environment_id'].forEach(function (k) { if (f[k]) p.set(k, f[k]); });
     const sinceMap = { '1h': 3600000, '24h': 86400000, '7d': 7 * 86400000, '30d': 30 * 86400000 };
-    if (f.since && f.since !== 'all' && sinceMap[f.since]) p.set('since', new Date(Date.now() - sinceMap[f.since]).toISOString());
+    if (f.since === 'today') {
+      const dayStart = new Date();
+      dayStart.setHours(0, 0, 0, 0);
+      p.set('since', dayStart.toISOString());
+    } else if (f.since && f.since !== 'all' && sinceMap[f.since]) {
+      p.set('since', new Date(Date.now() - sinceMap[f.since]).toISOString());
+    }
     if (includePaging) { p.set('limit', String(state.audit.limit)); p.set('offset', String(state.audit.offset)); }
     return p;
   }
@@ -1980,7 +2026,7 @@
   const AUDIT_CATEGORIES = { '': '全部类型', ssh: 'SSH', db: '数据库', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
   const AUDIT_STATUSES = { '': '全部状态', success: '成功', error: '失败', denied: '已拒绝', pending: '待处理' };
   const AUDIT_LEVELS = { '': '全部级别', info: '信息', warn: '警告', error: '错误' };
-  const AUDIT_SINCE = { all: '全部时间', '1h': '最近 1 小时', '24h': '最近 24 小时', '7d': '最近 7 天', '30d': '最近 30 天' };
+  const AUDIT_SINCE = { all: '全部时间', today: '今天', '1h': '最近 1 小时', '24h': '最近 24 小时', '7d': '最近 7 天', '30d': '最近 30 天' };
 
   function renderAudit() {
     const f = state.auditFilters;
@@ -2739,29 +2785,34 @@
             '</div>' +
           '</div>' +
         '</div></div>' +
-        '<div><div class="form-section-title">主机密钥校验</div><div class="form-grid">' +
-          '<div class="field"><label>校验策略</label><select class="input" name="host_key_policy" id="h-policy">' +
-            '<option value="accept_new"' + (policy === 'accept_new' ? ' selected' : '') + '>accept_new — 首次信任并固定（推荐）</option>' +
-            '<option value="strict"' + (policy === 'strict' ? ' selected' : '') + '>strict — 必须匹配指定指纹</option>' +
-            '<option value="insecure"' + (policy === 'insecure' ? ' selected' : '') + '>insecure — 不校验（仅测试）</option>' +
-          '</select></div>' +
-          '<div class="field"><label>主机密钥指纹（SHA256）</label><input class="input mono" name="host_key_fingerprint" id="h-fingerprint" value="' + esc(editing ? (h.host_key_fingerprint || '') : '') + '" placeholder="SHA256:..." /><div class="hint" id="h-policy-hint"></div></div>' +
-        '</div></div>' +
-        '<div><div class="form-section-title">连接池与保活</div><div class="form-grid">' +
-          '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="1" max="3600" required value="' + esc(editing ? h.keepalive_interval_secs : 30) + '" /></div>' +
-          '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? h.keepalive_max_missed : 3) + '" /></div>' +
-          '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? h.connect_timeout_secs : 10) + '" /></div>' +
-          '<div class="field"><label>最大并发会话数</label><input class="input" type="number" name="max_sessions" min="1" max="32" required value="' + esc(editing ? h.max_sessions : 4) + '" /></div>' +
-        '</div>' +
-        '<div class="check-grid section-gap">' +
-          '<label class="check-row"><input type="checkbox" name="auto_connect"' + (autoConnect ? ' checked' : '') + ' /><span><b>自动连接并保活</b><span>启动 / 保存后立即连接，断线自动重连</span></span></label>' +
-          '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>启用该主机</b><span>停用后不建立连接，ssh_exec 也会拒绝执行</span></span></label>' +
-        '</div></div>' +
+        '<details class="form-advanced">' +
+          '<summary><span class="form-advanced-title">高级设置</span><span class="form-advanced-sub">主机密钥校验 · 连接池与保活 · 启用开关</span><span class="form-advanced-chev">' + icon('chevron', 16) + '</span></summary>' +
+          '<div class="form-advanced-body">' +
+            '<div class="form-section-title">主机密钥校验</div><div class="form-grid">' +
+              '<div class="field"><label>校验策略</label><select class="input" name="host_key_policy" id="h-policy">' +
+                '<option value="accept_new"' + (policy === 'accept_new' ? ' selected' : '') + '>accept_new — 首次信任并固定（推荐）</option>' +
+                '<option value="strict"' + (policy === 'strict' ? ' selected' : '') + '>strict — 必须匹配指定指纹</option>' +
+                '<option value="insecure"' + (policy === 'insecure' ? ' selected' : '') + '>insecure — 不校验（仅测试）</option>' +
+              '</select></div>' +
+              '<div class="field"><label>主机密钥指纹（SHA256）</label><input class="input mono" name="host_key_fingerprint" id="h-fingerprint" value="' + esc(editing ? (h.host_key_fingerprint || '') : '') + '" placeholder="SHA256:..." /><div class="hint" id="h-policy-hint"></div></div>' +
+            '</div>' +
+            '<div class="form-section-title">连接池与保活</div><div class="form-grid">' +
+              '<div class="field"><label>保活间隔（秒）</label><input class="input" type="number" name="keepalive_interval_secs" min="1" max="3600" required value="' + esc(editing ? h.keepalive_interval_secs : 30) + '" /></div>' +
+              '<div class="field"><label>保活最大连续失败次数</label><input class="input" type="number" name="keepalive_max_missed" min="1" max="10" required value="' + esc(editing ? h.keepalive_max_missed : 3) + '" /></div>' +
+              '<div class="field"><label>连接超时（秒）</label><input class="input" type="number" name="connect_timeout_secs" min="1" max="60" required value="' + esc(editing ? h.connect_timeout_secs : 10) + '" /></div>' +
+              '<div class="field"><label>最大并发会话数</label><input class="input" type="number" name="max_sessions" min="1" max="32" required value="' + esc(editing ? h.max_sessions : 4) + '" /></div>' +
+            '</div>' +
+            '<div class="check-grid section-gap">' +
+              '<label class="check-row"><input type="checkbox" name="auto_connect"' + (autoConnect ? ' checked' : '') + ' /><span><b>自动连接并保活</b><span>启动 / 保存后立即连接，断线自动重连</span></span></label>' +
+              '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>启用该主机</b><span>停用后不建立连接，ssh_exec 也会拒绝执行</span></span></label>' +
+            '</div>' +
+          '</div>' +
+        '</details>' +
         '<div class="form-error hidden"></div>' +
       '</div></form>';
     openModal({
       title: editing ? '编辑主机' : '新增主机',
-      subtitle: editing ? (h.environment_name + ' / ' + h.name + ' · 保存后重置该主机的连接池') : '保存后凭据加密入库；开启自动连接时立即在后台建立保活连接',
+      subtitle: editing ? (h.environment_name + ' / ' + h.name + ' · 仅连接信息变化时重置连接池') : '保存后凭据加密入库；开启自动连接时立即在后台建立保活连接',
       size: 'modal-lg',
       noAutoFocus: true,
       body: body,
@@ -3167,12 +3218,13 @@
 
   async function hostAction(id, action, btn) {
     const host = (state.hosts || []).find(function (h) { return h.id === id; });
+    state.actionBusy = (state.actionBusy || 0) + 1;
     iconLoading(btn, true);
     try {
       if (action === 'test') {
         const res = await api('/hosts/' + encodeURIComponent(id) + '/test', { method: 'POST' });
         const r = res.result || {};
-        toast('连接测试成功：' + (r.latency_ms !== undefined ? r.latency_ms + ' ms · ' : '') + (r.fingerprint || '已通过认证'), 'success');
+        toast('主机连接正常：' + (r.message || '测试命令执行成功') + (r.latency_ms !== undefined ? ' · ' + r.latency_ms + ' ms' : ''), 'success');
       } else {
         const res = await api('/hosts/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
         const h = res.host || {};
@@ -3185,6 +3237,7 @@
       toast(err.message || '操作失败', 'error');
     } finally {
       iconLoading(btn, false);
+      state.actionBusy = Math.max(0, (state.actionBusy || 0) - 1);
     }
     if (state.route === 'hosts' || state.route === 'overview') {
       if (!state.modalOpen) await refreshRoute(true);
@@ -3346,6 +3399,7 @@
       if (err && err.status === 401) return;
       setBtnLoading(btn, false);
       showFormError(form, err.message || '保存失败');
+      revealAdvancedForError(form, err.message || '');
       const el = form.querySelector('.form-error');
       if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
@@ -3610,6 +3664,7 @@
       return;
     }
     await pollPendingCount();
+    if (state.actionBusy > 0) return;
     if ((state.route === 'overview' || state.route === 'hosts' || state.route === 'datasources') && !state.modalOpen && !isTyping()) {
       await refreshRoute(true);
     }
@@ -3649,6 +3704,15 @@
       else location.hash = '#/approvals';
       return;
     }
+    if (action === 'goto-audit') {
+      closeModal();
+      state.auditFilters = { q: '', category: '', status: '', level: '', environment_id: '', since: 'today' };
+      state.audit.offset = 0;
+      state.audit.loaded = false;
+      if (state.route === 'audit') await refreshRoute(false);
+      else location.hash = '#/audit';
+      return;
+    }
     if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
     if (action === 'confirm-token-rotate') { e.preventDefault(); await confirmTokenRotate(el, el.dataset.id); return; }
     if (action === 'ds-test-draft') { e.preventDefault(); await dsTestDraft(el); return; }
@@ -3661,7 +3725,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
+        state.overview = null; state.overviewEnv = ''; state.actionBusy = 0; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
         renderLogin();
         break;
       }
@@ -3686,6 +3750,26 @@
       case 'ds-disconnect': await datasourceAction(id, 'disconnect', el); break;
       case 'ds-reconnect': await datasourceAction(id, 'reconnect', el); break;
       case 'ds-clear-filters': state.datasourceFilters = { q: '', env: '', type: '', state: 'all' }; state.dsMoreOpen = false; state.dsPage = 0; renderPage(); break;
+      case 'overview-env': state.overviewEnv = el.dataset.env || ''; renderPage(); break;
+      case 'overview-open-host': {
+        let found = null;
+        ((state.overview && state.overview.environments) || []).forEach(function (env) {
+          (env.hosts || []).forEach(function (h) { if (h.id === id) found = h; });
+        });
+        if (!found) break;
+        state.hostFilters = { q: found.name, env: found.environment_id, status: 'all' };
+        state.hostPage = 0;
+        location.hash = '#/hosts';
+        break;
+      }
+      case 'overview-open-ds': {
+        const ds = ((state.overview && state.overview.datasources) || []).find(function (d) { return d.id === id; });
+        if (!ds) break;
+        state.datasourceFilters = { q: ds.name, env: ds.environment_id, type: '', state: 'all' };
+        state.dsPage = 0;
+        location.hash = '#/datasources';
+        break;
+      }
       case 'toggle-policy': state.policyCollapsed = !state.policyCollapsed; renderPage(); break;
       case 'mcp-tab': state.mcpTab = el.dataset.tab === 'tokens' ? 'tokens' : el.dataset.tab === 'lan' ? 'lan' : 'connect'; renderPage(); break;
       case 'lan-edit': openLanAccessModal(); break;

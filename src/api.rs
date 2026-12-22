@@ -383,17 +383,6 @@ pub async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiRes
     let execs_today = state.db().count_execs_since(&midnight_iso).unwrap_or(0);
     let events_today = state.db().count_audit_since(&midnight_iso).unwrap_or(0);
     let pending_approvals = state.db().pending_approval_count();
-    let pending_items = list_approvals(&state, Some("pending"), 3, 0)
-        .map(|p| p.items)
-        .unwrap_or_default();
-    let recent = state
-        .db()
-        .query_audit(&AuditFilter {
-            limit: Some(8),
-            ..Default::default()
-        })
-        .map(|p| p.items)
-        .unwrap_or_default();
 
     Ok(Json(json!({
         "stats": {
@@ -415,8 +404,7 @@ pub async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiRes
             "pending_approvals": pending_approvals,
         },
         "environments": envs_with_hosts,
-        "pending_approval_items": pending_items,
-        "recent_audits": recent,
+        "datasources": datasources,
     })))
 }
 
