@@ -23,6 +23,10 @@ pub const SETTING_AUDIT_RETENTION_DAYS: &str = "audit_retention_days";
 pub const SETTING_APPROVAL_TIMEOUT_SECS: &str = "approval_timeout_secs";
 pub const SETTING_DISABLED_BUILTIN_RULES: &str = "disabled_builtin_rules";
 pub const SETTING_DISABLED_SQL_RULES: &str = "disabled_sql_rules";
+pub const SETTING_LAN_ACCESS_ENABLED: &str = "lan_access_enabled";
+pub const SETTING_LAN_IP_MODE: &str = "lan_ip_mode";
+pub const SETTING_LAN_WHITELIST: &str = "lan_whitelist";
+pub const SETTING_LAN_BLACKLIST: &str = "lan_blacklist";
 
 pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
@@ -455,6 +459,41 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
             .flatten()
             .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
             .unwrap_or_default()
+    }
+
+    pub fn lan_access_enabled(&self) -> bool {
+        matches!(
+            self.get_setting(SETTING_LAN_ACCESS_ENABLED)
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("true") | Some("1")
+        )
+    }
+
+    /// Raw stored LAN IP policy mode (`all` / `whitelist` / `blacklist`).
+    pub fn lan_ip_mode_raw(&self) -> String {
+        self.get_setting(SETTING_LAN_IP_MODE)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "all".to_string())
+    }
+
+    fn setting_string_list(&self, key: &str) -> Vec<String> {
+        self.get_setting(key)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn lan_whitelist(&self) -> Vec<String> {
+        self.setting_string_list(SETTING_LAN_WHITELIST)
+    }
+
+    pub fn lan_blacklist(&self) -> Vec<String> {
+        self.setting_string_list(SETTING_LAN_BLACKLIST)
     }
 
     // ------------------------------------------------------------------

@@ -134,6 +134,18 @@ pub struct AppInner {
     pub started_at: DateTime<Utc>,
     login_failures: Mutex<HashMap<String, (u32, DateTime<Utc>)>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Optional secondary listener exposing only MCP endpoints to the LAN when
+    /// the primary `--bind` address is loopback-only.
+    pub lan_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    pub lan_status: Mutex<LanListenerStatus>,
+}
+
+/// Runtime state of the LAN MCP listener (secondary listener or main bind).
+#[derive(Debug, Clone, Default)]
+pub struct LanListenerStatus {
+    pub active: bool,
+    pub bind: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -178,6 +190,10 @@ impl AppState {
 
     pub fn runtime(&self) -> &RuntimeConfig {
         &self.inner.runtime
+    }
+
+    pub fn lan_listener_status(&self) -> LanListenerStatus {
+        self.inner.lan_status.lock().clone()
     }
 
     pub fn crypto(&self) -> &Crypto {
@@ -587,6 +603,9 @@ impl AppState {
         for task in tasks {
             task.abort();
         }
+        if let Some(task) = self.inner.lan_task.lock().await.take() {
+            task.abort();
+        }
         self.manager().shutdown().await;
         self.db_sources().shutdown().await;
     }
@@ -697,6 +716,8 @@ impl Gateway {
             started_at: Utc::now(),
             login_failures: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            lan_task: tokio::sync::Mutex::new(None),
+            lan_status: Mutex::new(LanListenerStatus::default()),
         };
         let state = AppState {
             inner: Arc::new(inner),

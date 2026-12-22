@@ -4,6 +4,7 @@
 //! notifications (accepted with 202). Tool calls are audited; dangerous
 //! commands are routed through policy evaluation and the approval workflow.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -25,6 +26,7 @@ use crate::models::{
     ExecOutcome, ExecRequest, HostView, RuleAction, RuleMatch, MAX_OUTPUT_BYTES_LIMIT,
     MIN_OUTPUT_BYTES_LIMIT, SCOPE_DB_READ, SCOPE_DB_WRITE, SCOPE_SSH,
 };
+use crate::netaccess::{self, IpDenyReason, LanIpMode};
 use crate::policy;
 use crate::sqlguard;
 use crate::ssh::SshErrorKind;
@@ -2489,6 +2491,77 @@ fn audit_mcp_forbidden(
     let _ = state.db().insert_audit(&ev);
 }
 
+fn mcp_ip_blocked_response(
+    state: &AppState,
+    source_ip: Option<&str>,
+    endpoint: McpEndpoint,
+    reason: IpDenyReason,
+) -> Response {
+    let ip = source_ip.unwrap_or("").to_string();
+    let ev = AuditEvent::new("security", "mcp.ip_blocked", "anonymous")
+        .level("warn")
+        .status("denied")
+        .source_ip(Some(ip.clone()))
+        .detail(json!({
+            "path": endpoint.label(),
+            "ip": ip,
+            "reason": reason.as_str(),
+        }));
+    let _ = state.db().insert_audit(&ev);
+    json_response(
+        StatusCode::FORBIDDEN,
+        HeaderMap::new(),
+        &rpc_error_body(
+            Value::Null,
+            -32003,
+            format!(
+                "Forbidden: {}（来源 {}，端点 {}）",
+                reason.message(),
+                ip,
+                endpoint.label()
+            ),
+        ),
+    )
+}
+
+/// Enforce the LAN access capability and IP allow/deny lists for MCP requests
+/// arriving from non-loopback peers. Loopback (and test/embedded calls without
+/// peer information) always pass.
+fn mcp_lan_gate(
+    state: &AppState,
+    source_ip: Option<&str>,
+    endpoint: McpEndpoint,
+) -> Option<Response> {
+    let raw = source_ip?;
+    let Ok(parsed) = raw.trim().parse::<IpAddr>() else {
+        return Some(mcp_ip_blocked_response(
+            state,
+            source_ip,
+            endpoint,
+            IpDenyReason::InvalidIp,
+        ));
+    };
+    let ip = netaccess::canonical_ip(parsed);
+    if ip.is_loopback() {
+        return None;
+    }
+    if !state.db().lan_access_enabled() {
+        return Some(mcp_ip_blocked_response(
+            state,
+            source_ip,
+            endpoint,
+            IpDenyReason::LanDisabled,
+        ));
+    }
+    let mode = LanIpMode::from_setting(Some(&state.db().lan_ip_mode_raw()));
+    let whitelist = state.db().lan_whitelist();
+    let blacklist = state.db().lan_blacklist();
+    if let Err(reason) = netaccess::check_ip_policy(mode, &whitelist, &blacklist, ip) {
+        return Some(mcp_ip_blocked_response(state, source_ip, endpoint, reason));
+    }
+    None
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
@@ -2582,6 +2655,9 @@ async fn mcp_post_endpoint(
     endpoint: McpEndpoint,
 ) -> Response {
     let source_ip = client_ip.0;
+    if let Some(resp) = mcp_lan_gate(&state, source_ip.as_deref(), endpoint) {
+        return resp;
+    }
 
     let Some(token) = bearer_token(&headers) else {
         return unauthorized_response(&state, source_ip.as_deref(), endpoint.label(), "missing bearer token");
@@ -2690,6 +2766,9 @@ fn require_bearer(
     source_ip: Option<&str>,
     endpoint: McpEndpoint,
 ) -> Result<McpAuth, Response> {
+    if let Some(resp) = mcp_lan_gate(state, source_ip, endpoint) {
+        return Err(resp);
+    }
     let Some(token) = bearer_token(headers) else {
         return Err(unauthorized_response(state, source_ip, endpoint.label(), "missing bearer token"));
     };

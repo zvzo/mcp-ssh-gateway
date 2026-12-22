@@ -251,6 +251,22 @@ impl HostConnection {
     }
 }
 
+/// Returns true when `new` changes anything that affects how the SSH
+/// connection is established or authenticated. Display-only / runtime-tuning
+/// fields (name, description, limits, keepalive, timeouts, auto_connect,
+/// enabled) are handled separately and do not require reconnecting.
+pub fn host_connection_changed(old: &HostRow, new: &HostRow) -> bool {
+    old.host != new.host
+        || old.port != new.port
+        || old.username != new.username
+        || old.auth_type != new.auth_type
+        || old.password_enc != new.password_enc
+        || old.private_key_enc != new.private_key_enc
+        || old.passphrase_enc != new.passphrase_enc
+        || old.host_key_policy != new.host_key_policy
+        || old.host_key_fingerprint != new.host_key_fingerprint
+}
+
 pub struct SshManager {
     db: Db,
     crypto: Crypto,
@@ -370,10 +386,37 @@ impl SshManager {
         }
     }
 
-    /// Apply updated host configuration, drop the old connection and let the
-    /// supervisor reconnect using the new settings.
-    pub async fn on_host_updated(self: &Arc<Self>, host: &HostRow, actor: &str) {
+    /// Apply updated host configuration. When any connection-relevant field
+    /// changed the old connection is dropped and the supervisor reconnects with
+    /// the new settings; otherwise the live connection is preserved untouched.
+    /// Returns whether the connection pool was reset.
+    pub async fn on_host_updated(
+        self: &Arc<Self>,
+        previous: &HostRow,
+        host: &HostRow,
+        actor: &str,
+    ) -> bool {
         let conn = self.entry(&host.id, host.max_sessions);
+        let connection_changed = host_connection_changed(previous, host);
+        let lifecycle_changed = previous.enabled != host.enabled;
+        let auto_connect_activated = !previous.auto_connect && host.auto_connect && host.enabled;
+
+        if !connection_changed && !lifecycle_changed && !auto_connect_activated {
+            // Only metadata / limits / keepalive settings changed: keep the
+            // live SSH connection and its supervisor state intact.
+            *conn.semaphore.write() = Arc::new(Semaphore::new(host.max_sessions.max(1) as usize));
+            tracing::info!(
+                actor,
+                host = %host.target_label(),
+                "host metadata updated; existing connection kept"
+            );
+            // Wake the supervisor so a changed keepalive interval applies promptly.
+            if conn.live_handle().is_some() {
+                conn.notify.notify_one();
+            }
+            return false;
+        }
+
         conn.generation.fetch_add(1, Ordering::SeqCst);
         let was_desired = conn.desired.load(Ordering::SeqCst);
         let old_handle = { conn.handle.write().take() };
@@ -406,12 +449,13 @@ impl SshManager {
             actor,
             host = %host.target_label(),
             should_connect,
-            "host configuration updated; connection pool reset"
+            "host connection settings updated; connection pool reset"
         );
         conn.notify.notify_one();
         if should_connect {
             self.ensure_supervisor(&conn).await;
         }
+        true
     }
 
     /// Remove a host from the pool and stop its supervisor.
@@ -1469,4 +1513,72 @@ async fn run_channel(
         stdout_truncated,
         stderr_truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_host() -> HostRow {
+        HostRow {
+            id: "h1".into(),
+            environment_id: "e1".into(),
+            environment_name: "dev".into(),
+            name: "web-1".into(),
+            host: "10.0.0.8".into(),
+            port: 22,
+            username: "deploy".into(),
+            auth_type: "password".into(),
+            password_enc: Some("enc-pw".into()),
+            private_key_enc: None,
+            passphrase_enc: None,
+            host_key_policy: "accept_new".into(),
+            host_key_fingerprint: Some("SHA256:abc".into()),
+            keepalive_interval_secs: 15,
+            keepalive_max_missed: 3,
+            connect_timeout_secs: 10,
+            max_sessions: 4,
+            auto_connect: true,
+            enabled: true,
+            description: Some("primary".into()),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn metadata_changes_do_not_require_reconnect() {
+        let old = sample_host();
+        let mut new = old.clone();
+        new.name = "web-renamed".into();
+        new.description = Some("updated".into());
+        new.max_sessions = 8;
+        new.keepalive_interval_secs = 30;
+        new.keepalive_max_missed = 5;
+        new.connect_timeout_secs = 20;
+        new.auto_connect = false;
+        new.enabled = false;
+        new.updated_at = "2026-01-02T00:00:00.000Z".into();
+        assert!(!host_connection_changed(&old, &new));
+    }
+
+    #[test]
+    fn connection_field_changes_require_reconnect() {
+        let old = sample_host();
+        for mutate in [
+            (|h: &mut HostRow| h.host = "10.0.0.9".into()) as fn(&mut HostRow),
+            |h: &mut HostRow| h.port = 2222,
+            |h: &mut HostRow| h.username = "root".into(),
+            |h: &mut HostRow| h.auth_type = "private_key".into(),
+            |h: &mut HostRow| h.password_enc = Some("enc-new".into()),
+            |h: &mut HostRow| h.private_key_enc = Some("enc-key".into()),
+            |h: &mut HostRow| h.passphrase_enc = Some("enc-pp".into()),
+            |h: &mut HostRow| h.host_key_policy = "strict".into(),
+            |h: &mut HostRow| h.host_key_fingerprint = None,
+        ] {
+            let mut new = old.clone();
+            mutate(&mut new);
+            assert!(host_connection_changed(&old, &new));
+        }
+    }
 }

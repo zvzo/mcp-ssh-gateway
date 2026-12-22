@@ -484,6 +484,21 @@ impl SourceConn {
     }
 }
 
+/// Returns true when `new` changes anything that affects how the database
+/// connection is established, authenticated or bound. Hot-reloadable settings
+/// (mode, limits, masks, allowed databases, keepalive tuning, description)
+/// are applied on the next query / supervisor loop without reconnecting.
+pub fn source_connection_changed(old: &DataSourceRow, new: &DataSourceRow) -> bool {
+    old.db_type != new.db_type
+        || old.host != new.host
+        || old.port != new.port
+        || old.database_name != new.database_name
+        || old.username != new.username
+        || old.password_enc != new.password_enc
+        || old.sqlite_path != new.sqlite_path
+        || old.extra_options != new.extra_options
+}
+
 pub struct DbSourceManager {
     db: Db,
     crypto: Crypto,
@@ -610,8 +625,33 @@ impl DbSourceManager {
         }
     }
 
-    pub async fn on_source_updated(self: &Arc<Self>, row: &DataSourceRow, actor: &str) {
+    /// Apply an updated datasource configuration. When connection-relevant
+    /// fields (or the enabled / keepalive lifecycle flags) changed, the
+    /// existing connection is reset and re-established; otherwise the live
+    /// connection / probe is kept untouched. Returns whether the pool was reset.
+    pub async fn on_source_updated(
+        self: &Arc<Self>,
+        previous: &DataSourceRow,
+        row: &DataSourceRow,
+        actor: &str,
+    ) -> bool {
         let conn = self.entry(&row.id);
+        let connection_changed = source_connection_changed(previous, row);
+        let lifecycle_changed =
+            previous.enabled != row.enabled || previous.keepalive_enabled != row.keepalive_enabled;
+        if !connection_changed && !lifecycle_changed {
+            tracing::info!(
+                actor,
+                datasource = %row.name,
+                "datasource metadata updated; existing connection kept"
+            );
+            // Wake the supervisor so updated keepalive / timeout settings are
+            // picked up on the next loop without resetting the probe.
+            if conn.desired.load(Ordering::SeqCst) {
+                conn.notify.notify_one();
+            }
+            return false;
+        }
         let should_connect = row.enabled && row.keepalive_enabled;
         conn.dirty.store(true, Ordering::SeqCst);
         conn.manual_pending.store(false, Ordering::SeqCst);
@@ -635,12 +675,13 @@ impl DbSourceManager {
             actor,
             datasource = %row.name,
             should_connect,
-            "datasource configuration updated; connection pool reset"
+            "datasource connection settings updated; connection pool reset"
         );
         conn.notify.notify_one();
         if should_connect {
             self.ensure_supervisor(&conn).await;
         }
+        true
     }
 
     pub async fn on_source_deleted(&self, source_id: &str) {
@@ -2683,6 +2724,75 @@ mod tests {
             .unwrap();
         assert!(page.items.iter().any(|l| l.action == "connect" && l.datasource_name.as_deref() == Some("local-sqlite")));
         assert!(page.items.iter().any(|l| l.action == "disconnect"));
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn connection_fingerprint_ignores_metadata_fields() {
+        let old = sqlite_row("ds-x", "env-x", "/tmp/a.sqlite");
+        let mut new = old.clone();
+        new.name = "renamed".into();
+        new.mode = DbAccessMode::Readwrite.as_str().into();
+        new.max_rows = 500;
+        new.timeout_seconds = 30;
+        new.connect_timeout_secs = 15;
+        new.keepalive_interval_secs = 20;
+        new.keepalive_max_missed = 5;
+        new.allowed_databases = vec!["app".into()];
+        new.masked_columns = vec!["users.phone".into()];
+        new.description = Some("updated".into());
+        new.updated_at = "2026-01-02T00:00:00.000Z".into();
+        assert!(!source_connection_changed(&old, &new));
+
+        for mutate in [
+            (|r: &mut DataSourceRow| r.db_type = "postgres".into()) as fn(&mut DataSourceRow),
+            |r: &mut DataSourceRow| r.host = "10.0.0.5".into(),
+            |r: &mut DataSourceRow| r.port = 5432,
+            |r: &mut DataSourceRow| r.database_name = "app".into(),
+            |r: &mut DataSourceRow| r.username = "svc".into(),
+            |r: &mut DataSourceRow| r.password_enc = Some("enc-new".into()),
+            |r: &mut DataSourceRow| r.sqlite_path = "/tmp/b.sqlite".into(),
+            |r: &mut DataSourceRow| r.extra_options = "{\"sslmode\":\"require\"}".into(),
+        ] {
+            let mut changed = new.clone();
+            mutate(&mut changed);
+            assert!(source_connection_changed(&new, &changed));
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_update_keeps_existing_connection() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("gateway");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+        let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+        let env = db.create_environment("dev", None).unwrap();
+        let row = sqlite_row("ds-keep", &env.id, &make_file(&dir));
+        db.insert_datasource(&row).unwrap();
+        let manager = DbSourceManager::new(db.clone(), crypto, data_dir.clone());
+        manager.on_source_created(&row).await;
+        let before = wait_state(&manager, &row, "online").await;
+        assert_eq!(before.state, "online");
+        assert!(before.connected_at.is_some());
+
+        // Non-connection fields: keep the live connection untouched.
+        let mut meta = row.clone();
+        meta.name = "renamed".into();
+        meta.max_rows = 500;
+        meta.mode = DbAccessMode::Readwrite.as_str().into();
+        meta.description = Some("basic info only".into());
+        db.update_datasource(&meta).unwrap();
+        assert!(!manager.on_source_updated(&row, &meta, "admin").await);
+        let after = manager.runtime(&meta);
+        assert_eq!(after.state, "online");
+        assert_eq!(after.connected_at, before.connected_at);
+
+        // Connection field changed: pool is reset/reconnected.
+        let mut changed = meta.clone();
+        changed.sqlite_path = dir.path().join("another.sqlite").to_string_lossy().to_string();
+        db.update_datasource(&changed).unwrap();
+        assert!(manager.on_source_updated(&meta, &changed, "admin").await);
         manager.shutdown().await;
     }
 

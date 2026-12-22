@@ -196,12 +196,11 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     })?;
     let local_addr: SocketAddr = listener.local_addr()?;
 
-    // Keep the advertised base URL in sync with the actually bound port (e.g. --bind 127.0.0.1:0).
+    // Keep the advertised base URL in sync with the actually bound address
+    // (e.g. --bind 127.0.0.1:0) and remember the real port for LAN access.
     let display_runtime = {
         let mut rt = runtime.clone();
-        if rt.public_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            rt.bind = local_addr.to_string();
-        }
+        rt.bind = local_addr.to_string();
         rt
     };
 
@@ -213,6 +212,19 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     .await?;
 
     print_banner(&gateway.report, &display_runtime);
+
+    if gateway.state.db().lan_access_enabled() {
+        match server::reconcile_lan_listener(&gateway.state).await {
+            Ok(st) if st.active => {
+                tracing::info!(
+                    "LAN MCP access enabled on {} (MCP endpoints only)",
+                    st.bind.unwrap_or_else(|| "0.0.0.0".into())
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("LAN MCP listener failed to start: {e}"),
+        }
+    }
 
     if !display_runtime.ui_enabled {
         tracing::info!("admin UI is disabled (--no-ui)");

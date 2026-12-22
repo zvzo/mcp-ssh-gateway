@@ -9,6 +9,7 @@ pub mod sqlguard;
 pub mod gateway;
 pub mod mcp;
 pub mod models;
+pub mod netaccess;
 pub mod policy;
 pub mod server;
 pub mod ssh;

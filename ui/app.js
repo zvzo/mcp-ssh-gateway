@@ -145,7 +145,7 @@
     'datasource.created': '新增数据源', 'datasource.updated': '更新数据源', 'datasource.deleted': '删除数据源',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
-    'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+    'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'mcp.ip_blocked': '拦截局域网 MCP 访问', 'lan.updated': '更新局域网访问设置', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
   };
 
   const TOKEN_STATUS = {
@@ -198,6 +198,7 @@
     dsMoreOpen: false,
     policyCollapsed: true,
     mcpTab: 'connect',
+    lanAccess: null,
     ruleTab: 'builtin',
     ruleTestKind: 'command',
     rulePage: { builtin: 0, sql: 0, custom: 0 },
@@ -866,10 +867,11 @@
         if (state.route !== route) return;
         state.environments = data.environments || [];
       } else if (route === 'mcp') {
-        const results = await Promise.all([api('/settings'), api('/tokens')]);
+        const results = await Promise.all([api('/settings'), api('/tokens'), api('/lan-access')]);
         if (state.route !== route) return;
         state.settings = results[0];
         state.tokens = results[1];
+        state.lanAccess = results[2];
       } else if (route === 'rules') {
         const data = await api('/rules');
         if (state.route !== route) return;
@@ -1528,8 +1530,8 @@
     setBtnLoading(btn, true, '保存中…');
     try {
       if (got.id) {
-        await api('/datasources/' + encodeURIComponent(got.id), { method: 'PUT', body: got.payload });
-        toast('数据源配置已更新，连接已按新配置重置', 'success');
+        const res = await api('/datasources/' + encodeURIComponent(got.id), { method: 'PUT', body: got.payload });
+        toast((res && res.message) || '数据源配置已更新', 'success');
       } else {
         await api('/datasources', { method: 'POST', body: got.payload });
         toast('数据源已创建' + (got.payload.keepalive_enabled && got.payload.enabled ? '，正在后台建立保活连接' : ''), 'success');
@@ -2182,15 +2184,20 @@
     const tokens = state.tokens || { tokens: [], editable: false, token_mode: 'stored', max_tokens: 50 };
     const items = tokens.tokens || [];
     const enabledCount = items.filter(function (t) { return t.status === 'active'; }).length;
-    const tab = state.mcpTab === 'tokens' ? 'tokens' : 'connect';
+    const tab = state.mcpTab === 'tokens' ? 'tokens' : state.mcpTab === 'lan' ? 'lan' : 'connect';
     const head = pageHead('MCP 接入', '客户端使用 Authorization: Bearer <令牌> 通过 Streamable HTTP 连接；令牌的权限范围决定可见工具。',
       '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
     const tabs = '<div class="tabs">' +
       '<button class="tab' + (tab === 'connect' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="connect">' + icon('plug', 14) + ' 接入信息</button>' +
       '<button class="tab' + (tab === 'tokens' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="tokens">' + icon('key', 14) + ' 令牌管理<span class="tab-count token-count">' + items.length + '</span></button>' +
+      '<button class="tab' + (tab === 'lan' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="lan">' + icon('server', 14) + ' 局域网访问' +
+        (state.lanAccess && state.lanAccess.enabled ? '<span class="tab-count">' + (state.lanAccess.listener && state.lanAccess.listener.active ? '已开启' : '已启用') + '</span>' : '') + '</button>' +
       '</div>';
     if (tab === 'tokens') {
       return head + tabs + renderTokensCard();
+    }
+    if (tab === 'lan') {
+      return head + tabs + renderLanAccessCard();
     }
     const eps = mcpEndpointInfo(s);
     const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + eps.all + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
@@ -2210,6 +2217,79 @@
         '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令 ' + helpTip('用于只支持 stdio 的客户端：桥接进程把 stdin/stdout 上的 JSON-RPC 转发到网关。') + '</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div></div>' +
       '</div></div>';
     return head + tabs + mcpCard;
+  }
+
+  function renderLanAccessCard() {
+    const lan = state.lanAccess;
+    if (!lan) return '<div class="card"><div class="card-body">' + loadingHtml() + '</div></div>';
+    const listener = lan.listener || {};
+    const mode = lan.mode === 'whitelist' || lan.mode === 'blacklist' ? lan.mode : 'all';
+    const enabled = !!lan.enabled;
+    const statusBadge = enabled
+      ? (listener.active
+        ? '<span class="badge success"><span class="dot"></span>监听中 ' + esc(listener.bind || ('0.0.0.0:' + lan.port)) + '</span>'
+        : '<span class="badge warn"><span class="dot"></span>已启用（未监听）</span>')
+      : '<span class="badge neutral">未开启</span>';
+    const listenerNote = listener.error
+      ? '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>监听异常：' + esc(listener.error) + '</span></div>'
+      : '';
+    const modeOptions = [
+      ['all', '允许全部（黑名单除外）'],
+      ['whitelist', '仅允许白名单'],
+      ['blacklist', '仅禁止黑名单']
+    ].map(function (o) {
+      return '<option value="' + o[0] + '"' + (mode === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+    }).join('');
+    const wl = (lan.whitelist || []).join('\n');
+    const bl = (lan.blacklist || []).join('\n');
+    const ruleHelp = '每行一条规则：单个 IP（192.168.1.20）、CIDR（192.168.1.0/24）、通配（192.168.1.*）、区间（192.168.1.10-192.168.1.100）或 IPv6；# 开头为注释。黑名单优先于白名单，本机 127.0.0.1 / ::1 始终放行。';
+    const addresses = lan.addresses || [];
+    const urlRow = function (label, url) {
+      if (!url) return '';
+      return '<div class="copy-row light" style="margin-top:6px"><span class="hint" style="flex:none;min-width:68px">' + esc(label) + '</span><code>' + esc(url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(url) + '" title="复制地址">' + icon('copy', 15) + '</button></div>';
+    };
+    const addrHtml = addresses.length
+      ? addresses.map(function (a) {
+        const urls = a.urls || {};
+        return '<div style="padding:10px 0;border-bottom:1px solid var(--border)">' +
+          '<div style="display:flex;align-items:center;gap:8px;margin-bottom:2px;flex-wrap:wrap">' +
+            '<b class="mono">' + esc(a.ip) + '</b>' +
+            (a.private ? '<span class="badge success">局域网</span>' : '<span class="badge neutral">网卡</span>') +
+            '<span class="hint">' + esc(a.interface || '') + '</span>' +
+          '</div>' +
+          urlRow('统一', urls.all) + urlRow('SSH', urls.ssh) + urlRow('数据库', urls.db) +
+        '</div>';
+      }).join('')
+      : '<div class="form-note">' + icon('info', 15) + '<span>未检测到可用的局域网 IPv4 地址，请确认本机已连接局域网。</span></div>';
+    const lanCard = '<div class="card"><div class="card-head"><div><h2>' + icon('server', 17) + ' 局域网访问 ' + helpTip('开启后除本机回环地址外，局域网内设备也可通过本机 IP 访问 /mcp 端点；所有 MCP 请求仍需携带有效令牌。IP 访问控制只作用于非环回来源。') + '</h2></div><div>' + statusBadge + '</div></div>' +
+      '<div class="card-body form-stack">' +
+        '<form data-form="lan-access-form" id="lan-access-form" autocomplete="off">' +
+          '<label class="check-row"><input type="checkbox" name="enabled"' + (enabled ? ' checked' : '') + ' /><span><b>开启局域网 MCP 访问</b><span>监听 0.0.0.0:' + esc(lan.port) + '（仅暴露 /mcp、/mcp/ssh、/mcp/db 与 /healthz），控制台仍仅通过本机地址访问。</span></span></label>' +
+          listenerNote +
+          '<div class="form-grid" style="margin-top:12px">' +
+            '<div class="field"><label>IP 访问控制模式</label><select class="input" name="mode" id="lan-mode">' + modeOptions + '</select></div>' +
+            '<div class="field"><label>当前监听绑定</label><div class="input-affix" style="min-height:38px;align-items:center"><span class="mono" style="font-size:12px">' + esc(lan.primary_bind || '—') + '</span></div></div>' +
+          '</div>' +
+          '<div class="field lan-whitelist-field' + (mode === 'whitelist' ? '' : ' hidden') + '" style="margin-top:12px"><label>IP 白名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="whitelist" rows="4" spellcheck="false" placeholder="每行一条，例如：&#10;192.168.1.0/24&#10;192.168.1.10-192.168.1.20">' + esc(wl) + '</textarea></div>' +
+          '<div class="field" style="margin-top:12px"><label>IP 黑名单 ' + helpTip(ruleHelp) + '</label><textarea class="input mono" name="blacklist" rows="4" spellcheck="false" placeholder="每行一条被禁止的来源 IP / 网段 / 区间">' + esc(bl) + '</textarea></div>' +
+          '<div class="form-error hidden"></div>' +
+          '<div class="section-gap"><button class="btn btn-primary btn-sm" type="submit">' + icon('check', 14) + ' 保存局域网设置</button></div>' +
+        '</form>' +
+        '<div>' +
+          '<div class="field-label" style="margin-bottom:4px">本机局域网地址 ' + helpTip('将下方地址复制到局域网内客户端的 MCP 配置中，并把 Authorization 替换为有效令牌。若系统防火墙拦截，请放行对应端口。') + '</div>' +
+          '<div>' + addrHtml + '</div>' +
+        '</div>' +
+      '</div></div>';
+    return lanCard;
+  }
+
+  function toggleLanModeFields(root) {
+    if (!root) return;
+    const modeEl = root.querySelector('#lan-mode');
+    const mode = modeEl ? modeEl.value : 'all';
+    root.querySelectorAll('.lan-whitelist-field').forEach(function (el) {
+      el.classList.toggle('hidden', mode !== 'whitelist');
+    });
   }
 
   function renderPolicyCard() {
@@ -3194,8 +3274,8 @@
     setBtnLoading(btn, true, '保存中…');
     try {
       if (id) {
-        await api('/hosts/' + encodeURIComponent(id), { method: 'PUT', body: payload });
-        toast('主机配置已更新，连接池已按新配置重置', 'success');
+        const res = await api('/hosts/' + encodeURIComponent(id), { method: 'PUT', body: payload });
+        toast((res && res.message) || '主机配置已更新', 'success');
       } else {
         await api('/hosts', { method: 'POST', body: payload });
         toast('主机已创建' + (payload.auto_connect && payload.enabled ? '，正在后台建立连接' : ''), 'success');
@@ -3303,6 +3383,37 @@
     };
     state.audit.offset = 0;
     await fetchAuditAndRender();
+  }
+
+  async function handleLanAccessForm(form) {
+    clearFormError(form);
+    const fd = new FormData(form);
+    const mode = String(fd.get('mode') || 'all');
+    const splitLines = function (name) {
+      return String(fd.get(name) || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    };
+    const payload = {
+      enabled: fd.get('enabled') === 'on',
+      mode: mode,
+      whitelist: splitLines('whitelist'),
+      blacklist: splitLines('blacklist'),
+    };
+    if (mode === 'whitelist' && !payload.whitelist.length) {
+      showFormError(form, '白名单模式下至少需要填写一条允许的 IP、网段或范围');
+      return;
+    }
+    const btn = form.querySelector('button[type="submit"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      const res = await api('/lan-access', { method: 'PUT', body: payload });
+      state.lanAccess = res;
+      toast('局域网访问设置已保存', 'success');
+      await refreshRoute(true);
+    } catch (e) {
+      if (e && e.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, e.message || '保存失败');
+    }
   }
 
   async function handleSettingsForm(form) {
@@ -3489,7 +3600,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.mcpTab = 'connect'; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
+        state.overview = null; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
         renderLogin();
         break;
       }
@@ -3515,7 +3626,7 @@
       case 'ds-reconnect': await datasourceAction(id, 'reconnect', el); break;
       case 'ds-clear-filters': state.datasourceFilters = { q: '', env: '', type: '', state: 'all' }; state.dsMoreOpen = false; state.dsPage = 0; renderPage(); break;
       case 'toggle-policy': state.policyCollapsed = !state.policyCollapsed; renderPage(); break;
-      case 'mcp-tab': state.mcpTab = el.dataset.tab === 'tokens' ? 'tokens' : 'connect'; renderPage(); break;
+      case 'mcp-tab': state.mcpTab = el.dataset.tab === 'tokens' ? 'tokens' : el.dataset.tab === 'lan' ? 'lan' : 'connect'; renderPage(); break;
       case 'rule-tab': {
         const tab = el.dataset.tab;
         state.ruleTab = (tab === 'custom' || tab === 'test' || tab === 'sql') ? tab : 'builtin';
@@ -3654,6 +3765,7 @@
     if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
     if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
     if (t.id === 'ds-type') { toggleDsTypeFields(t.closest('form')); return; }
+    if (t.id === 'lan-mode') { toggleLanModeFields(t.closest('form')); return; }
     if (t.id === 'ds-filter-env') { state.datasourceFilters.env = t.value; state.dsPage = 0; renderPage(); return; }
     if (t.id === 'ds-filter-type') { state.datasourceFilters.type = t.value; state.dsPage = 0; renderPage(); return; }
     if (t.id === 'ds-filter-state') { state.datasourceFilters.state = t.value; state.dsPage = 0; renderPage(); return; }
@@ -3707,6 +3819,7 @@
         case 'quick-exec-form': await handleQuickExec(form); break;
         case 'audit-filter-form': await handleAuditFilter(form); break;
         case 'settings-form': await handleSettingsForm(form); break;
+        case 'lan-access-form': await handleLanAccessForm(form); break;
         case 'password-form': await handlePasswordForm(form); break;
         case 'prune-form': await handlePruneForm(form); break;
         case 'token-form': await handleTokenForm(form); break;

@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use crate::audit::{csv_escape, AuditEvent, AuditFilter, AuditLog};
 use crate::db::{
     format_iso, new_id, now_iso, HostRow, SETTING_APPROVAL_TIMEOUT_SECS,
-    SETTING_AUDIT_RETENTION_DAYS,
+    SETTING_AUDIT_RETENTION_DAYS, SETTING_LAN_ACCESS_ENABLED, SETTING_LAN_BLACKLIST,
+    SETTING_LAN_IP_MODE, SETTING_LAN_WHITELIST,
 };
 use crate::dbconn::{DbError, DbErrorKind};
 use crate::gateway::{
@@ -31,6 +32,7 @@ use crate::models::{
     ValidatedDataSourceInput, MAX_DATA_SOURCES, MAX_MCP_TOKENS, MAX_OUTPUT_BYTES_LIMIT,
     MIN_OUTPUT_BYTES_LIMIT,
 };
+use crate::netaccess::{self, LanIpMode};
 use crate::policy;
 use crate::sqlguard;
 use crate::update::{self, UpdateError};
@@ -739,13 +741,23 @@ pub async fn update_datasource(
     let mut changed_secrets: Vec<&str> = Vec::new();
     let password_enc = match v.password.as_deref() {
         Some(pw) => {
-            changed_secrets.push("password");
-            Some(
-                state
-                    .crypto()
-                    .encrypt(pw)
-                    .map_err(|e| ApiError::internal(format!("加密数据源密码失败：{e}")))?,
-            )
+            let unchanged = existing
+                .password_enc
+                .as_ref()
+                .and_then(|enc| state.crypto().decrypt(enc).ok())
+                .map(|old| old == pw)
+                .unwrap_or(false);
+            if unchanged {
+                existing.password_enc.clone()
+            } else {
+                changed_secrets.push("password");
+                Some(
+                    state
+                        .crypto()
+                        .encrypt(pw)
+                        .map_err(|e| ApiError::internal(format!("加密数据源密码失败：{e}")))?,
+                )
+            }
         }
         None => existing.password_enc.clone(),
     };
@@ -762,8 +774,16 @@ pub async fn update_datasource(
         .get_datasource(&row.id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal("更新后读取数据源失败"))?;
-    state.db_sources().on_source_updated(&saved, "admin").await;
+    let connection_pool_reset = state
+        .db_sources()
+        .on_source_updated(&existing, &saved, "admin")
+        .await;
     let view = datasource_view(&state, &saved);
+    let message = if connection_pool_reset {
+        "数据源配置已更新，连接已按新配置重置"
+    } else {
+        "数据源配置已更新，现有连接保持不变"
+    };
     datasource_config_audit(
         &state,
         "datasource.updated",
@@ -781,11 +801,15 @@ pub async fn update_datasource(
             "keepalive_interval_secs": saved.keepalive_interval_secs,
             "enabled": saved.enabled,
             "secrets_updated": changed_secrets,
-            "connection_pool_reset": true,
-            "message": "数据源配置已更新，连接已按新配置重置",
+            "connection_pool_reset": connection_pool_reset,
+            "message": message,
         }),
     );
-    Ok(Json(json!({"datasource": view})))
+    Ok(Json(json!({
+        "datasource": view,
+        "connection_pool_reset": connection_pool_reset,
+        "message": message,
+    })))
 }
 
 pub async fn delete_datasource(
@@ -1153,13 +1177,24 @@ pub async fn update_host(
     let (password_enc, private_key_enc, passphrase_enc) = match v.auth_type {
         crate::models::AuthType::Password => {
             let pw_enc = if let Some(pw) = v.password.as_deref() {
-                changed_secrets.push("password");
-                Some(
-                    state
-                        .crypto()
-                        .encrypt(pw)
-                        .map_err(|e| ApiError::internal(format!("加密密码失败：{e}")))?,
-                )
+                let unchanged = same_auth
+                    && existing
+                        .password_enc
+                        .as_ref()
+                        .and_then(|enc| state.crypto().decrypt(enc).ok())
+                        .map(|old| old == pw)
+                        .unwrap_or(false);
+                if unchanged {
+                    existing.password_enc.clone()
+                } else {
+                    changed_secrets.push("password");
+                    Some(
+                        state
+                            .crypto()
+                            .encrypt(pw)
+                            .map_err(|e| ApiError::internal(format!("加密密码失败：{e}")))?,
+                    )
+                }
             } else if same_auth && existing.password_enc.is_some() {
                 existing.password_enc.clone()
             } else {
@@ -1171,13 +1206,24 @@ pub async fn update_host(
         }
         crate::models::AuthType::PrivateKey => {
             let key_enc = if let Some(key) = v.private_key.as_deref() {
-                changed_secrets.push("private_key");
-                Some(
-                    state
-                        .crypto()
-                        .encrypt(key)
-                        .map_err(|e| ApiError::internal(format!("加密私钥失败：{e}")))?,
-                )
+                let unchanged = same_auth
+                    && existing
+                        .private_key_enc
+                        .as_ref()
+                        .and_then(|enc| state.crypto().decrypt(enc).ok())
+                        .map(|old| old == key)
+                        .unwrap_or(false);
+                if unchanged {
+                    existing.private_key_enc.clone()
+                } else {
+                    changed_secrets.push("private_key");
+                    Some(
+                        state
+                            .crypto()
+                            .encrypt(key)
+                            .map_err(|e| ApiError::internal(format!("加密私钥失败：{e}")))?,
+                    )
+                }
             } else if same_auth && existing.private_key_enc.is_some() {
                 existing.private_key_enc.clone()
             } else {
@@ -1186,13 +1232,24 @@ pub async fn update_host(
                 ));
             };
             let pass_enc = if let Some(p) = v.passphrase.as_deref() {
-                changed_secrets.push("passphrase");
-                Some(
-                    state
-                        .crypto()
-                        .encrypt(p)
-                        .map_err(|e| ApiError::internal(format!("加密私钥口令失败：{e}")))?,
-                )
+                let unchanged = same_auth
+                    && existing
+                        .passphrase_enc
+                        .as_ref()
+                        .and_then(|enc| state.crypto().decrypt(enc).ok())
+                        .map(|old| old == p)
+                        .unwrap_or(false);
+                if unchanged {
+                    existing.passphrase_enc.clone()
+                } else {
+                    changed_secrets.push("passphrase");
+                    Some(
+                        state
+                            .crypto()
+                            .encrypt(p)
+                            .map_err(|e| ApiError::internal(format!("加密私钥口令失败：{e}")))?,
+                    )
+                }
             } else if v.clear_passphrase {
                 changed_secrets.push("passphrase");
                 None
@@ -1277,9 +1334,17 @@ pub async fn update_host(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::internal("更新后读取主机失败"))?;
 
-    state.manager().on_host_updated(&saved, "admin").await;
+    let connection_pool_reset = state
+        .manager()
+        .on_host_updated(&existing, &saved, "admin")
+        .await;
+    let message = if connection_pool_reset {
+        "主机配置已更新，连接池已按新配置重置"
+    } else {
+        "主机配置已更新，现有连接保持不变"
+    };
 
-    let mut detail = json!({
+    let detail = json!({
         "id": saved.id,
         "name": saved.name,
         "environment": saved.environment_name,
@@ -1292,16 +1357,20 @@ pub async fn update_host(
         "auto_connect": saved.auto_connect,
         "enabled": saved.enabled,
         "secrets_updated": changed_secrets,
-        "connection_pool_reset": true,
+        "connection_pool_reset": connection_pool_reset,
+        "message": message,
     });
-    detail["message"] = json!("主机配置已更新，连接池已按新配置重置");
     let ev = AuditEvent::new("config", "host.updated", "admin")
         .source_ip(auth.source_ip.clone())
         .host(&saved.id, &saved.name, &saved.environment_id, &saved.environment_name)
         .detail(detail);
     let _ = state.db().insert_audit(&ev);
 
-    Ok(Json(json!({"host": host_view(&state, &saved)})))
+    Ok(Json(json!({
+        "host": host_view(&state, &saved),
+        "connection_pool_reset": connection_pool_reset,
+        "message": message,
+    })))
 }
 
 pub async fn delete_host(
@@ -2003,6 +2072,214 @@ pub async fn update_settings(
         json!({"changed": changed, "message": "系统设置已更新"}),
     );
     Ok(Json(settings_json(&state)))
+}
+
+// ---------------------------------------------------------------------------
+// LAN MCP access & IP controls
+// ---------------------------------------------------------------------------
+
+fn lan_access_json(state: &AppState) -> Value {
+    let db = state.db();
+    let runtime = state.runtime();
+    let bind_addr = runtime.bind.parse::<SocketAddr>().ok();
+    let primary_loopback_only = bind_addr.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let port = bind_addr.map(|a| a.port()).unwrap_or(0);
+    let listener = state.lan_listener_status();
+    let mode = LanIpMode::from_setting(Some(&db.lan_ip_mode_raw()));
+    let addresses: Vec<Value> = netaccess::local_ipv4_addresses()
+        .into_iter()
+        .map(|addr| {
+            let base = format!("http://{}:{}", addr.ip, port);
+            json!({
+                "interface": addr.interface,
+                "ip": addr.ip.to_string(),
+                "private": addr.private,
+                "urls": {
+                    "all": format!("{base}/mcp"),
+                    "ssh": format!("{base}/mcp/ssh"),
+                    "db": format!("{base}/mcp/db"),
+                }
+            })
+        })
+        .collect();
+    json!({
+        "enabled": db.lan_access_enabled(),
+        "mode": mode.as_str(),
+        "whitelist": db.lan_whitelist(),
+        "blacklist": db.lan_blacklist(),
+        "primary_bind": runtime.bind,
+        "primary_loopback_only": primary_loopback_only,
+        "port": port,
+        "listener": {
+            "active": listener.active,
+            "bind": listener.bind,
+            "error": listener.error,
+        },
+        "addresses": addresses,
+    })
+}
+
+pub async fn get_lan_access(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(lan_access_json(&state)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LanAccessInput {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub whitelist: Option<Vec<String>>,
+    #[serde(default)]
+    pub blacklist: Option<Vec<String>>,
+}
+
+pub async fn update_lan_access(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Json(input): Json<LanAccessInput>,
+) -> ApiResult<Json<Value>> {
+    if input.enabled.is_none()
+        && input.mode.is_none()
+        && input.whitelist.is_none()
+        && input.blacklist.is_none()
+    {
+        return Err(ApiError::bad_request("没有需要更新的局域网访问设置"));
+    }
+    let db = state.db();
+    let prev_enabled = db.lan_access_enabled();
+    let prev_mode = LanIpMode::from_setting(Some(&db.lan_ip_mode_raw()));
+    let prev_whitelist = db.lan_whitelist();
+    let prev_blacklist = db.lan_blacklist();
+
+    let mode = match input.mode.as_deref() {
+        Some(raw) => LanIpMode::parse(raw).ok_or_else(|| {
+            ApiError::bad_request("访问控制模式必须为 all、whitelist 或 blacklist")
+        })?,
+        None => prev_mode,
+    };
+    let whitelist = match input.whitelist.as_ref() {
+        Some(lines) => netaccess::normalize_rule_list(lines)
+            .map_err(|e| ApiError::bad_request(format!("白名单规则无效：{e}")))?,
+        None => prev_whitelist.clone(),
+    };
+    let blacklist = match input.blacklist.as_ref() {
+        Some(lines) => netaccess::normalize_rule_list(lines)
+            .map_err(|e| ApiError::bad_request(format!("黑名单规则无效：{e}")))?,
+        None => prev_blacklist.clone(),
+    };
+    if mode == LanIpMode::Whitelist && whitelist.is_empty() {
+        return Err(ApiError::bad_request(
+            "白名单模式下至少需要填写一条允许的 IP、网段或范围",
+        ));
+    }
+    let enabled = input.enabled.unwrap_or(prev_enabled);
+
+    let mut changed: Vec<&str> = Vec::new();
+    if enabled != prev_enabled {
+        changed.push("enabled");
+    }
+    if mode != prev_mode {
+        changed.push("mode");
+    }
+    if whitelist != prev_whitelist {
+        changed.push("whitelist");
+    }
+    if blacklist != prev_blacklist {
+        changed.push("blacklist");
+    }
+
+    let save = || -> ApiResult<()> {
+        if input.mode.is_some() {
+            db.set_setting(SETTING_LAN_IP_MODE, mode.as_str())
+                .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
+        }
+        if input.whitelist.is_some() {
+            let raw = serde_json::to_string(&whitelist)
+                .map_err(|e| ApiError::internal(format!("序列化白名单失败：{e}")))?;
+            db.set_setting(SETTING_LAN_WHITELIST, &raw)
+                .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
+        }
+        if input.blacklist.is_some() {
+            let raw = serde_json::to_string(&blacklist)
+                .map_err(|e| ApiError::internal(format!("序列化黑名单失败：{e}")))?;
+            db.set_setting(SETTING_LAN_BLACKLIST, &raw)
+                .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
+        }
+        if input.enabled.is_some() {
+            db.set_setting(SETTING_LAN_ACCESS_ENABLED, if enabled { "true" } else { "false" })
+                .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
+        }
+        Ok(())
+    };
+    save()?;
+
+    if let Err(err) = crate::server::reconcile_lan_listener(&state).await {
+        if enabled && !prev_enabled {
+            // Do not leave the capability persisted as enabled when the LAN
+            // listener could not be bound.
+            let _ = db.set_setting(
+                SETTING_LAN_ACCESS_ENABLED,
+                if prev_enabled { "true" } else { "false" },
+            );
+            let _ = crate::server::reconcile_lan_listener(&state).await;
+        }
+        audit_event(
+            &state,
+            "config",
+            "lan.updated",
+            "warn",
+            "error",
+            "admin",
+            auth.source_ip.as_deref(),
+            json!({
+                "enabled": enabled,
+                "mode": mode.as_str(),
+                "error": err,
+                "message": "更新局域网访问设置失败",
+            }),
+        );
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "lan_listen_failed",
+            format!("开启局域网 MCP 监听失败：{err}"),
+        ));
+    }
+
+    let listener = state.lan_listener_status();
+    let message = if enabled {
+        if listener.active {
+            "局域网 MCP 访问已开启"
+        } else {
+            "局域网 MCP 访问已开启（监听未就绪）"
+        }
+    } else {
+        "局域网 MCP 访问已关闭"
+    };
+    audit_event(
+        &state,
+        "config",
+        "lan.updated",
+        "info",
+        "success",
+        "admin",
+        auth.source_ip.as_deref(),
+        json!({
+            "changed": changed,
+            "enabled": enabled,
+            "mode": mode.as_str(),
+            "whitelist_count": whitelist.len(),
+            "blacklist_count": blacklist.len(),
+            "listener_active": listener.active,
+            "listener_bind": listener.bind,
+            "message": message,
+        }),
+    );
+    Ok(Json(lan_access_json(&state)))
 }
 
 // ---------------------------------------------------------------------------
