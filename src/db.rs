@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::audit::{truncate_chars, AuditEvent, AuditFilter, AuditLog, AuditPage, MAX_AUDIT_COMMAND_CHARS};
 use crate::crypto::{restrict_file_permissions, CryptoError};
 use crate::models::{
-    ApprovalPage, ApprovalRow, ApprovalStatus, AuthType, DataSourceRow, Environment, ExecOutcome,
+    ApprovalPage, ApprovalRow, ApprovalStatus, AuthType, DataSourceRow, Environment,
     HostKeyPolicy, HostRuntime, HostView, McpTokenRow, RuleAction, RuleSeverity, RuleView,
 };
 
@@ -282,10 +282,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     status TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'ssh',
     host_id TEXT NOT NULL,
     host_name TEXT NOT NULL,
     environment_id TEXT,
     environment_name TEXT,
+    datasource_id TEXT,
+    datasource_name TEXT,
+    database TEXT,
     requester TEXT NOT NULL,
     source_ip TEXT,
     justification TEXT,
@@ -314,7 +318,8 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
     updated_at TEXT NOT NULL,
     last_used_at TEXT,
     last_used_ip TEXT,
-    expires_at TEXT
+    expires_at TEXT,
+    scopes TEXT NOT NULL DEFAULT 'ssh,db:read,db:write'
 );
 
 CREATE TABLE IF NOT EXISTS db_datasources (
@@ -350,6 +355,17 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         // Upgrade older audit_logs tables in place (SQLite ADD COLUMN is cheap and idempotent).
         Self::ensure_column(&conn, "audit_logs", "datasource_id", "TEXT")?;
         Self::ensure_column(&conn, "audit_logs", "datasource_name", "TEXT")?;
+        // Token capability scopes + database approvals (phase 2/3).
+        Self::ensure_column(
+            &conn,
+            "mcp_tokens",
+            "scopes",
+            "TEXT NOT NULL DEFAULT 'ssh,db:read,db:write'",
+        )?;
+        Self::ensure_column(&conn, "approvals", "kind", "TEXT NOT NULL DEFAULT 'ssh'")?;
+        Self::ensure_column(&conn, "approvals", "datasource_id", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "datasource_name", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "database", "TEXT")?;
         Ok(())
     }
 
@@ -438,11 +454,12 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
 
     const MCP_TOKEN_SELECT: &'static str = r#"
 SELECT id, name, note, hint, token_hash, enabled, is_default, created_at, updated_at,
-       last_used_at, last_used_ip, expires_at
+       last_used_at, last_used_ip, expires_at, scopes
 FROM mcp_tokens
 "#;
 
     fn map_mcp_token_row(row: &Row<'_>) -> rusqlite::Result<McpTokenRow> {
+        let scopes_raw: String = row.get(12)?;
         Ok(McpTokenRow {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -456,6 +473,7 @@ FROM mcp_tokens
             last_used_at: row.get(9)?,
             last_used_ip: row.get(10)?,
             expires_at: row.get(11)?,
+            scopes: crate::models::parse_scopes_column(&scopes_raw),
         })
     }
 
@@ -490,8 +508,8 @@ FROM mcp_tokens
         self.conn.lock().execute(
             r#"INSERT INTO mcp_tokens (
                 id, name, note, hint, token_hash, enabled, is_default, created_at, updated_at,
-                last_used_at, last_used_ip, expires_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"#,
+                last_used_at, last_used_ip, expires_at, scopes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"#,
             params![
                 row.id,
                 row.name,
@@ -505,12 +523,14 @@ FROM mcp_tokens
                 row.last_used_at,
                 row.last_used_ip,
                 row.expires_at,
+                crate::models::scopes_column(&row.scopes),
             ],
         )?;
         Ok(())
     }
 
-    /// Update the editable metadata of a token (name, note, enabled, expiry).
+    /// Update the editable metadata of a token (name, note, enabled, expiry, scopes).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_mcp_token(
         &self,
         id: &str,
@@ -518,13 +538,22 @@ FROM mcp_tokens
         note: Option<&str>,
         enabled: bool,
         expires_at: Option<&str>,
+        scopes: &[String],
         updated_at: &str,
     ) -> rusqlite::Result<bool> {
         let changed = self.conn.lock().execute(
             r#"UPDATE mcp_tokens
-               SET name = ?2, note = ?3, enabled = ?4, expires_at = ?5, updated_at = ?6
+               SET name = ?2, note = ?3, enabled = ?4, expires_at = ?5, scopes = ?6, updated_at = ?7
                WHERE id = ?1"#,
-            params![id, name, note, enabled as i64, expires_at, updated_at],
+            params![
+                id,
+                name,
+                note,
+                enabled as i64,
+                expires_at,
+                crate::models::scopes_column(scopes),
+                updated_at
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -1283,36 +1312,40 @@ FROM db_datasources d JOIN environments e ON e.id = d.environment_id
     // ------------------------------------------------------------------
 
     fn map_approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRow> {
-        let matches: String = row.get(14)?;
-        let result: Option<String> = row.get(19)?;
+        let matches: String = row.get(18)?;
+        let result: Option<String> = row.get(23)?;
         Ok(ApprovalRow {
             id: row.get(0)?,
-            created_at: row.get(1)?,
-            expires_at: row.get(2)?,
-            status: row.get(3)?,
-            host_id: row.get(4)?,
-            host_name: row.get(5)?,
-            environment_id: row.get(6)?,
-            environment_name: row.get(7)?,
-            requester: row.get(8)?,
-            source_ip: row.get(9)?,
-            justification: row.get(10)?,
-            command: row.get(11)?,
-            timeout_secs: row.get::<_, i64>(12)? as u64,
-            max_output_bytes: row.get::<_, i64>(13)? as usize,
+            kind: row.get(1)?,
+            created_at: row.get(2)?,
+            expires_at: row.get(3)?,
+            status: row.get(4)?,
+            host_id: row.get(5)?,
+            host_name: row.get(6)?,
+            environment_id: row.get(7)?,
+            environment_name: row.get(8)?,
+            datasource_id: row.get(9)?,
+            datasource_name: row.get(10)?,
+            database: row.get(11)?,
+            requester: row.get(12)?,
+            source_ip: row.get(13)?,
+            justification: row.get(14)?,
+            command: row.get(15)?,
+            timeout_secs: row.get::<_, i64>(16)? as u64,
+            max_output_bytes: row.get::<_, i64>(17)? as usize,
             matches: serde_json::from_str(&matches).unwrap_or(Value::Array(vec![])),
-            decided_at: row.get(15)?,
-            decided_by: row.get(16)?,
-            decision_note: row.get(17)?,
-            error: row.get(18)?,
+            decided_at: row.get(19)?,
+            decided_by: row.get(20)?,
+            decision_note: row.get(21)?,
+            error: row.get(22)?,
             result: result.and_then(|s| serde_json::from_str(&s).ok()),
         })
     }
 
     const APPROVAL_SELECT: &'static str = r#"
-SELECT id, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
-       requester, source_ip, justification, command, timeout_secs, max_output_bytes, matches,
-       decided_at, decided_by, decision_note, error, result
+SELECT id, kind, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
+       datasource_id, datasource_name, database, requester, source_ip, justification, command,
+       timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, error, result
 FROM approvals
 "#;
 
@@ -1320,12 +1353,13 @@ FROM approvals
         let matches = serde_json::to_string(&row.matches).unwrap_or_else(|_| "[]".into());
         self.conn.lock().execute(
             r#"INSERT INTO approvals (
-                id, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
-                requester, source_ip, justification, command, timeout_secs, max_output_bytes, matches,
-                decided_at, decided_by, decision_note, result, error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"#,
+                id, kind, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
+                datasource_id, datasource_name, database, requester, source_ip, justification, command,
+                timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, result, error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"#,
             params![
                 row.id,
+                row.kind,
                 row.created_at,
                 row.expires_at,
                 row.status,
@@ -1333,6 +1367,9 @@ FROM approvals
                 row.host_name,
                 row.environment_id,
                 row.environment_name,
+                row.datasource_id,
+                row.datasource_name,
+                row.database,
                 row.requester,
                 row.source_ip,
                 row.justification,
@@ -1433,14 +1470,16 @@ FROM approvals
     }
 
     /// Finish an approval previously claimed with `claim_approval`.
+    /// `result` is the JSON payload stored in the `result` column (SSH exec
+    /// outcome or database write result, depending on the approval kind).
     pub fn finalize_approval(
         &self,
         id: &str,
         status: ApprovalStatus,
-        result: Option<&ExecOutcome>,
+        result: Option<&Value>,
         error: Option<&str>,
     ) -> rusqlite::Result<bool> {
-        let result_json = result.map(|r| serde_json::to_string(r).unwrap_or_else(|_| "null".into()));
+        let result_json = result.map(|r| r.to_string());
         let changed = self.conn.lock().execute(
             "UPDATE approvals SET status = ?2, result = ?3, error = ?4
              WHERE id = ?1 AND status = 'approving'",
@@ -1658,6 +1697,7 @@ mod tests {
         let now = Utc::now();
         let row = ApprovalRow {
             id: "a1".into(),
+            kind: "ssh".into(),
             created_at: format_iso(now),
             expires_at: format_iso(now + chrono::Duration::seconds(60)),
             status: "pending".into(),
@@ -1665,6 +1705,9 @@ mod tests {
             host_name: "web-1".into(),
             environment_id: None,
             environment_name: None,
+            datasource_id: None,
+            datasource_name: None,
+            database: None,
             requester: "mcp".into(),
             source_ip: None,
             justification: None,

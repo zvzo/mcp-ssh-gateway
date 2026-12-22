@@ -2092,6 +2092,9 @@ pub struct CreateTokenInput {
     /// Days until expiry; omitted or 0 means the token never expires.
     #[serde(default)]
     pub expires_in_days: Option<i64>,
+    /// Capability scopes (`ssh`, `db:read`, `db:write`); omitted grants all.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 pub async fn create_token(
@@ -2100,7 +2103,12 @@ pub async fn create_token(
     Json(input): Json<CreateTokenInput>,
 ) -> ApiResult<Json<Value>> {
     let (token, view) = state
-        .create_mcp_token(&input.name, input.note.as_deref(), input.expires_in_days)
+        .create_mcp_token_scoped(
+            &input.name,
+            input.note.as_deref(),
+            input.expires_in_days,
+            input.scopes.as_deref(),
+        )
         .map_err(token_error)?;
     audit_event(
         &state,
@@ -2115,6 +2123,7 @@ pub async fn create_token(
             "name": view.name,
             "hint": view.hint,
             "expires_at": view.expires_at,
+            "scopes": view.scopes,
             "message": format!("已创建 MCP 令牌「{}」", view.name),
         }),
     );
@@ -2137,6 +2146,9 @@ pub struct UpdateTokenInput {
     /// 0 clears the expiry (never expires); omitted keeps the current value.
     #[serde(default)]
     pub expires_in_days: Option<i64>,
+    /// Replacement capability scopes; omitted keeps the current value.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 pub async fn update_token(
@@ -2149,6 +2161,7 @@ pub async fn update_token(
         && input.note.is_none()
         && input.enabled.is_none()
         && input.expires_in_days.is_none()
+        && input.scopes.is_none()
     {
         return Err(ApiError::bad_request("没有需要更新的令牌字段"));
     }
@@ -2164,6 +2177,7 @@ pub async fn update_token(
                 note: input.note,
                 enabled: input.enabled,
                 expires_in_days: input.expires_in_days,
+                scopes: input.scopes,
             },
         )
         .map_err(token_error)?;
@@ -2173,6 +2187,7 @@ pub async fn update_token(
         "hint": view.hint,
         "enabled": view.enabled,
         "expires_at": view.expires_at,
+        "scopes": view.scopes,
     });
     if let Some(before) = before {
         if before.name != view.name {
@@ -2183,6 +2198,9 @@ pub async fn update_token(
         }
         if before.expires_at != view.expires_at {
             detail["before_expires_at"] = json!(before.expires_at);
+        }
+        if before.scopes != view.scopes {
+            detail["before_scopes"] = json!(before.scopes);
         }
     }
     detail["message"] = json!(format!(

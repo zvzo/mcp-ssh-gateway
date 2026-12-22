@@ -57,6 +57,18 @@ pub fn build_router(state: AppState) -> Router {
             "/mcp",
             post(mcp::mcp_post).get(mcp::mcp_get).delete(mcp::mcp_delete),
         )
+        .route(
+            "/mcp/ssh",
+            post(mcp::mcp_post_ssh)
+                .get(mcp::mcp_get_ssh)
+                .delete(mcp::mcp_delete_ssh),
+        )
+        .route(
+            "/mcp/db",
+            post(mcp::mcp_post_db)
+                .get(mcp::mcp_get_db)
+                .delete(mcp::mcp_delete_db),
+        )
         // Auth
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/logout", post(api::logout))

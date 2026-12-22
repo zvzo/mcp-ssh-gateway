@@ -43,6 +43,14 @@ pub struct McpAuth {
     pub token_name: String,
     /// Value recorded as audit actor / approval requester, e.g. "mcp:Cursor".
     pub actor: String,
+    /// Capability scopes granted to this token (`ssh`, `db:read`, `db:write`).
+    pub scopes: Vec<String>,
+}
+
+impl McpAuth {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
 }
 
 /// Partial update for an MCP token (`None` keeps the current value).
@@ -53,6 +61,8 @@ pub struct TokenUpdate {
     pub enabled: Option<bool>,
     /// `Some(0)` clears the expiry, `Some(n)` sets now + n days.
     pub expires_in_days: Option<i64>,
+    /// Replacement capability scopes (`None` keeps the current value).
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -211,6 +221,10 @@ impl AppState {
                     Ok(McpAuth {
                         token_name: "启动参数".into(),
                         actor: "mcp:启动参数".into(),
+                        scopes: crate::models::ALL_TOKEN_SCOPES
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
                     })
                 } else {
                     Err("invalid bearer token")
@@ -237,6 +251,7 @@ impl AppState {
                 Ok(McpAuth {
                     token_name: row.name.clone(),
                     actor: format!("mcp:{}", row.name),
+                    scopes: row.scopes.clone(),
                 })
             }
         }
@@ -282,15 +297,30 @@ impl AppState {
 
     /// Create a new named token. Returns `(plaintext, view)`; the plaintext is
     /// only ever available here, right after creation.
+    /// Kept for callers that want the default (all) scopes.
     pub fn create_mcp_token(
         &self,
         name: &str,
         note: Option<&str>,
         expires_in_days: Option<i64>,
     ) -> Result<(String, McpTokenView), TokenError> {
+        self.create_mcp_token_scoped(name, note, expires_in_days, None)
+    }
+
+    /// Create a new named token with explicit capability scopes
+    /// (`None` grants all scopes for backwards compatibility).
+    pub fn create_mcp_token_scoped(
+        &self,
+        name: &str,
+        note: Option<&str>,
+        expires_in_days: Option<i64>,
+        scopes: Option<&[String]>,
+    ) -> Result<(String, McpTokenView), TokenError> {
         self.ensure_tokens_editable()?;
         let name = validate_token_name(name).map_err(TokenError::BadRequest)?;
         let note = validate_token_note(note).map_err(TokenError::BadRequest)?;
+        let scopes = crate::models::normalize_token_scopes(scopes)
+            .map_err(TokenError::BadRequest)?;
         let now = Utc::now();
         let expires_at =
             token_expiry_from_days(expires_in_days, now).map_err(TokenError::BadRequest)?;
@@ -320,6 +350,7 @@ impl AppState {
             last_used_at: None,
             last_used_ip: None,
             expires_at,
+            scopes,
         };
         self.db()
             .insert_mcp_token(&row)
@@ -371,6 +402,12 @@ impl AppState {
             }
             None => row.expires_at.clone(),
         };
+        let scopes = match input.scopes.as_deref() {
+            Some(raw) => {
+                crate::models::normalize_token_scopes(Some(raw)).map_err(TokenError::BadRequest)?
+            }
+            None => row.scopes.clone(),
+        };
         let updated = self
             .db()
             .update_mcp_token(
@@ -379,6 +416,7 @@ impl AppState {
                 note.as_deref(),
                 enabled,
                 expires_at.as_deref(),
+                &scopes,
                 &format_iso(now),
             )
             .map_err(|e| TokenError::Conflict(format!("更新令牌失败：{e}")))?;
@@ -390,6 +428,7 @@ impl AppState {
         fresh.note = note;
         fresh.enabled = enabled;
         fresh.expires_at = expires_at;
+        fresh.scopes = scopes;
         fresh.updated_at = format_iso(now);
         Ok(fresh.to_view(now))
     }
@@ -714,6 +753,10 @@ fn seed_mcp_tokens(db: &Db, crypto: &Crypto) -> anyhow::Result<Option<String>> {
         last_used_at: None,
         last_used_ip: None,
         expires_at: None,
+        scopes: crate::models::ALL_TOKEN_SCOPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     };
     db.insert_mcp_token(&row)?;
     // The legacy settings row is superseded by the mcp_tokens table.
@@ -1000,6 +1043,17 @@ fn approval_audit_base<'a>(
     let mut ev = AuditEvent::new("approval", action, actor)
         .source_ip(source_ip.map(str::to_string))
         .command(&view.command);
+    if view.kind == "db" {
+        if let (Some(did), Some(dname)) = (&view.datasource_id, &view.datasource_name) {
+            ev = ev.datasource(
+                did,
+                dname,
+                view.environment_id.as_deref().unwrap_or(""),
+                view.environment_name.as_deref().unwrap_or(""),
+            );
+        }
+        return ev;
+    }
     if let (Some(eid), hid) = (&view.environment_id, &view.host_id) {
         ev = ev.host(
             hid,
@@ -1045,6 +1099,7 @@ pub fn create_approval(
         .map(|s| truncate_chars(s, 1000));
     let row = ApprovalRow {
         id: id.clone(),
+        kind: "ssh".into(),
         created_at: format_iso(now),
         expires_at: format_iso(expires_at),
         status: ApprovalStatus::Pending.as_str().to_string(),
@@ -1052,6 +1107,9 @@ pub fn create_approval(
         host_name: host.name.clone(),
         environment_id: Some(host.environment_id.clone()),
         environment_name: Some(host.environment_name.clone()),
+        datasource_id: None,
+        datasource_name: None,
+        database: None,
         requester: requester.to_string(),
         source_ip: source_ip.map(str::to_string),
         justification: justification.clone(),
@@ -1085,6 +1143,181 @@ pub fn create_approval(
         .detail(detail);
     let _ = state.db().insert_audit(&ev);
     Ok(view)
+}
+
+/// Create an approval request for a dangerous database write statement. The
+/// SQL is NOT executed here; it runs only after an administrator approves.
+#[allow(clippy::too_many_arguments)]
+pub fn create_db_approval(
+    state: &AppState,
+    ds: &DataSourceRow,
+    database: Option<&str>,
+    sql: &str,
+    requester: &str,
+    source_ip: Option<&str>,
+    justification: Option<&str>,
+    matches: &[RuleMatch],
+) -> Result<ApprovalView, String> {
+    let timeout_secs = state.db().approval_timeout_secs();
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::seconds(timeout_secs as i64);
+    let id = new_id();
+    let justification = justification
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 1000));
+    let row = ApprovalRow {
+        id: id.clone(),
+        kind: "db".into(),
+        created_at: format_iso(now),
+        expires_at: format_iso(expires_at),
+        status: ApprovalStatus::Pending.as_str().to_string(),
+        host_id: String::new(),
+        host_name: String::new(),
+        environment_id: Some(ds.environment_id.clone()),
+        environment_name: Some(ds.environment_name.clone()),
+        datasource_id: Some(ds.id.clone()),
+        datasource_name: Some(ds.name.clone()),
+        database: database.map(str::to_string),
+        requester: requester.to_string(),
+        source_ip: source_ip.map(str::to_string),
+        justification: justification.clone(),
+        command: sql.to_string(),
+        timeout_secs,
+        max_output_bytes: 0,
+        matches: serde_json::to_value(matches).unwrap_or_else(|_| json!([])),
+        decided_at: None,
+        decided_by: None,
+        decision_note: None,
+        result: None,
+        error: None,
+    };
+    state
+        .db()
+        .insert_approval(&row)
+        .map_err(|e| format!("创建审批单失败：{e}"))?;
+    let view = row.into_view();
+    let detail = json!({
+        "approval_id": id,
+        "kind": "db",
+        "datasource_id": ds.id,
+        "datasource_name": ds.name,
+        "database": database,
+        "expires_at": view.expires_at,
+        "timeout_secs": timeout_secs,
+        "requested_by": requester,
+        "justification": justification,
+        "matches": matches,
+        "message": "数据库写入语句命中危险操作规则，已转入人工审批；超时未处理将自动拒绝",
+    });
+    let ev = approval_audit_base("requested", requester, &view, source_ip)
+        .level("warn")
+        .status("pending")
+        .detail(detail);
+    let _ = state.db().insert_audit(&ev);
+    Ok(view)
+}
+
+async fn approve_db_approval(
+    state: &AppState,
+    row: &ApprovalRow,
+    approver: &str,
+    note: Option<&str>,
+    source_ip: Option<&str>,
+) -> Result<ApprovalView, ApprovalActionError> {
+    let db = state.db();
+    let before = row.clone().into_view();
+    let extra = json!({
+        "approval_id": row.id,
+        "requested_by": row.requester,
+        "approved_by": approver,
+        "decision_note": note,
+        "approval_kind": "db",
+    });
+    let outcome: Result<crate::models::DbExecResult, crate::dbconn::DbError> =
+        match row.datasource_id.as_deref() {
+            Some(ds_id) => match db.get_datasource(ds_id) {
+                Ok(Some(ds)) => {
+                    state
+                        .db_sources()
+                        .execute_write_audited(
+                            &ds,
+                            row.database.as_deref(),
+                            &row.command,
+                            approver,
+                            source_ip,
+                            extra,
+                        )
+                        .await
+                }
+                Ok(None) => Err(crate::dbconn::DbError {
+                    kind: crate::dbconn::DbErrorKind::NotFound,
+                    message: "数据源已不存在，无法执行已批准的 SQL".into(),
+                }),
+                Err(e) => Err(crate::dbconn::DbError {
+                    kind: crate::dbconn::DbErrorKind::Internal,
+                    message: format!("读取数据源配置失败：{e}"),
+                }),
+            },
+            None => Err(crate::dbconn::DbError {
+                kind: crate::dbconn::DbErrorKind::Config,
+                message: "审批单缺少目标数据源".into(),
+            }),
+        };
+
+    match outcome {
+        Ok(res) => {
+            let res_json = serde_json::to_value(&res).ok();
+            if let Err(e) =
+                db.finalize_approval(&row.id, ApprovalStatus::Approved, res_json.as_ref(), None)
+            {
+                tracing::error!("failed to finalize approved db approval {}: {e}", row.id);
+            }
+            let mut detail = approval_audit_detail(&row.id, &row.requester);
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("kind".into(), json!("db"));
+                obj.insert("decided_by".into(), json!(approver));
+                obj.insert("decision_note".into(), json!(note));
+                obj.insert("statement_kind".into(), json!(res.statement_kind));
+                obj.insert("affected_rows".into(), json!(res.affected_rows));
+                obj.insert("duration_ms".into(), json!(res.duration_ms));
+                obj.insert("action".into(), json!("approved_and_executed"));
+            }
+            let ev = approval_audit_base("approved", approver, &before, source_ip)
+                .level("info")
+                .status("success")
+                .duration_ms(res.duration_ms)
+                .detail(detail);
+            let _ = db.insert_audit(&ev);
+        }
+        Err(e) => {
+            if let Err(err) =
+                db.finalize_approval(&row.id, ApprovalStatus::Failed, None, Some(&e.message))
+            {
+                tracing::error!("failed to finalize failed db approval {}: {err}", row.id);
+            }
+            let mut detail = approval_audit_detail(&row.id, &row.requester);
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("kind".into(), json!("db"));
+                obj.insert("decided_by".into(), json!(approver));
+                obj.insert("decision_note".into(), json!(note));
+                obj.insert("error".into(), json!(e.message));
+                obj.insert("action".into(), json!("approved_but_execution_failed"));
+            }
+            let ev = approval_audit_base("approved", approver, &before, source_ip)
+                .level("error")
+                .status("error")
+                .detail(detail);
+            let _ = db.insert_audit(&ev);
+        }
+    }
+
+    state
+        .db()
+        .get_approval(&row.id)
+        .map_err(|e| ApprovalActionError::Internal(format!("读取审批单失败：{e}")))?
+        .map(ApprovalRow::into_view)
+        .ok_or(ApprovalActionError::NotFound)
 }
 
 fn audit_approval_expired(state: &AppState, row: &ApprovalRow) {
@@ -1221,6 +1454,10 @@ pub async fn approve_approval(
         let _ = db.set_approval_note(id, n);
     }
 
+    if row.kind == "db" {
+        return approve_db_approval(state, &row, approver, note.as_deref(), source_ip).await;
+    }
+
     let req = ExecRequest {
         command: row.command.clone(),
         timeout_secs: row.timeout_secs,
@@ -1248,7 +1485,10 @@ pub async fn approve_approval(
     let before = row.clone().into_view();
     match outcome {
         Ok(exec) => {
-            if let Err(e) = db.finalize_approval(id, ApprovalStatus::Approved, Some(&exec), None) {
+            let exec_json = serde_json::to_value(&exec).ok();
+            if let Err(e) =
+                db.finalize_approval(id, ApprovalStatus::Approved, exec_json.as_ref(), None)
+            {
                 tracing::error!("failed to finalize approved approval {id}: {e}");
             }
             let mut detail = approval_audit_detail(id, &row.requester);
@@ -1654,6 +1894,7 @@ mod tests {
                     row.note.as_deref(),
                     row.enabled,
                     row.expires_at.as_deref(),
+                    &row.scopes,
                     &now_iso(),
                 )
                 .unwrap());
@@ -1806,6 +2047,7 @@ mod tests {
         let now_str = now_iso();
         let overdue = ApprovalRow {
             id: "overdue-1".into(),
+            kind: "ssh".into(),
             created_at: past.clone(),
             expires_at: past,
             status: "pending".into(),
@@ -1813,6 +2055,9 @@ mod tests {
             host_name: host.name.clone(),
             environment_id: Some(host.environment_id.clone()),
             environment_name: Some(host.environment_name.clone()),
+            datasource_id: None,
+            datasource_name: None,
+            database: None,
             requester: "mcp".into(),
             source_ip: None,
             justification: None,

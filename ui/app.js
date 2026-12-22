@@ -154,6 +154,36 @@
     expired: { label: '已过期', cls: 'danger' }
   };
 
+  const SCOPE_META = {
+    'ssh': { label: 'SSH', cls: 'scope-ssh' },
+    'db:read': { label: '数据库只读', cls: 'scope-db-read' },
+    'db:write': { label: '数据库写入', cls: 'scope-db-write' }
+  };
+
+  function scopeBadges(scopes) {
+    const list = Array.isArray(scopes) ? scopes : [];
+    if (!list.length) return '';
+    return '<span class="scope-badges">' + list.map(function (sc) {
+      const m = SCOPE_META[sc] || { label: sc, cls: '' };
+      return '<span class="scope-badge ' + m.cls + '">' + esc(m.label) + '</span>';
+    }).join('') + '</span>';
+  }
+
+  function pageSlice(all, page, size) {
+    const pageCount = Math.max(1, Math.ceil(all.length / size));
+    const p = Math.min(Math.max(0, page || 0), pageCount - 1);
+    return { page: p, pageCount: pageCount, items: all.slice(p * size, (p + 1) * size) };
+  }
+
+  function pagerHtml(o) {
+    const pageCount = Math.max(1, o.pageCount || 1);
+    if (!o.always && pageCount <= 1) return '';
+    return '<div class="pagination"><span class="page-info">' + o.info + '</span><div class="page-btns">' +
+      '<button class="btn btn-sm" type="button" data-action="' + o.action + '"' + (o.tab ? ' data-tab="' + o.tab + '"' : '') + ' data-dir="prev"' + (o.page <= 0 ? ' disabled' : '') + '>上一页</button>' +
+      '<button class="btn btn-sm" type="button" data-action="' + o.action + '"' + (o.tab ? ' data-tab="' + o.tab + '"' : '') + ' data-dir="next"' + (o.page >= pageCount - 1 ? ' disabled' : '') + '>下一页</button>' +
+      '</div></div>';
+  }
+
   const CATEGORY_ICON = { ssh: 'terminal', db: 'database', approval: 'approval', policy: 'shield', mcp: 'zap', config: 'settings', auth: 'lock', security: 'alert', system: 'info' };
 
   const state = {
@@ -166,6 +196,13 @@
     datasources: [],
     datasourceFilters: { q: '', env: '', type: '', state: 'all' },
     policyCollapsed: false,
+    mcpTab: 'connect',
+    ruleTab: 'builtin',
+    rulePage: { builtin: 0, custom: 0 },
+    rulePageSize: 8,
+    hostPage: 0,
+    dsPage: 0,
+    auditMoreOpen: false,
     overview: null,
     rules: null,
     settings: null,
@@ -791,6 +828,8 @@
       state.approvals.offset = 0;
       state.approvals.loaded = false;
     }
+    if (parsed.route === 'mcp') state.mcpTab = 'connect';
+    window.scrollTo(0, 0);
     await refreshRoute(false);
   }
 
@@ -1051,8 +1090,11 @@
   }
 
   function renderHostsTable() {
+    const all = state.hosts || [];
     const rows = filteredHosts();
-    let html = '<div class="audit-summary"><span class="count">共 ' + (state.hosts || []).length + ' 台主机' + (rows.length !== (state.hosts || []).length ? '，筛选出 ' + rows.length + ' 台' : '') + '</span><span class="spacer"></span><span class="hint">数据每 4 秒自动刷新</span></div>';
+    const sl = pageSlice(rows, state.hostPage, 10);
+    state.hostPage = sl.page;
+    let html = '<div class="audit-summary"><span class="count">共 ' + all.length + ' 台主机' + (rows.length !== all.length ? '，筛选出 ' + rows.length + ' 台' : '') + '</span><span class="spacer"></span><span class="hint">数据每 4 秒自动刷新</span></div>';
     if (rows.length === 0) {
       if ((state.hosts || []).length === 0) {
         return html + '<div class="empty"><div class="empty-ico">' + icon('server', 24) + '</div><b>还没有 SSH 主机</b><p>添加第一台主机后，网关会加密保存凭据，并按保活策略自动建立连接。</p>' +
@@ -1061,7 +1103,7 @@
       return html + '<div class="empty"><div class="empty-ico">' + icon('search', 24) + '</div><b>没有符合筛选条件的主机</b><p>试试调整搜索关键字、环境或状态筛选。</p><button class="btn btn-sm" type="button" data-action="clear-host-filters">清除筛选</button></div>';
     }
     html += '<div class="table-wrap"><table class="data"><thead><tr><th>主机</th><th>地址</th><th>认证</th><th>连接状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>';
-    rows.forEach(function (h) {
+    sl.items.forEach(function (h) {
       const rt = h.runtime || {};
       const st = rt.state || 'disconnected';
       const active = ['online', 'degraded', 'connecting', 'reconnecting'].indexOf(st) >= 0;
@@ -1086,6 +1128,7 @@
         '</div></td></tr>';
     });
     html += '</tbody></table></div>';
+    html += pagerHtml({ action: 'host-page', page: sl.page, pageCount: sl.pageCount, info: '共 ' + rows.length + ' 台主机 · 每页 10 台 · 第 ' + (sl.page + 1) + ' / ' + sl.pageCount + ' 页' });
     return html;
   }
 
@@ -1237,14 +1280,18 @@
   function renderDsTable() {
     const all = state.datasources || [];
     if (all.length === 0) {
-      return '<div class="empty"><div class="empty-ico">' + icon('database', 26) + '</div><b>还没有数据库数据源</b><p>添加一个数据库连接后，网关会按保活间隔发送心跳探测，连续失败自动重连；MCP 查询与写入工具将在后续版本开放。</p><button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button></div>';
+      return '<div class="empty"><div class="empty-ico">' + icon('database', 26) + '</div><b>还没有数据库数据源</b><p>添加一个数据库连接后，网关会按保活间隔发送心跳探测，连续失败自动重连，并可通过 MCP 工具执行只读查询与受控写入。</p><button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button></div>';
     }
     const items = filteredDatasources();
     if (items.length === 0) {
       return '<div class="empty"><div class="empty-ico">' + icon('search', 24) + '</div><b>没有符合条件的数据源</b><p>调整筛选条件后再试。</p><button class="btn btn-sm" type="button" data-action="ds-clear-filters">清除筛选</button></div>';
     }
-    return '<div class="table-wrap"><table class="data ds-table"><thead><tr><th>数据源</th><th>类型 / 模式</th><th>连接地址</th><th>状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
-      items.map(renderDatasourceRow).join('') + '</tbody></table></div>';
+    const sl = pageSlice(items, state.dsPage, 10);
+    state.dsPage = sl.page;
+    return '<div class="audit-summary"><span class="count">共 ' + all.length + ' 个数据源' + (items.length !== all.length ? '，筛选出 ' + items.length + ' 个' : '') + '</span><span class="spacer"></span><span class="hint">连接状态每 4 秒自动刷新</span></div>' +
+      '<div class="table-wrap"><table class="data ds-table"><thead><tr><th>数据源</th><th>类型 / 模式</th><th>连接地址</th><th>状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+      sl.items.map(renderDatasourceRow).join('') + '</tbody></table></div>' +
+      pagerHtml({ action: 'ds-page', page: sl.page, pageCount: sl.pageCount, info: '共 ' + items.length + ' 个数据源 · 每页 10 个 · 第 ' + (sl.page + 1) + ' / ' + sl.pageCount + ' 页' });
   }
 
   function updateDsTableOnly() {
@@ -1267,7 +1314,7 @@
     const head = pageHead('数据库', '为 MCP 客户端接入 PostgreSQL、MySQL、SQLite、SQL Server、MongoDB 与 Redis 数据源；支持连通性测试、心跳保活与断线重连。',
       '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
       '<button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button>');
-    const phaseNote = '<div class="form-note" style="margin-bottom:16px">' + icon('info', 15) + '<span>当前为数据库接入基础能力：配置管理、连通性测试与连接保活；MCP 数据库工具（列出库表、只读查询、受控写入与审批联动）将在后续阶段开放。</span></div>';
+    const phaseNote = '<div class="form-note" style="margin-bottom:16px">' + icon('info', 15) + '<span>数据库数据源已接入 MCP：<code class="inline-code">query_readonly</code> 只读查询与 <code class="inline-code">execute_write</code> 受控写入（危险操作默认进入人工审批）。查询/写入工具支持 PostgreSQL、MySQL、SQL Server、SQLite；MongoDB / Redis 目前仅支持连接测试与保活。</span></div>';
     const stats = '<div class="stat-grid">' +
       '<div class="card stat-card purple"><div class="stat-top"><span class="stat-label">数据源总数</span><span class="stat-icon">' + icon('database', 18) + '</span></div><div class="stat-value">' + all.length + '</div><div class="stat-sub">' + envs.length + ' 个环境 · 默认只读</div></div>' +
       '<div class="card stat-card green"><div class="stat-top"><span class="stat-label">在线连接</span><span class="stat-icon">' + icon('activity', 18) + '</span></div><div class="stat-value">' + counts.online + '</div><div class="stat-sub">' + (counts.degraded > 0 ? '另有 ' + counts.degraded + ' 个保活异常' : '心跳探测正常') + '</div></div>' +
@@ -1583,25 +1630,38 @@
     const builtin = cat.builtin || [];
     const custom = cat.custom || [];
     const enabledBuiltin = builtin.filter(function (r) { return r.enabled; }).length;
+    const tab = state.ruleTab === 'custom' ? 'custom' : 'builtin';
     const head = pageHead('拦截规则', '常见危险指令内置拦截 + 自定义关键字 / 正则规则。命中规则后不会直接执行：按动作进入人工审批或直接阻止。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
-    return head + '<div class="stack">' +
-      '<div class="card"><div class="card-head"><div><h2>' + icon('search', 17) + ' 命令检测</h2><p>输入一条命令，立即查看会命中哪些规则（只做评估，不会执行）。</p></div></div>' +
-        '<div class="card-body"><form data-form="rule-test-form" id="rule-test-form" class="input-group">' +
-          '<input class="input mono" id="rule-test-input" name="command" placeholder="例如：rm -rf / 或 systemctl restart payment-api" autocomplete="off" spellcheck="false" />' +
-          '<button class="btn btn-dark" type="submit">' + icon('zap', 15) + ' 检测</button></form>' +
-          '<div id="rule-test-result" data-morph-skip></div></div></div>' +
-
-      '<div class="card"><div class="card-head"><div><h2>' + icon('shield', 17) + ' 内置危险指令规则 <span class="badge neutral">' + enabledBuiltin + ' / ' + builtin.length + ' 启用</span></h2>' +
-        '<p>覆盖递归删除系统目录、格式化磁盘、写块设备、关机重启、Fork 炸弹、下载即执行、权限 / 账号 / 防火墙 / 日志篡改等常见高危操作。默认全部启用且动作均为「人工审批」，可按需停用。</p></div></div>' +
-        '<div>' + builtin.map(renderBuiltinRule).join('') + '</div></div>' +
-
-      '<div class="card"><div class="card-head"><div><h2>' + icon('edit', 17) + ' 自定义规则 <span class="badge neutral">' + custom.length + ' 条</span></h2>' +
-        '<p>按业务补充黑名单：关键字不区分大小写，多行表示任意一行命中即触发；正则支持 Rust regex 语法（不区分大小写，保存前自动校验）。</p></div>' +
-        '<button class="btn btn-primary btn-sm" type="button" data-action="open-add-rule">' + icon('plus', 14) + ' 新增规则</button></div>' +
-        (custom.length ? '<div>' + custom.map(renderCustomRule).join('') + '</div>' : '<div class="mini-empty">还没有自定义规则。点击「新增规则」补充你的业务黑名单，例如禁止操作核心库或重启支付服务。</div>') +
-        '</div>' +
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      '<button class="btn btn-primary" type="button" data-action="open-add-rule">' + icon('plus', 15) + ' 新增规则</button>');
+    const testCard = '<div class="card"><div class="card-head"><div><h2>' + icon('search', 17) + ' 命令检测</h2><p>输入一条命令，立即查看会命中哪些规则（只做评估，不会执行）。</p></div></div>' +
+      '<div class="card-body"><form data-form="rule-test-form" id="rule-test-form" class="input-group">' +
+        '<input class="input mono" id="rule-test-input" name="command" placeholder="例如：rm -rf / 或 systemctl restart payment-api" autocomplete="off" spellcheck="false" />' +
+        '<button class="btn btn-dark" type="submit">' + icon('zap', 15) + ' 检测</button></form>' +
+        '<div id="rule-test-result" data-morph-skip></div></div></div>';
+    const tabs = '<div class="tabs">' +
+      '<button class="tab' + (tab === 'builtin' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="builtin">' + icon('shield', 14) + ' 内置规则<span class="tab-count token-count">' + enabledBuiltin + ' / ' + builtin.length + '</span></button>' +
+      '<button class="tab' + (tab === 'custom' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="custom">' + icon('edit', 14) + ' 自定义规则<span class="tab-count token-count">' + custom.length + '</span></button>' +
       '</div>';
+    const list = tab === 'builtin' ? builtin : custom;
+    const size = state.rulePageSize || 8;
+    const sl = pageSlice(list, state.rulePage[tab] || 0, size);
+    state.rulePage[tab] = sl.page;
+    const renderItem = tab === 'builtin' ? renderBuiltinRule : renderCustomRule;
+    const desc = tab === 'builtin'
+      ? '覆盖递归删除系统目录、格式化磁盘、写块设备、关机重启、Fork 炸弹、下载即执行、权限 / 账号 / 防火墙 / 日志篡改等常见高危操作。默认全部启用且动作均为「人工审批」，可按需停用。'
+      : '按业务补充黑名单：关键字不区分大小写，多行表示任意一行命中即触发；正则支持 Rust regex 语法（不区分大小写，保存前自动校验）。';
+    const listHtml = list.length
+      ? '<div>' + sl.items.map(renderItem).join('') + '</div>'
+      : '<div class="mini-empty">还没有自定义规则。点击右上角「新增规则」补充你的业务黑名单，例如禁止操作核心库或重启支付服务。</div>';
+    const pager = pagerHtml({
+      action: 'rule-page', tab: tab, page: sl.page, pageCount: sl.pageCount, always: list.length > size,
+      info: '共 ' + list.length + ' 条 · 每页 ' + size + ' 条 · 第 ' + (sl.page + 1) + ' / ' + sl.pageCount + ' 页'
+    });
+    const listCard = '<div class="card"><div class="card-head"><div><h2>' +
+      (tab === 'builtin' ? icon('shield', 17) + ' 内置危险指令规则' : icon('edit', 17) + ' 自定义规则') +
+      '</h2><p>' + esc(desc) + '</p></div></div>' + listHtml + pager + '</div>';
+    return head + '<div class="stack">' + testCard + tabs + listCard + '</div>';
   }
 
   /* ======================================================================
@@ -1635,17 +1695,21 @@
     const decider = v.decided_by === 'system' ? '系统（自动拒绝）' : (v.decided_by || '—');
     html += '<div class="outcome-line">' + approvalBadge(v.status) + '<span>处理人 <b>' + esc(decider) + '</b></span><span>·</span><span>' + esc(fmtFull(v.decided_at || v.expires_at)) + '</span>' +
       (v.status === 'pending' ? '' : '<span>·</span><span>' + (v.status === 'expired' ? '截止时间前未处理' : '处理完成') + '</span>') + '</div>';
-    if (v.status === 'approved' && result) {
+    if (v.status === 'approved' && v.kind === 'db' && v.db_result) {
+      const r = v.db_result;
+      html += '<div class="db-outcome">' + icon('check', 15) + ' <b>' + esc(r.statement_kind || 'SQL') + ' 执行成功</b>：' + esc(r.message || '') +
+        ' · 影响 <b>' + esc(r.affected_rows) + '</b> 行 · 耗时 ' + esc(r.duration_ms) + ' ms</div>';
+    } else if (v.status === 'approved' && result) {
       html += renderExecTerminal(result, 'approved / ' + fmtTarget(v));
     }
     if (v.status === 'failed') {
-      html += '<div class="outcome-error">' + icon('alert', 15) + ' 已批准，但命令执行失败：' + esc(v.error || '未知错误') + '</div>';
+      html += '<div class="outcome-error">' + icon('alert', 15) + ' 已批准，但' + (v.kind === 'db' ? ' SQL 执行失败：' : '命令执行失败：') + esc(v.error || '未知错误') + '</div>';
     }
     if (v.status === 'rejected') {
       html += '<div class="outcome-note"><b>拒绝原因 / 备注：</b>' + esc(v.decision_note || '（未填写）') + '</div>';
     }
     if (v.status === 'expired') {
-      html += '<div class="outcome-note">该申请在 ' + esc(fmtFull(v.expires_at)) + ' 前未获人工处理，系统已<b>自动拒绝</b>，命令从未执行。</div>';
+      html += '<div class="outcome-note">该申请在 ' + esc(fmtFull(v.expires_at)) + ' 前未获人工处理，系统已<b>自动拒绝</b>，' + (v.kind === 'db' ? 'SQL 从未执行。' : '命令从未执行。') + '</div>';
     }
     if (v.decision_note && v.status !== 'rejected') {
       html += '<div class="outcome-note"><b>审批备注：</b>' + esc(v.decision_note) + '</div>';
@@ -1656,10 +1720,15 @@
 
   function renderApprovalCard(v) {
     const pending = v.status === 'pending';
+    const isDb = v.kind === 'db';
     const envName = v.environment_name || '';
     const hostLabel = (envName ? envName + ' / ' : '') + v.host_name;
-    let html = '<article class="approval-card ' + esc(v.status) + '" data-key="approval-' + esc(v.id) + '">' +
+    const targetLabel = isDb
+      ? ((envName ? envName + ' / ' : '') + (v.datasource_name || '数据源') + (v.database ? ' · 数据库 ' + v.database : ''))
+      : hostLabel;
+    let html = '<article class="approval-card ' + esc(v.status) + (isDb ? ' db' : '') + '" data-key="approval-' + esc(v.id) + '">' +
       '<div class="approval-head"><div class="approval-head-left">' + approvalBadge(v.status) +
+        (isDb ? '<span class="approval-kind-chip db">' + icon('database', 12) + ' 数据库写入</span>' : '') +
         '<span class="approval-id">#' + esc(v.id.slice(0, 8)) + '</span><span class="hint">请求方：<b style="color:var(--text-2)">' + esc(v.requester) + '</b>' + (v.source_ip ? ' · ' + esc(v.source_ip) : '') + '</span></div>';
     if (pending) {
       html += '<div class="approval-timer">' + icon('clock', 14) + '<span class="countdown" data-expires="' + esc(v.expires_at) + '">--:--</span><span>后自动拒绝</span></div>';
@@ -1667,14 +1736,16 @@
       html += '<div class="hint">' + esc(fmtFull(v.decided_at || v.created_at)) + '</div>';
     }
     html += '</div>' +
-      '<div class="approval-target">' + icon('server', 15) + '<b>' + esc(hostLabel) + '</b><span class="muted">· 申请于 ' + esc(fmtFull(v.created_at)) + '</span><span class="muted">· 截止 ' + esc(fmtFull(v.expires_at)) + '</span></div>' +
-      '<pre class="cmd-block"><span class="prompt">$</span>' + esc(v.command) + '</pre>';
+      '<div class="approval-target">' + icon(isDb ? 'database' : 'server', 15) + '<b>' + esc(targetLabel) + '</b><span class="muted">· 申请于 ' + esc(fmtFull(v.created_at)) + '</span><span class="muted">· 截止 ' + esc(fmtFull(v.expires_at)) + '</span></div>' +
+      '<pre class="cmd-block"><span class="prompt">' + (isDb ? 'SQL' : '$') + '</span>' + esc(v.command) + '</pre>';
     if (v.justification) {
       html += '<div class="justification"><b>申请说明</b>' + esc(v.justification) + '</div>';
     }
     html += '<div class="approval-meta">' +
       '<div class="meta-item"><span class="k">命中规则（' + (v.matches || []).length + '）</span><span class="v">' + (v.matches || []).map(function (m) { return '<span class="badge ' + (m.action === 'block' ? 'danger' : 'purple') + '" style="margin:2px 4px 2px 0">' + esc(m.rule_name) + '</span>'; }).join('') + '</span></div>' +
-      '<div class="meta-item"><span class="k">命令超时 / 输出上限</span><span class="v mono">' + esc(v.timeout_secs) + 's · ' + esc(Math.round((v.max_output_bytes || 0) / 1024)) + ' KB</span></div>' +
+      (isDb
+        ? '<div class="meta-item"><span class="k">执行方式</span><span class="v">批准后由网关在目标数据源执行该 SQL</span></div>'
+        : '<div class="meta-item"><span class="k">命令超时 / 输出上限</span><span class="v mono">' + esc(v.timeout_secs) + 's · ' + esc(Math.round((v.max_output_bytes || 0) / 1024)) + ' KB</span></div>') +
       '</div>';
     if ((v.matches || []).length) {
       html += '<div class="approval-meta" style="margin-top:8px">' + (v.matches || []).map(function (m) {
@@ -1683,9 +1754,11 @@
     }
     if (pending) {
       html += '<div class="approval-actions">' +
-        '<button class="btn btn-approve" type="button" data-action="approval-approve" data-id="' + esc(v.id) + '">' + icon('check', 15) + ' 批准并执行</button>' +
+        '<button class="btn btn-approve" type="button" data-action="approval-approve" data-id="' + esc(v.id) + '">' + icon('check', 15) + (isDb ? ' 批准并执行 SQL' : ' 批准并执行') + '</button>' +
         '<button class="btn btn-danger" type="button" data-action="approval-reject" data-id="' + esc(v.id) + '">' + icon('x', 15) + ' 拒绝</button>' +
-        '<span class="hint">批准后网关将立即在原主机执行上面的完整命令；超时未处理会自动拒绝，命令不会执行。</span></div>';
+        '<span class="hint">' + (isDb
+          ? '批准后网关将立即在目标数据源执行上面的完整 SQL；超时未处理会自动拒绝，SQL 不会执行。'
+          : '批准后网关将立即在原主机执行上面的完整命令；超时未处理会自动拒绝，命令不会执行。') + '</span></div>';
     } else {
       html += renderApprovalOutcome(v);
     }
@@ -1700,13 +1773,13 @@
       ['pending', '待审批', true], ['all', '全部', false], ['approved', '已批准并执行', false],
       ['rejected', '已拒绝', false], ['expired', '超时自动拒绝', false], ['failed', '执行失败', false]
     ];
-    const head = pageHead('审批中心', '命中「人工审批」规则的危险命令会停在这里，等待你确认后由网关执行；超时未处理自动拒绝。',
+    const head = pageHead('审批中心', '命中「人工审批」规则的危险命令与数据库写入会停在这里，等待你确认后由网关执行；超时未处理自动拒绝。',
       '<button class="btn btn-ghost btn-sm" type="button" data-action="approval-refresh">' + icon('refresh', 15) + ' 刷新</button>');
     const tabsHtml = '<div class="tabs">' + tabs.map(function (t) {
       return '<button class="tab' + (filter === t[0] ? ' active' : '') + '" type="button" data-action="approval-filter" data-filter="' + t[0] + '">' + t[1] +
         (t[2] && a.pending_count > 0 ? '<span class="tab-count">' + a.pending_count + '</span>' : '') + '</button>';
     }).join('') + '</div>';
-    const hint = '<div class="flow-hint">' + icon('shield', 15) + '<span><b>拦截</b> 命中危险指令规则，不直接执行</span><span class="flow-sep">→</span><span><b>人工确认</b> 批准后由网关立即执行原命令，或直接拒绝</span><span class="flow-sep">→</span><span><b>超时自动拒绝</b> 截止时间前未处理，系统自动拒绝且命令不执行</span></div>';
+    const hint = '<div class="flow-hint">' + icon('shield', 15) + '<span><b>拦截</b> 命中危险指令规则或危险 SQL，不直接执行</span><span class="flow-sep">→</span><span><b>人工确认</b> 批准后由网关立即执行原命令 / SQL，或直接拒绝</span><span class="flow-sep">→</span><span><b>超时自动拒绝</b> 截止时间前未处理，系统自动拒绝且不执行</span></div>';
     let body;
     if (!a.items || a.items.length === 0) {
       if (filter === 'pending') {
@@ -1717,7 +1790,16 @@
     } else {
       body = '<div class="approval-list">' + a.items.map(renderApprovalCard).join('') + '</div>';
     }
-    return head + renderPolicyCard() + tabsHtml + hint + body;
+    const total = a.total || 0;
+    const limit = a.limit || 30;
+    const offset = a.offset || 0;
+    const pageNo = Math.floor(offset / limit) + 1;
+    const pageCount = Math.max(1, Math.ceil(total / limit));
+    const pager = total > 0 ? '<div class="card" style="margin-top:14px"><div class="pagination" style="border-top:none">' +
+      '<span class="page-info">共 ' + total + ' 条 · 每页 ' + limit + ' 条 · 第 ' + pageNo + ' / ' + pageCount + ' 页</span>' +
+      '<div class="page-btns"><button class="btn btn-sm" type="button" data-action="approval-page" data-dir="prev"' + (offset <= 0 ? ' disabled' : '') + '>上一页</button>' +
+      '<button class="btn btn-sm" type="button" data-action="approval-page" data-dir="next"' + (pageNo >= pageCount ? ' disabled' : '') + '>下一页</button></div></div></div>' : '';
+    return head + renderPolicyCard() + tabsHtml + hint + body + pager;
   }
 
   async function refreshApprovals(silent) {
@@ -1843,17 +1925,25 @@
       '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-refresh">' + icon('refresh', 15) + ' 刷新</button>' +
       '<button class="btn btn-sm" type="button" data-action="audit-export">' + icon('download', 15) + ' 导出 CSV</button>' +
       '<button class="btn btn-danger btn-sm" type="button" data-action="audit-prune">' + icon('trash', 14) + ' 清理旧日志</button>');
-    const filterCard = '<div class="card" style="margin-bottom:16px"><form data-form="audit-filter-form" id="audit-filter-form">' +
-      '<div class="filters-bar" style="border-bottom:none">' +
+    const advCount = (f.level ? 1 : 0) + (f.environment_id ? 1 : 0) + ((f.since && f.since !== 'all') ? 1 : 0);
+    const showAdv = state.auditMoreOpen || advCount > 0;
+    const filterCard = '<div class="card audit-filter-card"><form data-form="audit-filter-form" id="audit-filter-form">' +
+      '<div class="audit-toolbar">' +
         '<div class="search-wrap">' + icon('search', 16) + '<input class="input" name="q" placeholder="搜索命令、动作、主机、数据源、详情…" value="' + esc(f.q) + '" autocomplete="off" /></div>' +
         '<select class="input" name="category" aria-label="类型">' + opts(AUDIT_CATEGORIES, f.category) + '</select>' +
         '<select class="input" name="status" aria-label="状态">' + opts(AUDIT_STATUSES, f.status) + '</select>' +
+        '<button class="btn btn-ghost btn-sm audit-more-btn' + (showAdv ? ' open' : '') + '" type="button" data-action="audit-toggle-advanced" aria-expanded="' + (showAdv ? 'true' : 'false') + '">' + icon('chevron', 13) + ' 更多筛选' + (advCount ? '<span class="audit-more-badge">' + advCount + '</span>' : '') + '</button>' +
+        '<span style="flex:1"></span>' +
+        '<button class="btn btn-dark btn-sm" type="submit">' + icon('filter', 14) + ' 查询</button>' +
+        '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-reset">重置</button>' +
+      '</div>' +
+      '<div class="audit-advanced' + (showAdv ? '' : ' hidden') + '">' +
         '<select class="input" name="level" aria-label="级别">' + opts(AUDIT_LEVELS, f.level) + '</select>' +
         '<select class="input" name="environment_id" aria-label="环境">' + envOpts + '</select>' +
         '<select class="input" name="since" aria-label="时间范围">' + opts(AUDIT_SINCE, f.since) + '</select>' +
-        '<button class="btn btn-dark btn-sm" type="submit">' + icon('filter', 14) + ' 查询</button>' +
-        '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-reset">重置</button>' +
-      '</div></form></div>';
+        '<span class="hint">高级筛选：级别 / 环境 / 时间范围</span>' +
+      '</div>' +
+      '</form></div>';
 
     let table = '';
     const items = state.audit.items || [];
@@ -2016,21 +2106,51 @@
    * MCP access page (endpoint config + tokens) & policy card
    * ==================================================================== */
 
+  function mcpEndpointInfo(s) {
+    const all = String((s && s.mcp_url) || '');
+    const base = all.replace(/\/mcp\/?$/, '');
+    const hasBase = base && base !== all;
+    return { all: all, ssh: hasBase ? base + '/mcp/ssh' : '', db: hasBase ? base + '/mcp/db' : '' };
+  }
+
   function renderMcpPage() {
     const s = state.settings;
     if (!s) return loadingHtml();
-    const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + s.mcp_url + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
-    const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + s.mcp_url + ' --token <MCP_TOKEN>';
-    const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('plug', 17) + ' MCP 接入</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div></div>' +
+    const tokens = state.tokens || { tokens: [], editable: false, token_mode: 'stored', max_tokens: 50 };
+    const items = tokens.tokens || [];
+    const enabledCount = items.filter(function (t) { return t.status === 'active'; }).length;
+    const tab = state.mcpTab === 'tokens' ? 'tokens' : 'connect';
+    const head = pageHead('MCP 接入', '查看 MCP 端点与客户端接入配置，并为不同 AI 客户端分配独立令牌。',
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
+    const tabs = '<div class="tabs">' +
+      '<button class="tab' + (tab === 'connect' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="connect">' + icon('plug', 14) + ' 接入信息</button>' +
+      '<button class="tab' + (tab === 'tokens' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="tokens">' + icon('key', 14) + ' 令牌管理<span class="tab-count token-count">' + items.length + '</span></button>' +
+      '</div>';
+    if (tab === 'tokens') {
+      return head + tabs + renderTokensCard();
+    }
+    const eps = mcpEndpointInfo(s);
+    const sample = '{\n  "mcpServers": {\n    "ssh-gateway": {\n      "type": "http",\n      "url": "' + eps.all + '",\n      "headers": { "Authorization": "Bearer <MCP_TOKEN>" }\n    }\n  }\n}';
+    const stdioCmd = 'ssh-mcp-gateway mcp --endpoint ' + eps.all + ' --token <MCP_TOKEN>';
+    const epRow = function (name, url, desc) {
+      return '<div class="mcp-endpoint-row"><div class="ep-meta"><div class="ep-name">' + esc(name) + '</div><div class="ep-desc">' + esc(desc) + '</div></div>' +
+        '<div class="copy-row" style="flex:1 1 240px;min-width:0;margin:0"><code>' + esc(url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>';
+    };
+    const mcpCard = '<div class="card"><div class="card-head"><div><h2>' + icon('plug', 17) + ' 接入信息</h2><p>支持 Streamable HTTP 的客户端可直接连接；仅支持 stdio 的客户端可用内置桥接命令。</p></div>' +
+      '<button class="btn btn-sm" type="button" data-action="mcp-tab" data-tab="tokens">' + icon('key', 14) + ' 令牌管理</button></div>' +
       '<div class="card-body form-stack">' +
-        '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="copy-row"><code>' + esc(s.mcp_url) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(s.mcp_url) + '" title="复制端点">' + icon('copy', 15) + '</button></div></div>' +
-        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre><div class="hint" style="margin-top:6px">把 <code class="inline-code">&lt;MCP_TOKEN&gt;</code> 替换为下方「MCP 令牌管理」中为对应客户端创建的令牌。</div></div>' +
+        '<div class="mcp-token-summary"><div><b>已配置 ' + items.length + ' 个令牌</b><span class="hint"> · ' + enabledCount + ' 个生效中</span><span class="hint"> · 客户端使用 <code class="inline-code">Authorization: Bearer &lt;令牌&gt;</code> 鉴权</span></div>' +
+          '<button class="btn btn-sm" type="button" data-action="mcp-tab" data-tab="tokens">' + icon('key', 14) + ' 查看与新建令牌</button></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">Streamable HTTP 端点</div><div class="mcp-endpoints">' +
+          epRow('统一端点 /mcp', eps.all, '按令牌权限暴露全部工具（SSH + 数据库）') +
+          (eps.ssh ? epRow('SSH 专用 /mcp/ssh', eps.ssh, '仅 SSH 工具；令牌需具备 ssh 权限') : '') +
+          (eps.db ? epRow('数据库专用 /mcp/db', eps.db, '仅数据库工具；令牌需具备 db:read 或 db:write 权限') : '') +
+        '</div></div>' +
+        '<div><div class="field-label" style="margin-bottom:6px">客户端配置示例（Streamable HTTP）</div><pre class="code-sample">' + esc(sample) + '</pre><div class="hint" style="margin-top:6px">把 <code class="inline-code">&lt;MCP_TOKEN&gt;</code> 替换为「令牌管理」中为对应客户端创建的令牌；令牌的权限范围决定该客户端可见的工具。</div></div>' +
         '<div><div class="field-label" style="margin-bottom:6px">stdio 桥接命令</div><div class="copy-row light"><code>' + esc(stdioCmd) + '</code><button class="icon-btn sm" type="button" data-action="copy-text" data-copy="' + esc(stdioCmd) + '" title="复制命令">' + icon('copy', 15) + '</button></div>' +
           '<div class="hint" style="margin-top:6px">用于只支持 stdio 的 MCP 客户端：本机启动桥接进程，把 stdin/stdout 上的 JSON-RPC 转发到网关。</div></div>' +
       '</div></div>';
-    const head = pageHead('MCP 接入', '查看 MCP 端点与客户端接入配置，并为不同 AI 客户端分配独立令牌。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
-    return head + '<div class="stack">' + mcpCard + renderTokensCard() + '</div>';
+    return head + tabs + mcpCard;
   }
 
   function renderPolicyCard() {
@@ -2325,7 +2445,7 @@
     const editable = !!t.editable;
     let rows = '';
     if (!items.length) {
-      rows = '<div class="empty compact"><b>' + (editable ? '还没有 MCP 令牌' : '没有数据库令牌') + '</b><p>' + (editable ? '新建令牌后即可接入 MCP 客户端；至少需要保留一个启用的令牌。' : '当前 MCP 访问令牌来自启动参数或环境变量；移除覆盖并重启后可在此创建和管理令牌。') + '</p></div>';
+      rows = '<div class="empty compact"><b>还没有 MCP 令牌</b><p>' + (editable ? '新建令牌后即可接入 MCP 客户端；至少需要保留一个启用的令牌。' : '当前 MCP 访问令牌来自启动参数或环境变量；移除覆盖并重启后可在此创建和管理令牌。') + '</p></div>';
     } else {
       rows = items.map(function (tk) {
         const st = TOKEN_STATUS[tk.status] || { label: tk.status, cls: 'neutral' };
@@ -2339,7 +2459,7 @@
           : '尚未使用';
         return '<div class="token-item" data-key="token-' + esc(tk.id) + '">' +
           '<div class="token-item-main">' +
-            '<div class="token-item-title"><b class="token-name">' + esc(tk.name) + '</b><span class="badge ' + st.cls + '"><span class="dot"></span>' + st.label + '</span>' + (tk.is_default ? '<span class="badge outline">默认</span>' : '') + '</div>' +
+            '<div class="token-item-title"><b class="token-name">' + esc(tk.name) + '</b><span class="badge ' + st.cls + '"><span class="dot"></span>' + st.label + '</span>' + (tk.is_default ? '<span class="badge outline">默认</span>' : '') + scopeBadges(tk.scopes) + '</div>' +
             '<div class="token-item-hint"><code class="mono-sm">' + esc(tk.hint) + '</code>' + (tk.note ? '<span class="token-item-note" title="' + esc(tk.note) + '">' + esc(tk.note) + '</span>' : '') + '</div>' +
             '<div class="token-item-meta">' +
               '<span title="最近一次使用时间">' + icon('clock', 12) + esc(usage) + '</span>' +
@@ -2355,7 +2475,7 @@
     return '<div class="card"><div class="card-head"><div><h2>' + icon('key', 17) + ' MCP 令牌管理</h2><p>为不同 AI 客户端分配独立令牌；审计日志的操作者与审批申请人会显示令牌名称（如 <code class="inline-code">mcp:Cursor</code>）。</p></div>' +
       '<button class="btn btn-primary btn-sm" type="button" data-action="open-add-token"' + (editable ? '' : ' disabled title="当前由启动参数 / 环境变量覆盖，无法新建"') + '>' + icon('plus', 14) + ' 新建令牌</button></div>' +
       '<div class="card-body">' + banner + '<div class="token-list">' + rows + '</div>' +
-      '<div class="hint" style="margin-top:12px">令牌明文只在创建或轮换时显示一次，之后仅保留前缀指纹与哈希；停用、轮换或删除后对应客户端立即失效。最多 ' + esc(t.max_tokens || 50) + ' 个令牌，且至少保留一个启用的令牌。</div>' +
+      '<div class="hint" style="margin-top:12px">令牌明文只在创建或轮换时显示一次，之后仅保留前缀指纹与哈希；停用、轮换或删除后对应客户端立即失效。权限范围：SSH（主机查看、命令执行与重连）、数据库只读（数据源、表结构、只读查询）、数据库写入（execute_write，危险操作默认审批）。最多 ' + esc(t.max_tokens || 50) + ' 个令牌，且至少保留一个启用的令牌。</div>' +
       '</div></div>';
   }
 
@@ -2729,6 +2849,11 @@
       body: '<form data-form="token-form" id="token-form" autocomplete="off"><div class="form-stack">' +
         '<div class="field"><label>令牌名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="48" placeholder="例如：Cursor / Claude Desktop / CI-Bot" /><div class="hint">用于标识调用来源，审计日志「操作者」会显示为 <code class="inline-code">mcp:名称</code>；名称唯一（不区分大小写）。</div></div>' +
         '<div class="field"><label>备注</label><input class="input" name="note" maxlength="200" placeholder="可选，例如：张三开发机上的 Cursor" /></div>' +
+        '<div class="field"><label>权限范围 <span class="req">*</span></label><div class="token-scope-grid">' +
+          '<label class="check-row"><input type="checkbox" name="scope" value="ssh" checked /><span><b>SSH</b><span>主机查看、命令执行与重连</span></span></label>' +
+          '<label class="check-row"><input type="checkbox" name="scope" value="db:read" checked /><span><b>数据库只读</b><span>列出数据源、库表结构与只读查询</span></span></label>' +
+          '<label class="check-row"><input type="checkbox" name="scope" value="db:write" checked /><span><b>数据库写入</b><span>execute_write；危险写操作默认需要人工审批</span></span></label>' +
+        '</div><div class="hint">只授予客户端实际需要的权限；例如只读分析客户端可只勾选「数据库只读」，它无法看到 SSH 或写入工具。</div></div>' +
         '<div class="field"><label>有效期</label><div class="input-affix"><input class="input" type="number" name="expires_in_days" min="0" max="3650" placeholder="留空或 0 表示永不过期" /><span class="affix">天</span></div><div class="hint">超过有效期后该令牌自动失效（1–3650 天），之后可在列表中修改或清除有效期。</div></div>' +
         '<div class="form-error hidden"></div>' +
         '</div></form>',
@@ -2743,7 +2868,9 @@
     const name = String(fd.get('name') || '').trim();
     const note = String(fd.get('note') || '').trim();
     const daysRaw = String(fd.get('expires_in_days') || '').trim();
+    const scopes = fd.getAll('scope').map(function (x) { return String(x); });
     if (!name) { showFormError(form, '请输入令牌名称'); return; }
+    if (!scopes.length) { showFormError(form, '至少选择一个权限范围'); return; }
     let days = null;
     if (daysRaw !== '') {
       days = Number(daysRaw);
@@ -2755,7 +2882,7 @@
     const btn = form.querySelector('button[type=submit]');
     setBtnLoading(btn, true, '创建中…');
     try {
-      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days } });
+      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days, scopes: scopes } });
       showNewTokenModal(res.token, res.item, 'MCP 访问令牌已创建', '请立即复制保存；关闭后将不再显示完整明文');
       toast('令牌「' + ((res.item && res.item.name) || name) + '」已创建', 'success');
     } catch (err) {
@@ -3049,6 +3176,8 @@
         toast('自定义规则已更新', 'success');
       } else {
         await api('/rules/custom', { method: 'POST', body: payload });
+        state.ruleTab = 'custom';
+        state.rulePage.custom = 9999;
         toast('自定义规则已创建', 'success');
       }
       closeModal();
@@ -3289,6 +3418,34 @@
       case 'ds-reconnect': await datasourceAction(id, 'reconnect', el); break;
       case 'ds-clear-filters': state.datasourceFilters = { q: '', env: '', type: '', state: 'all' }; renderPage(); break;
       case 'toggle-policy': state.policyCollapsed = !state.policyCollapsed; renderPage(); break;
+      case 'mcp-tab': state.mcpTab = el.dataset.tab === 'tokens' ? 'tokens' : 'connect'; renderPage(); break;
+      case 'rule-tab': state.ruleTab = el.dataset.tab === 'custom' ? 'custom' : 'builtin'; renderPage(); break;
+      case 'rule-page': {
+        const tab = el.dataset.tab === 'custom' ? 'custom' : 'builtin';
+        state.rulePage[tab] = Math.max(0, (state.rulePage[tab] || 0) + (el.dataset.dir === 'prev' ? -1 : 1));
+        renderPage();
+        break;
+      }
+      case 'approval-page': {
+        const lim = state.approvals.limit || 30;
+        state.approvals.offset = el.dataset.dir === 'prev' ? Math.max(0, (state.approvals.offset || 0) - lim) : (state.approvals.offset || 0) + lim;
+        await refreshApprovals(false);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      }
+      case 'host-page': state.hostPage = Math.max(0, (state.hostPage || 0) + (el.dataset.dir === 'prev' ? -1 : 1)); updateHostsTableOnly(); break;
+      case 'ds-page': state.dsPage = Math.max(0, (state.dsPage || 0) + (el.dataset.dir === 'prev' ? -1 : 1)); updateDsTableOnly(); break;
+      case 'audit-toggle-advanced': {
+        const card = el.closest('.audit-filter-card');
+        const adv = card && card.querySelector('.audit-advanced');
+        if (adv) {
+          const open = adv.classList.toggle('hidden') === false;
+          el.classList.toggle('open', open);
+          el.setAttribute('aria-expanded', open ? 'true' : 'false');
+          state.auditMoreOpen = open;
+        }
+        break;
+      }
       case 'edit-host': {
         const host = (state.hosts || []).find(function (h) { return h.id === id; });
         if (host) openHostModal(host);
@@ -3389,12 +3546,12 @@
   async function onChange(e) {
     const t = e.target;
     if (!t) return;
-    if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; updateHostsTableOnly(); return; }
-    if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; updateHostsTableOnly(); return; }
+    if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
+    if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
     if (t.id === 'ds-type') { toggleDsTypeFields(t.closest('form')); return; }
-    if (t.id === 'ds-filter-env') { state.datasourceFilters.env = t.value; updateDsTableOnly(); return; }
-    if (t.id === 'ds-filter-type') { state.datasourceFilters.type = t.value; updateDsTableOnly(); return; }
-    if (t.id === 'ds-filter-state') { state.datasourceFilters.state = t.value; updateDsTableOnly(); return; }
+    if (t.id === 'ds-filter-env') { state.datasourceFilters.env = t.value; state.dsPage = 0; updateDsTableOnly(); return; }
+    if (t.id === 'ds-filter-type') { state.datasourceFilters.type = t.value; state.dsPage = 0; updateDsTableOnly(); return; }
+    if (t.id === 'ds-filter-state') { state.datasourceFilters.state = t.value; state.dsPage = 0; updateDsTableOnly(); return; }
     if (t.dataset && t.dataset.change === 'toggle-builtin-rule') { await toggleBuiltinRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
     if (t.dataset && t.dataset.change === 'update-auto-check') { await handleUpdateAutoChange(t); return; }
@@ -3405,10 +3562,12 @@
     if (!t) return;
     if (t.id === 'host-search') {
       state.hostFilters.q = t.value;
+      state.hostPage = 0;
       updateHostsTableOnly();
     }
     if (t.id === 'ds-search') {
       state.datasourceFilters.q = t.value;
+      state.dsPage = 0;
       updateDsTableOnly();
     }
   }

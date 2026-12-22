@@ -835,3 +835,54 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
   .ds-endpoint, .ds-err { max-width: 190px; }
   .policy-summary { padding-left: 16px; padding-right: 16px; }
 }
+
+/* ---- Policy card collapse (stage 2 UI) ---- */
+.policy-card.collapsed .policy-body { display: none; }
+.policy-card.collapsed .policy-summary { border-bottom: none; }
+
+/* ---- MCP page tabs & endpoints ---- */
+.tab .tab-count.token-count { background: #dbe7f3; color: #2f4f73; }
+.mcp-endpoints { display: grid; gap: 8px; }
+.mcp-endpoint-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); flex-wrap: wrap; }
+.mcp-endpoint-row .ep-meta { flex: 1 1 200px; min-width: 0; }
+.mcp-endpoint-row .ep-name { font-weight: 700; font-size: 13px; color: var(--text); }
+.mcp-endpoint-row .ep-desc { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+.mcp-endpoint-row .copy-row { margin: 0; }
+.mcp-token-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.mcp-token-summary > div { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+
+/* ---- Token scope badges & selector ---- */
+.scope-badges { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.scope-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #ecf2f9; color: #2f4f73; border: 1px solid #cfdeee; white-space: nowrap; }
+.scope-badge.scope-ssh { background: #eaf6ef; color: #1d5c3c; border-color: #c4e5d2; }
+.scope-badge.scope-db-write { background: #fdf0e3; color: #8a4b0f; border-color: #f3d6b4; }
+.token-scope-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.token-scope-grid .check-row { margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+
+/* ---- Audit compact filters ---- */
+.audit-filter-card { margin-bottom: 12px; }
+.audit-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; }
+.audit-toolbar .search-wrap { position: relative; flex: 1 1 220px; min-width: 180px; max-width: 420px; }
+.audit-toolbar .search-wrap .ico { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--text-3); pointer-events: none; }
+.audit-toolbar .search-wrap input { padding-left: 32px; }
+.audit-toolbar .input, .audit-toolbar select, .audit-advanced select { height: 32px; font-size: 12.5px; padding-top: 0; padding-bottom: 0; }
+.audit-toolbar select { width: auto; min-width: 106px; }
+.audit-advanced { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 12px 10px; }
+.audit-advanced select { width: auto; min-width: 120px; }
+.audit-advanced.hidden { display: none; }
+.audit-more-btn { display: inline-flex; align-items: center; gap: 4px; }
+.audit-more-btn .ico { transition: transform .15s ease; transform: rotate(0deg); }
+.audit-more-btn.open .ico { transform: rotate(90deg); }
+.audit-more-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--accent-2, #2563eb); color: #fff; font-size: 10.5px; font-weight: 700; margin-left: 2px; }
+
+/* ---- Database approval ---- */
+.approval-kind-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); white-space: nowrap; }
+.approval-kind-chip.db { background: #eef4fb; border-color: #cfe0f2; color: #2f4f73; }
+.db-outcome { margin-top: 10px; padding: 12px 14px; border-radius: 11px; background: var(--green-soft); border: 1px solid #b8e4c8; color: #0f5e34; font-size: 12.5px; line-height: 1.7; word-break: break-word; }
+.db-outcome .ico { vertical-align: -2px; }
+
+@media (max-width: 680px) {
+  .audit-toolbar select { flex: 1 1 120px; }
+  .mcp-endpoint-row { align-items: stretch; }
+  .mcp-endpoint-row .copy-row { flex-basis: 100%; }
+}

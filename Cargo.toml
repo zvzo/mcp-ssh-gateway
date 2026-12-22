@@ -33,13 +33,13 @@ mongodb = { version = "3", default-features = false, features = ["compat-3-0-0",
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 russh = "0.66"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "chrono", "uuid", "json"] }
 subtle = "2"
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
 thiserror = "2"

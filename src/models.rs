@@ -546,6 +546,8 @@ impl ApprovalStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalView {
     pub id: String,
+    /// `ssh` (remote command) or `db` (database write statement).
+    pub kind: String,
     pub created_at: String,
     pub expires_at: String,
     pub status: ApprovalStatus,
@@ -553,6 +555,11 @@ pub struct ApprovalView {
     pub host_name: String,
     pub environment_id: Option<String>,
     pub environment_name: Option<String>,
+    /// Target datasource for `kind = "db"` approvals.
+    pub datasource_id: Option<String>,
+    pub datasource_name: Option<String>,
+    /// Target database / schema for `kind = "db"` approvals (optional).
+    pub database: Option<String>,
     pub requester: String,
     pub source_ip: Option<String>,
     pub justification: Option<String>,
@@ -563,7 +570,10 @@ pub struct ApprovalView {
     pub decided_at: Option<String>,
     pub decided_by: Option<String>,
     pub decision_note: Option<String>,
+    /// SSH execution outcome (`kind = "ssh"`).
     pub result: Option<ExecOutcome>,
+    /// Database write outcome (`kind = "db"`).
+    pub db_result: Option<DbExecResult>,
     pub error: Option<String>,
 }
 
@@ -580,6 +590,7 @@ pub struct ApprovalPage {
 #[derive(Debug, Clone)]
 pub struct ApprovalRow {
     pub id: String,
+    pub kind: String,
     pub created_at: String,
     pub expires_at: String,
     pub status: String,
@@ -587,6 +598,9 @@ pub struct ApprovalRow {
     pub host_name: String,
     pub environment_id: Option<String>,
     pub environment_name: Option<String>,
+    pub datasource_id: Option<String>,
+    pub datasource_name: Option<String>,
+    pub database: Option<String>,
     pub requester: String,
     pub source_ip: Option<String>,
     pub justification: Option<String>,
@@ -605,11 +619,20 @@ impl ApprovalRow {
     pub fn into_view(self) -> ApprovalView {
         let status = ApprovalStatus::parse(&self.status).unwrap_or(ApprovalStatus::Pending);
         let matches: Vec<RuleMatch> = serde_json::from_value(self.matches).unwrap_or_default();
-        let result: Option<ExecOutcome> = self
-            .result
-            .and_then(|v| serde_json::from_value(v).ok());
+        let (result, db_result) = if self.kind == "db" {
+            let db_result = self
+                .result
+                .and_then(|v| serde_json::from_value::<DbExecResult>(v).ok());
+            (None, db_result)
+        } else {
+            let result = self
+                .result
+                .and_then(|v| serde_json::from_value::<ExecOutcome>(v).ok());
+            (result, None)
+        };
         ApprovalView {
             id: self.id,
+            kind: self.kind,
             created_at: self.created_at,
             expires_at: self.expires_at,
             status,
@@ -617,6 +640,9 @@ impl ApprovalRow {
             host_name: self.host_name,
             environment_id: self.environment_id,
             environment_name: self.environment_name,
+            datasource_id: self.datasource_id,
+            datasource_name: self.datasource_name,
+            database: self.database,
             requester: self.requester,
             source_ip: self.source_ip,
             justification: self.justification,
@@ -628,6 +654,7 @@ impl ApprovalRow {
             decided_by: self.decided_by,
             decision_note: self.decision_note,
             result,
+            db_result,
             error: self.error,
         }
     }
@@ -646,6 +673,75 @@ pub const MAX_TOKEN_NAME_CHARS: usize = 48;
 pub const MAX_TOKEN_NOTE_CHARS: usize = 200;
 pub const MAX_TOKEN_TTL_DAYS: i64 = 3650;
 
+/// Capability scopes a token can be granted. A token may only call tools
+/// covered by its scopes; `tools/list` is filtered accordingly as well.
+pub const SCOPE_SSH: &str = "ssh";
+pub const SCOPE_DB_READ: &str = "db:read";
+pub const SCOPE_DB_WRITE: &str = "db:write";
+pub const ALL_TOKEN_SCOPES: &[&str] = &[SCOPE_SSH, SCOPE_DB_READ, SCOPE_DB_WRITE];
+
+pub fn scope_label(scope: &str) -> &'static str {
+    match scope {
+        SCOPE_SSH => "SSH（主机查看、命令执行与重连）",
+        SCOPE_DB_READ => "数据库只读（数据源、表结构、只读查询）",
+        SCOPE_DB_WRITE => "数据库写入（execute_write，危险操作需审批）",
+        _ => "未知权限",
+    }
+}
+
+/// Validate and canonicalise a scope list. `None` means "all scopes" for
+/// backwards compatibility with clients that do not send scopes yet.
+pub fn normalize_token_scopes(input: Option<&[String]>) -> Result<Vec<String>, String> {
+    let Some(raw) = input else {
+        return Ok(ALL_TOKEN_SCOPES.iter().map(|s| s.to_string()).collect());
+    };
+    let mut picked: Vec<String> = Vec::new();
+    for item in raw {
+        let s = item.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        if !ALL_TOKEN_SCOPES.contains(&s.as_str()) {
+            return Err(format!(
+                "不支持的令牌权限范围：{item}（可选：{}）",
+                ALL_TOKEN_SCOPES.join("、")
+            ));
+        }
+        if !picked.contains(&s) {
+            picked.push(s);
+        }
+    }
+    if picked.is_empty() {
+        return Err("至少需要为令牌选择一个权限范围".into());
+    }
+    // Canonical order regardless of the input order.
+    Ok(ALL_TOKEN_SCOPES
+        .iter()
+        .filter(|s| picked.iter().any(|p| p == *s))
+        .map(|s| s.to_string())
+        .collect())
+}
+
+/// Parse the comma separated `scopes` column stored in SQLite.
+pub fn parse_scopes_column(raw: &str) -> Vec<String> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| ALL_TOKEN_SCOPES.contains(&s.as_str()))
+        .collect();
+    if list.is_empty() {
+        // Fail closed towards SSH-only if a row is ever corrupted, instead of
+        // silently granting DB access.
+        vec![SCOPE_SSH.to_string()]
+    } else {
+        list
+    }
+}
+
+pub fn scopes_column(scopes: &[String]) -> String {
+    scopes.join(",")
+}
+
 /// Stored MCP token row. The secret itself is never stored: only its SHA-256
 /// hash (for verification) and a short fingerprint hint (for display).
 #[derive(Debug, Clone)]
@@ -662,6 +758,8 @@ pub struct McpTokenRow {
     pub last_used_at: Option<String>,
     pub last_used_ip: Option<String>,
     pub expires_at: Option<String>,
+    /// Capability scopes granted to this token (subset of `ALL_TOKEN_SCOPES`).
+    pub scopes: Vec<String>,
 }
 
 impl McpTokenRow {
@@ -699,6 +797,7 @@ impl McpTokenRow {
             last_used_at: self.last_used_at.clone(),
             last_used_ip: self.last_used_ip.clone(),
             expires_at: self.expires_at.clone(),
+            scopes: self.scopes.clone(),
         }
     }
 }
@@ -721,6 +820,8 @@ pub struct McpTokenView {
     pub last_used_at: Option<String>,
     pub last_used_ip: Option<String>,
     pub expires_at: Option<String>,
+    /// Capability scopes granted to this token (e.g. `["ssh","db:read"]`).
+    pub scopes: Vec<String>,
 }
 
 pub fn validate_token_name(raw: &str) -> Result<String, String> {
@@ -1134,6 +1235,88 @@ impl DataSourceRow {
         DbAccessMode::parse(&self.mode).unwrap_or(DbAccessMode::Readonly)
     }
 
+    fn database_allowed(&self, database: &str) -> bool {
+        self.allowed_databases.is_empty()
+            || self
+                .allowed_databases
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(database))
+    }
+
+    /// Resolve and authorise the target database for a tool call.
+    ///
+    /// - `None` means "use the datasource's default database".
+    /// - Enforces the `allowed_databases` allow-list (when configured).
+    /// - SQLite only has the `main` database.
+    pub fn resolve_database(&self, requested: Option<&str>) -> Result<Option<String>, String> {
+        let req = requested.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(r) = req {
+            if r.chars().count() > 128 || r.chars().any(|c| c.is_control()) {
+                return Err("数据库名称不合法".into());
+            }
+        }
+        match self.db_type() {
+            DbType::Sqlite => {
+                if let Some(r) = req {
+                    if !r.eq_ignore_ascii_case("main") {
+                        return Err("SQLite 仅支持 main 数据库".into());
+                    }
+                }
+                if !self.database_allowed("main") {
+                    return Err(
+                        "SQLite 数据源未在 allowed_databases 中允许 main 数据库".into()
+                    );
+                }
+                Ok(None)
+            }
+            DbType::Postgres => {
+                let eff = req
+                    .or_else(|| {
+                        if self.database_name.is_empty() {
+                            None
+                        } else {
+                            Some(self.database_name.as_str())
+                        }
+                    })
+                    .unwrap_or("postgres");
+                if !self.database_allowed(eff) {
+                    return Err(format!(
+                        "数据库 {eff} 不在该数据源允许访问的列表（allowed_databases）中"
+                    ));
+                }
+                Ok(Some(eff.to_string()))
+            }
+            _ => {
+                let eff = req.or_else(|| {
+                    if self.database_name.is_empty() {
+                        None
+                    } else {
+                        Some(self.database_name.as_str())
+                    }
+                });
+                match eff {
+                    Some(db) => {
+                        if !self.database_allowed(db) {
+                            return Err(format!(
+                                "数据库 {db} 不在该数据源允许访问的列表（allowed_databases）中"
+                            ));
+                        }
+                        Ok(Some(db.to_string()))
+                    }
+                    None => {
+                        if !self.allowed_databases.is_empty() {
+                            return Err(format!(
+                                "请通过 database 参数指定数据库（允许：{}）",
+                                self.allowed_databases.join("、")
+                            ));
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
     /// Resolve the effective SQLite file path (relative paths are rooted at the data dir).
     pub fn sqlite_path_resolved(&self, data_dir: &std::path::Path) -> std::path::PathBuf {
         let p = std::path::PathBuf::from(&self.sqlite_path);
@@ -1260,6 +1443,62 @@ pub struct DataSourceView {
     pub created_at: String,
     pub updated_at: String,
     pub runtime: DataSourceRuntime,
+}
+
+// ---------------------------------------------------------------------------
+// Database query / write results (MCP DB tools)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbQueryResult {
+    pub columns: Vec<String>,
+    /// Row values as JSON (null / number / bool / string).
+    pub rows: Vec<Vec<Value>>,
+    pub row_count: usize,
+    /// True when more rows existed than the configured limit.
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub statement_kind: String,
+    /// Columns whose values were replaced by `***` because of masking rules.
+    pub masked_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbExecResult {
+    pub statement_kind: String,
+    pub affected_rows: u64,
+    pub duration_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbTableInfo {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub name: String,
+    /// table | view | materialized_view | system | collection ...
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub primary_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbTableDescription {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub table: String,
+    pub columns: Vec<DbColumnInfo>,
+    #[serde(default)]
+    pub indexes: Vec<String>,
 }
 
 #[cfg(test)]

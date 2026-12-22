@@ -2,12 +2,13 @@
 
 用 Rust 实现的安全、可审计的 **SSH MCP 网关**：把多环境、多主机的 SSH 访问收敛为一个带持久连接池、保活、危险指令拦截、人工审批与完整审计的 MCP 服务，并内置中文管理控制台。
 
-- **MCP 服务端**：Streamable HTTP（`POST /mcp`），另提供 `mcp` 子命令把 stdio 桥接到 HTTP，兼容只支持 stdio 的客户端。
+- **MCP 服务端**：Streamable HTTP（`POST /mcp`），并按能力拆分 `/mcp/ssh`（仅 SSH）与 `/mcp/db`（仅数据库）端点；另提供 `mcp` 子命令把 stdio 桥接到 HTTP，兼容只支持 stdio 的客户端。
 - **连接池与保活**：每台主机独立 supervisor 维护持久 SSH 连接，心跳保活，连续失败判定失效并指数退避自动重连。
-- **数据库数据源（基础设施）**：支持 PostgreSQL、MySQL、SQL Server、SQLite、MongoDB、Redis 的接入配置、连接测试与保活（与 SSH 主机同样的 supervisor 模型）；当前阶段提供管理界面与 REST API，数据库查询类 MCP 工具将在后续阶段开放。
+- **数据库数据源与 MCP 工具**：支持 PostgreSQL、MySQL、SQL Server、SQLite 的数据源配置、连接测试、保活，以及 `list_datasources / list_databases / list_tables / describe_table / query_readonly / execute_write` 六个 MCP 工具；MongoDB、Redis 当前支持接入配置、连接测试与保活（MCP 工具暂未开放）。
+- **SQL 护栏与审批**：只读查询受限只读语句与数据源脱敏/行数/超时配置；危险写入（DDL、权限变更、无有效 WHERE 的 UPDATE/DELETE、WHERE 恒真、MERGE/CALL/COPY 等）默认不执行，生成审批单由管理员在审批中心批准后执行。
 - **危险指令拦截**：14 条内置规则 + 自定义关键字 / 正则规则；可要求**人工审批**或直接**阻止**。
-- **审批工作流**：命中审批规则的命令不执行，生成审批单；管理员在界面批准后由网关执行原命令并回填结果；超时无人处理自动拒绝（命令不执行）。
-- **多 MCP 令牌**：按 AI 客户端分配命名令牌（如 `Cursor`、`Claude Desktop`），支持有效期、停用/启用、轮换与删除；审计操作者与审批申请人显示为 `mcp:<令牌名>`，一眼区分是哪个客户端在操作。
+- **审批工作流**：命中审批规则的 SSH 命令与危险 SQL 不执行，生成审批单；管理员在界面批准后由网关执行原命令 / SQL 并回填结果；超时无人处理自动拒绝（不执行）。
+- **多 MCP 令牌与权限范围**：按 AI 客户端分配命名令牌（如 `Cursor`、`Claude Desktop`），可为每个令牌勾选权限范围（`ssh` / `db:read` / `db:write`），支持有效期、停用/启用、轮换与删除；审计操作者与审批申请人显示为 `mcp:<令牌名>`。
 - **审计日志**：命令执行、连接/保活（SSH 与数据库）、审批、策略、MCP 调用、配置与认证全部落库，可筛选、查看详情、导出 CSV、按保留天数自动清理。
 - **内置管理 UI**：总览、主机、数据库、环境、审批中心（含审批准入策略）、拦截规则、审计日志、MCP 接入、设置；`--no-ui` 可完全关闭。
 
@@ -56,7 +57,17 @@
 
 ### 2. 接入 MCP 客户端
 
-在 **MCP 接入** 页可以查看 MCP / REST 端点、复制客户端配置，并管理多 MCP 令牌。
+**MCP 接入** 页默认显示「接入信息」标签：包括端点、客户端配置示例与 stdio 桥接命令；「令牌管理」标签单独管理所有令牌。
+
+三个 Streamable HTTP 端点：
+
+| 端点 | 暴露的工具 | 令牌要求 |
+| --- | --- | --- |
+| `/mcp` | 按令牌权限范围过滤后的全部工具（SSH + 数据库） | 具备任一 scope |
+| `/mcp/ssh` | 仅 SSH 工具 | 需要 `ssh` scope |
+| `/mcp/db` | 仅数据库工具 | 需要 `db:read` 或 `db:write` |
+
+令牌缺少端点所需权限时返回 HTTP 403（JSON-RPC 错误码 `-32003`）并记录 `security / mcp.forbidden` 审计；未携带或携带无效令牌返回 HTTP 401（`security / mcp.unauthorized`）。`tools/list` 只返回当前令牌权限允许的工具，调用越权工具会返回 `status: forbidden`。
 
 支持 Streamable HTTP 的客户端：
 
@@ -101,6 +112,22 @@
 
 `ssh_exec` 返回的 `status`：`executed`（已执行）、`approval_required`（命中审批规则，未执行）、`blocked`（命中阻止规则，未执行）、`error`。执行结果包含 `exit_code`、`stdout`、`stderr`、截断标记、`timed_out`、`duration_ms`。
 
+数据库工具（`datasource` 支持数据源名称、ID 或 `环境/数据源`，重名时用 `environment` 消歧）：
+
+| 工具 | 所需 scope | 说明 | 关键参数 |
+| --- | --- | --- | --- |
+| `list_datasources` | `db:read` | 列出数据源（不含密码），含环境、类型、访问模式、状态、允许库、脱敏列与限制 | `environment` |
+| `list_databases` | `db:read` | 列出指定数据源可访问的数据库（按 `allowed_databases` 过滤） | `datasource`、`environment` |
+| `list_tables` | `db:read` | 列出表与视图（含 schema、类型），默认最多 500 条 | `datasource`、`database`、`schema`、`environment`、`limit` |
+| `describe_table` | `db:read` | 查看表的列定义与索引 | `datasource`、`table`、`database`、`schema`、`environment` |
+| `query_readonly` | `db:read` | 执行单条只读 SQL（SELECT / SHOW / DESCRIBE / EXPLAIN），返回列、行、截断标记、耗时、脱敏列 | `datasource`、`sql`；可选 `database`、`environment`、`max_rows`(1–10000，受数据源上限约束)、`timeout_secs`(1–300，受数据源超时约束)、`justification` |
+| `execute_write` | `db:write` | 在 `readwrite` 数据源执行单条写入 SQL；危险 SQL 返回 `status: approval_required` 与 `approval_id`，批准后执行 | `datasource`、`sql`；可选 `database`、`environment`、`justification` |
+
+- 数据源须为 `readwrite` 模式才允许 `execute_write`，`readonly` 数据源一律拒绝。
+- `query_readonly` 拒绝写语句、多语句、`EXPLAIN ANALYZE` 与锁/过程调用；结果按 `masked_columns` 脱敏，文本最多展示前 50 行（结构化结果含完整 `rows` 与 `row_count`）。
+- `execute_write` 返回的 `status`：`executed`（已执行）、`approval_required`（危险写入，待审批，未执行）、`error`；`get_approval` 同时兼容 SSH 与数据库审批单（`kind: "db"`，含 `sql`、目标数据源/数据库与 `db_result`）。
+- 令牌权限范围：`ssh`（主机查看、命令执行与重连）、`db:read`（数据源、库表结构、只读查询）、`db:write`（`execute_write`）。新建/修改令牌时可勾选，至少保留一项。
+
 ### 4. 危险指令拦截与人工审批
 
 命令发送到主机前先经规则引擎（内置 14 条 + 自定义规则）：
@@ -108,24 +135,28 @@
 - **内置规则**（可在「拦截规则」页单独启停）：递归删除关键系统目录、格式化文件系统、dd 写块设备、重定向写块设备、关机/重启、fork 炸弹、`kill -9 -1`、下载后管道执行、放宽根目录权限、清空防火墙、账号与提权变更、停关键服务、清历史/日志、清空计划任务。
 - **自定义规则**：关键字（大小写不敏感）或正则，动作可选 `approval`（生成审批单）或 `block`（直接阻止）；命中任意 `block` 规则即整体阻止。
 - **审批流程**：命中 `approval` 规则 → 命令不执行，创建待审批单（默认 300 秒超时）→ 客户端用 `get_approval` 轮询 → 管理员在「审批中心」**批准**后网关执行原命令并回填输出，或**拒绝** → 超时未处理则自动置为 `expired`（拒绝），命令不会执行。
-- 审批超时与审计日志保留天数在 **审批中心** 顶部的「审批与审计策略」卡片中调整；拦截/审批规则本身仍在 **拦截规则** 页维护。
+- **数据库写入审批**：`execute_write` 的 SQL 先经保守词法分析（`sqlguard`）：单语句 `INSERT / UPDATE / DELETE` 且带有效 WHERE 时直接执行并记 `db / exec`；DDL（CREATE/ALTER/DROP/TRUNCATE）、`GRANT/REVOKE`、无 WHERE 或 WHERE 恒真的 UPDATE/DELETE、`MERGE/CALL/COPY` 等危险 SQL 默认生成 `kind=db` 审批单（`status: approval_required` + `approval_id`）。管理员在审批中心卡片上看到「数据库写入」标识、完整 SQL、目标环境/数据源与申请说明，**批准并执行 SQL** 后由网关在目标数据源执行，结果写入 `db_result`；`get_approval` 可查询执行状态与影响行数。
+- 审批超时与审计日志保留天数在 **审批中心** 顶部的「审批与审计策略」卡片中调整（点击卡片标题可展开/收起）；拦截/审批规则本身仍在 **拦截规则** 页维护。
 
 ### 5. 审计日志
 
 所有命令执行、连接/保活、审批流转、规则命中、MCP 调用、配置与认证事件都会落库：
 
-- 管理界面 **审计日志** 页支持按关键字/类型/级别/状态/环境/时间筛选、分页、查看详情抽屉（命令、输出预览、完整 JSON）、导出 CSV、清理旧日志。
+- 管理界面 **审计日志** 页顶部的筛选区默认只占一行（搜索、类型、状态、查询/重置），级别 / 环境 / 时间范围收在「更多筛选」折叠区（已设置高级条件时自动展开并显示数量徽标）；支持分页、查看详情抽屉（命令、输出预览、完整 JSON）、导出 CSV、清理旧日志。
 - 一次命令执行只记一条 `ssh / exec` 记录（来源写入 `detail.via`）；需要审批时另有 `approval / requested`（及 `approved`/`rejected`/`expired`）记录；只读类 MCP 工具调用记 `mcp / tools/call`，带工具名、参数摘要与目标主机。
+- 数据库操作：只读查询记 `db / query`（含 SQL、statement_kind、行数、脱敏列、耗时），立即执行的写入与批准后的数据库写入记 `db / exec`（含影响行数、耗时、审批关联）；数据库审批单的 `approval / requested`、`approval / approved` 记录带 `kind=db`、数据源与 SQL；越权端点/工具调用记 `security / mcp.forbidden`。
 - 数据库数据源的操作与保活事件记为 `db` 类别（`connect` / `reconnect` / `disconnect` / `keepalive` / `test`），带数据源 ID 与名称；数据源配置变更记为 `config` 类别（`datasource.created` / `updated` / `deleted`）。导出 CSV 含 `datasource` 列。
 
 ### 6. 设置、接入与策略页面
 
-- **MCP 接入** 页：查看 MCP / REST 端点与客户端配置示例；管理多 MCP 令牌——按 AI 客户端新建命名令牌（可设备注与有效期），明文只显示一次，之后仅保留前缀指纹；支持轮换（旧令牌立即失效）、停用/启用、删除，至少保留一个启用的令牌。接入时将对应令牌填入客户端的 `Authorization: Bearer <令牌>`，审计日志「操作者」与审批单申请人会显示 `mcp:<令牌名>`。
+- **MCP 接入** 页分「接入信息」「令牌管理」两个标签：默认进入「接入信息」，展示三个端点（`/mcp`、`/mcp/ssh`、`/mcp/db`）、令牌摘要与客户端配置示例、stdio 桥接命令；切到「令牌管理」可按 AI 客户端新建命名令牌（设备注、有效期与权限范围 `ssh` / `db:read` / `db:write`），明文只显示一次，之后仅保留前缀指纹；支持轮换（旧令牌立即失效）、停用/启用、删除，至少保留一个启用的令牌。接入时将对应令牌填入客户端的 `Authorization: Bearer <令牌>`，审计日志「操作者」与审批单申请人会显示 `mcp:<令牌名>`。
 - 若启动时用 `--mcp-token` / `SSH_MCP_TOKEN` 覆盖，则仅该令牌有效（操作者记为 `mcp:启动参数`），界面中的令牌暂不生效且只读。
-- **审批中心** 顶部的「审批与审计策略」卡片：审批超时、审计保留天数（默认 90 天，0 为永久保留）。
+- **审批中心** 顶部的「审批与审计策略」卡片可展开/收起：审批超时、审计保留天数（默认 90 天，0 为永久保留）；列表中的数据库审批单带「数据库写入」标识、SQL 内容与「批准并执行 SQL」按钮。
+- **拦截规则** 页的「新增规则」按钮位于页面顶部；内置规则与自定义规则分标签展示，规则列表每页 8 条并支持翻页；新建自定义规则后自动切到自定义标签并定位到新规则。
+- 主机、数据库数据源与审批中心列表均提供分页（主机与数据源每页 10 条，审批每页 30 条）。
 - **设置** 页：版本检查与升级、运行信息（监听地址、数据目录、MCP 端点、保活状态等）、修改管理员密码（所有登录会话失效）。忘记密码时停服后以 `--admin-password '新密码'` 启动即可重置。
 
-### 7. 数据库数据源与保活（阶段一：基础设施）
+### 7. 数据库数据源与 MCP 查询 / 写入
 
 在 **数据库** 页添加数据源，每条数据源归属一个环境，支持以下类型：
 
@@ -142,7 +173,7 @@
 - **连接与保活**：每个数据源由独立 supervisor 维护连接，状态包括 `disabled`、`disconnected`、`connecting`、`online`、`degraded`、`reconnecting`、`offline`。保活间隔默认 30 秒（5–600 秒可调），连续失败达到「最大失败次数」（默认 3，1–10 可调）后判定失效并丢弃连接、按 1s→2s→…→60s 指数退避重连；失败期间状态为 `degraded` 并写入 `db / keepalive` 审计。关闭保活时仅在手动操作或配置更新时建立/断开连接，不发送周期探测。
 - **操作**：列表支持按名称、环境、类型、状态筛选；每行提供「测试连接」「连接」「断开」「重连」「编辑」「删除」。弹窗内可勾选「保存前测试连接」先验证草稿配置（复用已存密码，不落审计）；保存修改会按新配置重置连接，启用保活且未停用的数据源会自动重连。
 - **启动行为**：网关启动时自动连接所有启用且开启保活的数据源；禁用（`enabled=false`）的数据源保持 `disabled` 且不参与保活。
-- **当前范围**：本阶段只提供数据源管理界面、REST API 与保活基础设施；数据库查询/写入类 MCP 工具、令牌 scope 与 SQL 危险操作审批联动将在后续阶段接入，在此之前数据库连接不会暴露给 MCP 客户端。
+- **MCP 数据库工具**：已开放 `list_datasources / list_databases / list_tables / describe_table / query_readonly / execute_write`，支持 PostgreSQL、MySQL、SQL Server、SQLite；MongoDB、Redis 目前仅支持连接测试与保活，调用数据库工具会返回「暂不支持」类错误。只读查询拒绝写语句与多语句并受 `max_rows`、超时、`allowed_databases`、`masked_columns` 约束；`execute_write` 仅允许 `readwrite` 数据源，危险 SQL 默认生成审批单（`kind=db`）并在审批中心批准后执行。数据源配置变更或删除会立即作用于 MCP 工具与连接池。
 
 ### 8. 版本检查与升级（GitHub Releases）
 
@@ -161,7 +192,7 @@
 - SSH 密码 / 私钥 / 私钥口令使用 XChaCha20-Poly1305 加密存储，管理密码使用 Argon2 哈希；主密钥位于 `<数据目录>/master.key`（0600）或由 `SSH_MCP_MASTER_KEY` 注入，丢失后需重新录入主机凭据。MCP 令牌仅保存 SHA-256 哈希与前缀指纹（旧版单令牌会自动迁移为「默认令牌」）。
 - 主机密钥策略：`accept_new`（默认，首次信任并固定指纹）、`strict`（必须匹配配置指纹）、`insecure`（不校验，仅测试）。
 - 数据库密码与 SSH 凭据同样使用 XChaCha20-Poly1305 加密存储，任何接口与审计日志都不会回传明文；SQLite 数据源以只读方式打开探测。PostgreSQL / MySQL 优先协商 TLS（`prefer`）；SQLite 路径由管理员显式配置，可指向本机任意可读文件，请仅填写可信路径。SQL Server 当前连接握手会跳过服务器证书校验（`trust_cert`），仅建议在可信内网使用。
-- 数据库数据源当前仅用于管理、测试与保活，尚未通过 MCP 工具暴露查询/写入能力；后续阶段接入时默认对写操作与危险 SQL 走人工审批。
+- 数据库访问通过 MCP 工具与令牌 scope 控制：`readonly` 数据源拒绝一切写入，`execute_write` 仅对 `readwrite` 数据源且具备 `db:write` scope 的令牌开放；危险 SQL（DDL、权限变更、无有效 WHERE 的 UPDATE/DELETE 等）默认不执行，须管理员在审批中心批准后由网关执行。SQL 护栏采用保守词法分析（拒绝多语句、注释混淆等），但生产环境仍建议优先使用只读数据源，并将 `db:write` 令牌仅授予确需写入的客户端。
 - 登录失败按来源 IP 限速（10 分钟内 8 次锁定）；数据目录 0700，数据库、主密钥与凭据文件 0600。
 
 ---

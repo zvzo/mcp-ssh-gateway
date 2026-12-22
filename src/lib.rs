@@ -5,6 +5,7 @@ pub mod audit;
 pub mod crypto;
 pub mod db;
 pub mod dbconn;
+pub mod sqlguard;
 pub mod gateway;
 pub mod mcp;
 pub mod models;
