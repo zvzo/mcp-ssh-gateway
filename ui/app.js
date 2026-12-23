@@ -1434,6 +1434,127 @@
     return head + toolbar + '<div class="card"><div id="ds-table-container">' + renderDsTable() + '</div></div>';
   }
 
+  function parsePgConnString(raw) {
+    let s = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (!s) return { error: '请粘贴 psql 连接串' };
+    if (/^psql(\s|$)/i.test(s)) s = s.replace(/^psql\s*/i, '').trim();
+    if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+      s = s.slice(1, -1).trim();
+    }
+    const out = {};
+    let i = 0;
+    let recognized = 0;
+    const n = s.length;
+    while (i < n) {
+      while (i < n && /\s/.test(s[i])) i++;
+      if (i >= n) break;
+      const keyStart = i;
+      while (i < n && /[A-Za-z0-9_]/.test(s[i])) i++;
+      const key = s.slice(keyStart, i);
+      while (i < n && /\s/.test(s[i])) i++;
+      if (!key || i >= n || s[i] !== '=') {
+        while (i < n && !/\s/.test(s[i])) i++;
+        continue;
+      }
+      i++;
+      while (i < n && /\s/.test(s[i])) i++;
+      let value = '';
+      if (i < n && (s[i] === "'" || s[i] === '"')) {
+        const quote = s[i++];
+        while (i < n) {
+          const ch = s[i];
+          if (ch === '\\' && i + 1 < n) { value += s[i + 1]; i += 2; continue; }
+          if (ch === quote) { i++; break; }
+          value += ch;
+          i++;
+        }
+      } else {
+        const rest = s.slice(i);
+        const next = /\s+[A-Za-z_][A-Za-z0-9_]*\s*=/.exec(rest);
+        if (next && next.index >= 0) {
+          value = rest.slice(0, next.index);
+          i += next.index;
+        } else {
+          value = rest;
+          i = n;
+        }
+        value = value.trim();
+      }
+      const lower = key.toLowerCase();
+      if (lower === 'user' || lower === 'username') { out.username = value; recognized++; }
+      else if (lower === 'password') { out.password = value; recognized++; }
+      else if (lower === 'host' || lower === 'hostaddr') { out.host = value; recognized++; }
+      else if (lower === 'port') { out.port = value; recognized++; }
+      else if (lower === 'dbname' || lower === 'database') { out.database_name = value; recognized++; }
+    }
+    if (!recognized) {
+      return { error: '未识别到连接参数，请使用 psql "user=... password=... host=... dbname=... port=..." 格式' };
+    }
+    if (out.port !== undefined && out.port !== '') {
+      if (!/^\d+$/.test(out.port) || Number(out.port) < 1 || Number(out.port) > 65535) {
+        return { error: '连接串中的端口不合法（需为 1-65535）' };
+      }
+    }
+    return { values: out };
+  }
+
+  function fillDsConnString(form, raw) {
+    if (!form) return;
+    const box = form.querySelector('#ds-conn-msg');
+    const parsed = parsePgConnString(raw);
+    if (parsed.error) {
+      if (box) { box.textContent = parsed.error; box.className = 'hint danger'; }
+      const input = form.querySelector('#ds-conn-string');
+      if (input) input.focus();
+      return;
+    }
+    const v = parsed.values;
+    const filled = [];
+    const setVal = function (name, val, label) {
+      if (val === undefined || val === null || val === '') return;
+      const el = form.querySelector('[name="' + name + '"]');
+      if (!el) return;
+      el.value = String(val);
+      filled.push(label);
+    };
+    const typeEl = form.querySelector('#ds-type');
+    if (typeEl && typeEl.value !== 'postgres') {
+      typeEl.value = 'postgres';
+      toggleDsTypeFields(form);
+    }
+    setVal('host', v.host, '主机');
+    setVal('port', v.port, '端口');
+    setVal('username', v.username, '用户名');
+    if (v.password !== undefined && v.password !== '') {
+      const pw = form.querySelector('[name="password"]');
+      if (pw) { pw.value = String(v.password); filled.push('密码'); }
+    }
+    const testBox = form.querySelector('#ds-test-result');
+    if (testBox) testBox.innerHTML = '';
+    clearFormError(form);
+    // 默认数据库不自动覆盖：仅当连接串中的 dbname 与当前值（留空时为 postgres）不一致时给出建议。
+    const dbEl = form.querySelector('[name="database_name"]');
+    const currentDb = dbEl ? String(dbEl.value || '').trim() : '';
+    const suggestedDb = v.database_name ? String(v.database_name).trim() : '';
+    let dbHint = '';
+    if (suggestedDb && suggestedDb !== (currentDb || 'postgres')) {
+      dbHint = '连接串中的数据库为「' + suggestedDb + '」，与当前默认数据库不同，未自动填入，可按需手动修改「默认数据库」。';
+    }
+    if (!filled.length) {
+      if (box) {
+        box.textContent = dbHint ? '没有可自动填入的字段；' + dbHint : '连接串中没有可填入的字段';
+        box.className = dbHint ? 'hint warn' : 'hint danger';
+      }
+      return;
+    }
+    if (box) {
+      box.textContent = '已填入：' + filled.join('、') + (dbHint ? '。' + dbHint : '');
+      box.className = dbHint ? 'hint warn' : 'hint';
+    }
+    const input = form.querySelector('#ds-conn-string');
+    if (input) input.value = '';
+  }
+
   function toggleDsTypeFields(root) {
     if (!root) return;
     const sel = root.querySelector('#ds-type');
@@ -1475,6 +1596,16 @@
     const pwPlaceholder = editing ? (d.has_password ? '已保存密码，留空保持不变' : '未保存密码，可填写') : '请输入数据库密码（无密码可留空）';
     const body =
       '<form data-form="datasource-form" id="datasource-form" autocomplete="off"><div class="form-stack">' +
+        '<div class="ds-conn-import">' +
+          '<div class="form-section-title">从 psql 连接串快捷填入</div>' +
+          '<div class="field">' +
+            '<div class="input-group">' +
+              '<input class="input mono" id="ds-conn-string" type="text" autocomplete="off" spellcheck="false" aria-label="psql 连接串" placeholder="psql &quot;user=... password=... host=... dbname=... port=5432&quot;" />' +
+              '<button class="btn btn-soft" type="button" data-action="ds-parse-conn">' + icon('zap', 15) + ' 解析填入</button>' +
+            '</div>' +
+            '<div class="hint" id="ds-conn-msg">粘贴连接串后点击解析，自动填入类型、主机、端口、用户名和密码；默认数据库不覆盖，不一致时仅提示建议。</div>' +
+          '</div>' +
+        '</div>' +
         '<input type="hidden" name="id" value="' + esc(editing ? d.id : '') + '" />' +
         '<div><div class="form-section-title">基本信息</div><div class="form-grid">' +
           '<div class="field"><label>所属环境 <span class="req">*</span></label><select class="input" name="environment_id" required>' + envOptions + '</select></div>' +
@@ -1530,8 +1661,18 @@
         '<button class="btn btn-primary" type="submit" form="datasource-form">' + (editing ? '保存修改' : '创建数据源') + '</button>',
       onMount: function (root) {
         toggleDsTypeFields(root);
-        const nameInput = root.querySelector('input[name=name]');
-        if (nameInput) setTimeout(function () { try { nameInput.focus(); } catch (e) { /* ignore */ } }, 50);
+        const connInput = root.querySelector('#ds-conn-string');
+        if (connInput) {
+          connInput.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              const form = connInput.closest('form');
+              if (form) fillDsConnString(form, connInput.value);
+            }
+          });
+        }
+        const focusTarget = connInput || root.querySelector('input[name=name]');
+        if (focusTarget) setTimeout(function () { try { focusTarget.focus(); } catch (e) { /* ignore */ } }, 50);
       }
     });
   }
@@ -3777,6 +3918,13 @@
     if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
     if (action === 'confirm-token-rotate') { e.preventDefault(); await confirmTokenRotate(el, el.dataset.id); return; }
     if (action === 'ds-test-draft') { e.preventDefault(); await dsTestDraft(el); return; }
+    if (action === 'ds-parse-conn') {
+      e.preventDefault();
+      const form = el.closest('form') || document.getElementById('datasource-form');
+      const input = form ? form.querySelector('#ds-conn-string') : null;
+      if (form) fillDsConnString(form, input ? input.value : '');
+      return;
+    }
     if (action === 'show-conn-error') { e.preventDefault(); openConnErrorModal(el.dataset.msg, el.dataset.title); return; }
 
     // If the click is inside a modal, only handle specific modal-related actions above.

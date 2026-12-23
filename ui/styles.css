@@ -460,6 +460,9 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; }
 .form-stack { display: flex; flex-direction: column; gap: 14px; }
 .form-stack > .form-error { margin-top: 0; }
+.ds-conn-import { padding: 12px 14px 13px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.ds-conn-import .form-section-title { margin-top: 0; }
+.ds-conn-import .input-group .btn { height: 40px; flex: none; }
 .form-advanced { border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); overflow: hidden; }
 .form-advanced > summary { display: flex; align-items: center; gap: 8px; padding: 11px 13px; cursor: pointer; list-style: none; user-select: none; }
 .form-advanced > summary::-webkit-details-marker { display: none; }
