@@ -217,7 +217,8 @@ pub async fn login(
             "登录失败次数过多，请 10 分钟后再试",
         ));
     }
-    if input.password.is_empty() || !state.verify_admin_password(&input.password) {
+    let password = input.password.trim();
+    if password.is_empty() || !state.verify_admin_password(password) {
         state.record_login_failure(&throttle_key);
         audit_event(
             &state,
@@ -288,7 +289,9 @@ pub async fn change_password(
     auth: AdminAuth,
     Json(input): Json<ChangePasswordInput>,
 ) -> ApiResult<Response> {
-    if !state.verify_admin_password(&input.current_password) {
+    let current_password = input.current_password.trim();
+    let new_password = input.new_password.trim();
+    if !state.verify_admin_password(current_password) {
         audit_event(
             &state,
             "auth",
@@ -301,14 +304,14 @@ pub async fn change_password(
         );
         return Err(ApiError::bad_request("当前密码不正确"));
     }
-    if let Err(e) = state.set_admin_password(&input.new_password) {
+    if let Err(e) = state.set_admin_password(new_password) {
         return Err(ApiError::bad_request(e));
     }
     state.clear_sessions();
     let session_id = state.create_session();
     // Token secrets are stored hashed only, so only the startup override (whose
     // plaintext is in memory) can be written back to the credentials helper.
-    state.write_credentials(Some(&input.new_password), state.override_token().as_deref());
+    state.write_credentials(Some(new_password), state.override_token().as_deref());
     audit_event(
         &state,
         "config",

@@ -262,12 +262,24 @@ impl HostInput {
             return Err("用户名格式不合法".into());
         }
 
-        let password = self.password.clone().filter(|s| !s.is_empty());
+        let password = self
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let private_key = self
             .private_key
-            .clone()
-            .filter(|s| !s.trim().is_empty());
-        let passphrase = self.passphrase.clone().filter(|s| !s.is_empty());
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let passphrase = self
+            .passphrase
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let keepalive_interval_secs = self
             .keepalive_interval_secs
@@ -1133,7 +1145,12 @@ impl DataSourceInput {
             return Err("默认数据库名不能包含控制字符".into());
         }
 
-        let password = self.password.clone().filter(|s| !s.is_empty());
+        let password = self
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Some(pw) = &password {
             if pw.chars().count() > 512 {
                 return Err("数据库密码过长".into());

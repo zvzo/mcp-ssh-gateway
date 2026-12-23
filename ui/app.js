@@ -241,6 +241,53 @@
     return s.length > n ? s.slice(0, n) + '…' : s;
   }
 
+  // Trim leading / trailing whitespace from user-entered values so copy-paste
+  // accidents (e.g. a trailing space in a username or password) don't cause
+  // confusing auth / connection failures.
+  function trimText(v) {
+    return String(v === null || v === undefined ? '' : v).trim();
+  }
+
+  function trimFieldEl(el) {
+    if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;
+    const type = (el.type || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio' || type === 'hidden' || type === 'file' || type === 'submit' || type === 'button') return;
+    if (typeof el.value !== 'string') return;
+    const trimmed = el.value.trim();
+    if (el.value !== trimmed) el.value = trimmed;
+  }
+
+  function trimFormFields(form) {
+    if (!form) return;
+    form.querySelectorAll('input, textarea').forEach(trimFieldEl);
+  }
+
+  function flatErrorText(msg) {
+    return String(msg === null || msg === undefined ? '' : msg).replace(/\s+/g, ' ').trim();
+  }
+
+  function connErrorButton(msg, title) {
+    const full = String(msg === null || msg === undefined ? '' : msg).trim();
+    if (!full) return '';
+    const flat = flatErrorText(full);
+    return '<button class="conn-err" type="button" data-action="show-conn-error" data-msg="' + esc(full) + '"' +
+      (title ? ' data-title="' + esc(title) + '"' : '') +
+      ' title="' + esc(flat) + '">' + icon('alert', 12) + '<span>' + esc(flat) + '</span></button>';
+  }
+
+  function openConnErrorModal(msg, title) {
+    const full = String(msg === null || msg === undefined ? '' : msg).trim() || '未知错误';
+    openModal({
+      title: title || '连接错误详情',
+      size: 'modal-sm',
+      noAutoFocus: true,
+      body: '<div class="conn-error-detail">' + icon('alert', 16) + '<div class="conn-error-text">' + esc(full) + '</div></div>' +
+        '<div class="hint" style="margin-top:10px">以上为该主机 / 数据源最近一次连接失败时记录的错误信息。</div>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>关闭</button>' +
+        '<button class="btn btn-soft" type="button" data-action="copy-text" data-copy="' + esc(full) + '">' + icon('copy', 14) + ' 复制错误信息</button>'
+    });
+  }
+
   function statusBadge(st) {
     const map = { success: ['success', '成功'], error: ['danger', '失败'], denied: ['danger', '已拒绝'], pending: ['warn', '待处理'] };
     const item = map[st] || ['neutral', st || '—'];
@@ -575,7 +622,8 @@
   async function handleLogin(form) {
     const input = form.querySelector('input[name=password]');
     const btn = form.querySelector('button[type=submit]');
-    const pw = input ? input.value : '';
+    const pw = trimText(input ? input.value : '');
+    if (input && input.value !== pw) input.value = pw;
     if (!pw) { showLoginError('请输入管理员密码'); if (input) input.focus(); return; }
     setBtnLoading(btn, true, '验证中…');
     try {
@@ -1003,11 +1051,13 @@
     const rt = h.runtime || {};
     const st = rt.state || 'disconnected';
     const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
+    const errLine = rt.last_error ? '<span class="ov-conn-err">' + icon('alert', 11) + ' ' + esc(shortText(flatErrorText(rt.last_error), 70)) + '</span>' : '';
     return '<button class="ov-conn-item" type="button" data-action="overview-open-host" data-id="' + esc(h.id) + '"' + title + '>' +
       '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('server', 17) + '</span>' +
       '<span class="ov-conn-main">' +
         '<span class="ov-conn-title">' + esc(h.name) + '<span class="env-pill">' + esc(h.environment_name) + '</span></span>' +
         '<span class="ov-conn-sub mono">' + esc(h.username + '@' + h.host + ':' + h.port) + '</span>' +
+        errLine +
       '</span>' +
       '<span class="ov-conn-state">' + hostStatusBadge(st) + '</span>' +
       '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
@@ -1019,11 +1069,13 @@
     const st = rt.state || 'disconnected';
     const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
     const sub = dbTypeLabel(d.db_type) + ' · ' + dsEndpoint(d);
+    const errLine = rt.last_error ? '<span class="ov-conn-err">' + icon('alert', 11) + ' ' + esc(shortText(flatErrorText(rt.last_error), 70)) + '</span>' : '';
     return '<button class="ov-conn-item" type="button" data-action="overview-open-ds" data-id="' + esc(d.id) + '"' + title + '>' +
       '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('database', 17) + '</span>' +
       '<span class="ov-conn-main">' +
         '<span class="ov-conn-title">' + esc(d.name) + '<span class="env-pill">' + esc(d.environment_name) + '</span></span>' +
         '<span class="ov-conn-sub mono" title="' + esc(sub) + '">' + esc(sub) + '</span>' +
+        errLine +
       '</span>' +
       '<span class="ov-conn-state">' + dbStateBadge(st) + '</span>' +
       '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
@@ -1161,7 +1213,7 @@
       const canConnect = h.enabled && !active;
       const canDisconnect = active;
       const statusLine = rt.last_error
-        ? '<span class="status-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 42)) + '</span>'
+        ? connErrorButton(rt.last_error, h.name + ' · 连接错误')
         : (rt.last_keepalive_at ? '<span class="cell-sub">上次保活 ' + esc(timeAgo(rt.last_keepalive_at)) + '</span>' : '<span class="cell-sub">' + (st === 'online' ? '已连接，等待首次保活' : '—') + '</span>');
       html += '<tr data-key="host-' + esc(h.id) + '">' +
         '<td><div class="cell-main"><b>' + esc(h.name) + '</b><div class="cell-sub"><span class="env-pill">' + esc(h.environment_name) + '</span>' + (h.description ? ' ' + esc(shortText(h.description, 30)) : '') + '</div></div></td>' +
@@ -1271,7 +1323,7 @@
   function dsStateInfo(d) {
     const rt = d.runtime || {};
     const st = rt.state || 'disconnected';
-    if (rt.last_error) return '<span class="ds-err" title="' + esc(rt.last_error) + '">' + esc(shortText(rt.last_error, 44)) + '</span>';
+    if (rt.last_error) return connErrorButton(rt.last_error, (d.name || '数据源') + ' · 连接错误');
     if (st === 'online' || st === 'degraded') {
       const parts = [];
       parts.push(rt.last_keepalive_at ? ('保活 ' + timeAgo(rt.last_keepalive_at)) : '已连接');
@@ -1485,18 +1537,19 @@
   }
 
   function collectDataSourcePayload(form) {
+    trimFormFields(form);
     const fd = new FormData(form);
-    const dbType = String(fd.get('db_type') || 'postgres');
+    const dbType = trimText(fd.get('db_type')) || 'postgres';
     const payload = {
-      environment_id: String(fd.get('environment_id') || ''),
-      name: String(fd.get('name') || '').trim(),
+      environment_id: trimText(fd.get('environment_id')),
+      name: trimText(fd.get('name')),
       db_type: dbType,
-      host: String(fd.get('host') || '').trim(),
+      host: trimText(fd.get('host')),
       port: Number(fd.get('port') || 0),
-      database_name: String(fd.get('database_name') || '').trim(),
-      username: String(fd.get('username') || '').trim(),
-      sqlite_path: String(fd.get('sqlite_path') || '').trim(),
-      mode: String(fd.get('mode') || 'readonly'),
+      database_name: trimText(fd.get('database_name')),
+      username: trimText(fd.get('username')),
+      sqlite_path: trimText(fd.get('sqlite_path')),
+      mode: trimText(fd.get('mode')) || 'readonly',
       max_rows: Number(fd.get('max_rows') || 100),
       timeout_seconds: Number(fd.get('timeout_seconds') || 15),
       connect_timeout_secs: Number(fd.get('connect_timeout_secs') || 10),
@@ -1506,11 +1559,11 @@
       allowed_databases: splitList(fd.get('allowed_databases')),
       masked_columns: splitList(fd.get('masked_columns')),
       enabled: fd.get('enabled') === 'on',
-      description: String(fd.get('description') || '').trim()
+      description: trimText(fd.get('description'))
     };
-    const pw = fd.get('password');
-    if (pw) payload.password = String(pw);
-    return { id: String(fd.get('id') || ''), payload: payload };
+    const pw = trimText(fd.get('password'));
+    if (pw) payload.password = pw;
+    return { id: trimText(fd.get('id')), payload: payload };
   }
 
   function validateDataSourcePayload(p) {
@@ -1536,6 +1589,7 @@
     const box = document.getElementById('ds-test-result');
     if (!form || !box) return;
     clearFormError(form);
+    trimFormFields(form);
     const got = collectDataSourcePayload(form);
     const err = validateDataSourcePayload(got.payload);
     if (err) {
@@ -2941,8 +2995,9 @@
     const outEl = document.getElementById('quick-exec-output');
     const errEl = document.getElementById('quick-exec-error');
     const btn = document.getElementById('quick-exec-submit');
-    const command = cmdEl ? cmdEl.value : '';
-    if (!command.trim()) { showFormError(form, '请输入要执行的命令'); if (cmdEl) cmdEl.focus(); return; }
+    trimFormFields(form);
+    const command = trimText(cmdEl ? cmdEl.value : '');
+    if (!command) { showFormError(form, '请输入要执行的命令'); if (cmdEl) cmdEl.focus(); return; }
     const timeout = Number(timeoutEl ? timeoutEl.value : 60);
     if (!(timeout >= 1 && timeout <= 600)) { showFormError(form, '超时时间必须在 1–600 秒之间'); return; }
     clearFormError(form);
@@ -3351,19 +3406,20 @@
 
   async function handleHostForm(form) {
     clearFormError(form);
+    trimFormFields(form);
     const fd = new FormData(form);
-    const id = fd.get('id');
-    const authType = fd.get('auth_type');
+    const id = trimText(fd.get('id'));
+    const authType = trimText(fd.get('auth_type')) || 'password';
     const payload = {
-      environment_id: fd.get('environment_id'),
-      name: fd.get('name'),
-      host: fd.get('host'),
+      environment_id: trimText(fd.get('environment_id')),
+      name: trimText(fd.get('name')),
+      host: trimText(fd.get('host')),
       port: Number(fd.get('port')),
-      username: fd.get('username'),
+      username: trimText(fd.get('username')),
       auth_type: authType,
-      description: fd.get('description') || '',
-      host_key_policy: fd.get('host_key_policy'),
-      host_key_fingerprint: fd.get('host_key_fingerprint') || '',
+      description: trimText(fd.get('description')),
+      host_key_policy: trimText(fd.get('host_key_policy')),
+      host_key_fingerprint: trimText(fd.get('host_key_fingerprint')),
       keepalive_interval_secs: Number(fd.get('keepalive_interval_secs')),
       keepalive_max_missed: Number(fd.get('keepalive_max_missed')),
       connect_timeout_secs: Number(fd.get('connect_timeout_secs')),
@@ -3373,12 +3429,12 @@
       clear_passphrase: fd.get('clear_passphrase') === 'on'
     };
     if (authType === 'password') {
-      const pw = fd.get('password');
+      const pw = trimText(fd.get('password'));
       if (pw) payload.password = pw;
     } else {
-      const key = fd.get('private_key');
-      if (key && key.trim()) payload.private_key = key;
-      const pp = fd.get('passphrase');
+      const key = trimText(fd.get('private_key'));
+      if (key) payload.private_key = key;
+      const pp = trimText(fd.get('passphrase'));
       if (pp) payload.passphrase = pp;
     }
     if (!payload.name || !payload.host || !payload.username) { showFormError(form, '请填写主机别名、主机地址和登录用户'); return; }
@@ -3407,9 +3463,10 @@
 
   async function handleEnvForm(form) {
     clearFormError(form);
+    trimFormFields(form);
     const fd = new FormData(form);
-    const id = fd.get('id');
-    const payload = { name: fd.get('name'), description: fd.get('description') || '' };
+    const id = trimText(fd.get('id'));
+    const payload = { name: trimText(fd.get('name')), description: trimText(fd.get('description')) };
     if (!payload.name || !String(payload.name).trim()) { showFormError(form, '请输入环境名称'); return; }
     const btn = document.querySelector('button[form="env-form"]');
     setBtnLoading(btn, true, '保存中…');
@@ -3432,11 +3489,12 @@
 
   async function handleRuleForm(form) {
     clearFormError(form);
+    trimFormFields(form);
     const fd = new FormData(form);
-    const id = fd.get('id');
+    const id = trimText(fd.get('id'));
     const payload = {
-      name: fd.get('name'), description: fd.get('description') || '', match_type: fd.get('match_type'),
-      pattern: fd.get('pattern'), action: fd.get('action'), severity: fd.get('severity'), enabled: fd.get('enabled') === 'on'
+      name: trimText(fd.get('name')), description: trimText(fd.get('description')), match_type: trimText(fd.get('match_type')),
+      pattern: trimText(fd.get('pattern')), action: trimText(fd.get('action')), severity: trimText(fd.get('severity')), enabled: fd.get('enabled') === 'on'
     };
     if (!payload.name || !String(payload.name).trim()) { showFormError(form, '请输入规则名称'); return; }
     if (!payload.pattern || !String(payload.pattern).trim()) { showFormError(form, '请输入匹配内容'); return; }
@@ -3462,12 +3520,13 @@
   }
 
   async function handleRuleTest(form) {
+    trimFormFields(form);
     const input = form.querySelector('#rule-test-input');
     const box = document.getElementById('rule-test-result');
     const btn = form.querySelector('button[type=submit]');
-    const value = input ? input.value : '';
+    const value = trimText(input ? input.value : '');
     const isSql = state.ruleTestKind === 'sql';
-    if (!value.trim()) { if (box) box.innerHTML = ''; if (input) input.focus(); return; }
+    if (!value) { if (box) box.innerHTML = ''; if (input) input.focus(); return; }
     setBtnLoading(btn, true, '检测中…');
     try {
       if (isSql) {
@@ -3486,9 +3545,10 @@
   }
 
   async function handleAuditFilter(form) {
+    trimFormFields(form);
     const fd = new FormData(form);
     state.auditFilters = {
-      q: String(fd.get('q') || ''),
+      q: trimText(fd.get('q')),
       category: String(fd.get('category') || ''),
       status: String(fd.get('status') || ''),
       level: String(fd.get('level') || ''),
@@ -3555,10 +3615,11 @@
 
   async function handlePasswordForm(form) {
     clearFormError(form);
+    trimFormFields(form);
     const fd = new FormData(form);
-    const current = String(fd.get('current_password') || '');
-    const next = String(fd.get('new_password') || '');
-    const confirm = String(fd.get('confirm_password') || '');
+    const current = trimText(fd.get('current_password'));
+    const next = trimText(fd.get('new_password'));
+    const confirm = trimText(fd.get('confirm_password'));
     if (!current) { showFormError(form, '请输入当前密码'); return; }
     if (next.length < 8) { showFormError(form, '新密码至少需要 8 个字符'); return; }
     if (next !== confirm) { showFormError(form, '两次输入的新密码不一致'); return; }
@@ -3716,6 +3777,7 @@
     if (action === 'confirm-approval') { e.preventDefault(); await confirmApproval(el); return; }
     if (action === 'confirm-token-rotate') { e.preventDefault(); await confirmTokenRotate(el, el.dataset.id); return; }
     if (action === 'ds-test-draft') { e.preventDefault(); await dsTestDraft(el); return; }
+    if (action === 'show-conn-error') { e.preventDefault(); openConnErrorModal(el.dataset.msg, el.dataset.title); return; }
 
     // If the click is inside a modal, only handle specific modal-related actions above.
     if (el.closest('#modal-root')) return;
@@ -3908,6 +3970,7 @@
   async function onChange(e) {
     const t = e.target;
     if (!t) return;
+    trimFieldEl(t);
     if (t.id === 'host-filter-env') { state.hostFilters.env = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
     if (t.id === 'host-filter-status') { state.hostFilters.status = t.value; state.hostPage = 0; updateHostsTableOnly(); return; }
     if (t.id === 'ds-type') { toggleDsTypeFields(t.closest('form')); return; }
@@ -3953,6 +4016,7 @@
     const form = e.target.closest('form[data-form]');
     if (!form) return;
     e.preventDefault();
+    trimFormFields(form);
     const kind = form.dataset.form;
     try {
       switch (kind) {
