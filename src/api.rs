@@ -2291,10 +2291,17 @@ pub async fn update_lan_access(
 // ---------------------------------------------------------------------------
 
 fn update_error(err: UpdateError) -> ApiError {
+    let user_msg = err.user_message();
     match err {
-        UpdateError::BadRequest(m) => ApiError::bad_request(m),
-        UpdateError::Upstream(m) => ApiError::new(StatusCode::BAD_GATEWAY, "update_failed", m),
-        UpdateError::Internal(m) => ApiError::internal(m),
+        UpdateError::BadRequest(_) => ApiError::bad_request(user_msg),
+        UpdateError::Upstream(detail) => {
+            tracing::warn!("update upstream failure: {detail}");
+            ApiError::new(StatusCode::BAD_GATEWAY, "update_failed", user_msg)
+        }
+        UpdateError::Internal(detail) => {
+            tracing::error!("update internal failure: {detail}");
+            ApiError::internal(user_msg)
+        }
     }
 }
 
@@ -2315,7 +2322,9 @@ pub async fn check_update(
             Ok(Json(result))
         }
         Err(err) => {
-            update::audit_check_failed(&state, "admin", auth.source_ip.as_deref(), err.message());
+            tracing::warn!("manual update check failed: {}", err.message());
+            let msg = err.user_message();
+            update::audit_check_failed(&state, "admin", auth.source_ip.as_deref(), &msg);
             Err(update_error(err))
         }
     }

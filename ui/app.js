@@ -2757,10 +2757,9 @@
       ? '<div class="form-note warn" style="margin-top:10px">' + icon('alert', 15) + '<span>上次检查失败：' + esc(u.last_error) + '</span></div>'
       : '';
     const lastCheck = u.last_check_at
-      ? esc(fmtFull(u.last_check_at)) + ' · ' + esc(timeAgo(u.last_check_at)) + (sourceLabel ? ' · ' + esc(sourceLabel) : '') +
-        (u.last_check_source === 'web' ? ' · 网页回退查询' : '')
+      ? esc(fmtFull(u.last_check_at)) + ' · ' + esc(timeAgo(u.last_check_at)) + (sourceLabel ? ' · ' + esc(sourceLabel) : '')
       : '尚未检查';
-    return '<div class="card"><div class="card-head"><div><h2>' + icon('download', 17) + ' 版本与更新 ' + helpTip('通过 GitHub Releases 检查新版本，仅提示、不自动下载或安装。GitHub API 配额受限时会自动回退网页查询；可用 SSH_MCP_GITHUB_TOKEN / SSH_MCP_UPDATE_REPO / SSH_MCP_UPDATE_FORCE_WEB 调整。') + '</h2></div>' +
+    return '<div class="card"><div class="card-head"><div><h2>' + icon('download', 17) + ' 版本与更新 ' + helpTip('通过 GitHub Releases 检查新版本，仅提示、不自动下载或安装。') + '</h2></div>' +
       '<button class="btn btn-sm" type="button" data-action="update-check">' + icon('refresh', 14) + ' 检查更新</button></div>' +
       '<div class="card-body"><div class="kv-list">' +
         '<div class="kv-list-row"><span class="k">当前版本</span><span class="v mono">v' + esc(u.current_version) + '</span></div>' +

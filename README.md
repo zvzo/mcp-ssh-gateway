@@ -184,12 +184,12 @@
 
 ### 8. 版本检查与升级（GitHub Releases）
 
-- **设置 → 版本与更新** 可随时手动「检查更新」；开启「自动检查更新」后，首次启动及之后每 24 小时在后台检查一次（仅查询 GitHub Releases API，只提示、不自动下载）。
+- **设置 → 版本与更新** 可随时手动「检查更新」；开启「自动检查更新」后，首次启动及之后每 24 小时在后台检查一次（仅查询 GitHub Releases，只提示、不自动下载）。
 - 发现新版本后显示更新说明与发布页链接；点击「下载并升级」需二次确认，随后实时显示下载进度、校验与安装阶段。
 - 下载的发布包必须带 `.sha256` 校验文件，校验通过才会解压并替换当前可执行文件（无写权限时新文件保存在 `<数据目录>/updates/` 并提示手动替换）。
 - 安装完成后可选择「立即重启并更新」（Unix 原地 `exec` 重启，Windows 拉起新进程后退出旧进程），或「下次启动时更新」（不中断当前服务，新版本在下次启动时自动生效）。
-- 环境变量：`SSH_MCP_UPDATE_REPO` 可覆盖仓库（默认取 `Cargo.toml` 的 `repository`），`SSH_MCP_GITHUB_TOKEN` 用于提高 API 配额或访问私有仓库，`SSH_MCP_UPDATE_FORCE_WEB=1` 跳过 API 直接走网页查询。
-- **API 限流（HTTP 403）**：GitHub REST API 匿名调用每 IP 每小时仅 60 次，共享出口 IP 很容易耗尽。此时会自动回退到不占用 API 配额的网页查询（`/releases/latest` 重定向取版本标签 + 探测发布包与 `.sha256` + `/releases.atom` 取更新说明），界面「上次检查」会标注「网页回退查询」，功能不受影响。
+- 环境变量：`SSH_MCP_UPDATE_REPO` 可覆盖仓库（默认取 `Cargo.toml` 的 `repository`），`SSH_MCP_GITHUB_TOKEN` 用于访问私有仓库或提高 API 配额，`SSH_MCP_UPDATE_FORCE_WEB=1` 仅使用网页查询、不尝试 API 兜底。
+- **查询方式**：默认优先使用不占用 API 配额的网页方式（`/releases/latest` 重定向取版本标签 + 探测发布包与 `.sha256` + `/releases.atom` 取更新说明），避免匿名 API 每 IP 每小时 60 次的限流；网页方式失败时才回退 GitHub REST API。检查/升级失败只提示简要原因，详细错误仅记录在服务端日志与审计中。
 
 ---
 

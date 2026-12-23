@@ -63,6 +63,16 @@ impl UpdateError {
             UpdateError::BadRequest(m) | UpdateError::Upstream(m) | UpdateError::Internal(m) => m,
         }
     }
+
+    /// Coarse, user-facing message that avoids leaking upstream details such
+    /// as HTTP status codes, rate-limit hints or filesystem paths.
+    pub fn user_message(&self) -> String {
+        match self {
+            UpdateError::BadRequest(m) => m.clone(),
+            UpdateError::Upstream(_) => "更新服务暂时不可用，请稍后重试".into(),
+            UpdateError::Internal(_) => "更新操作失败，请稍后重试".into(),
+        }
+    }
 }
 
 impl std::fmt::Display for UpdateError {
@@ -372,30 +382,39 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Look up the latest release: GitHub REST API first, then a web fallback
-/// (`/releases/latest` redirect + asset probe + atom feed) which is not
-/// subject to the 60-requests/hour anonymous API rate limit.
+/// Look up the latest release: web first (`/releases/latest` redirect + asset
+/// probe + atom feed), which is not subject to the 60-requests/hour anonymous
+/// API rate limit. The GitHub REST API is only used as a fallback (e.g. when
+/// the web endpoints change or for private repositories).
+///
+/// Set `SSH_MCP_UPDATE_FORCE_WEB=1` to skip the API fallback entirely.
 async fn fetch_latest_release() -> Result<GhRelease, UpdateError> {
-    if std::env::var("SSH_MCP_UPDATE_FORCE_WEB")
+    let force_web = std::env::var("SSH_MCP_UPDATE_FORCE_WEB")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-    {
-        return fetch_latest_release_web().await;
-    }
-    match fetch_latest_release_api().await {
+        .unwrap_or(false);
+    match fetch_latest_release_web().await {
         Ok(release) => Ok(release),
-        Err(api_err) => {
+        Err(web_err) => {
             tracing::warn!(
-                "GitHub Releases API lookup failed ({}); trying web fallback",
-                api_err.message()
+                "GitHub web release lookup failed ({}); trying API fallback",
+                web_err.message()
             );
-            match fetch_latest_release_web().await {
+            if force_web {
+                return Err(web_err);
+            }
+            match fetch_latest_release_api().await {
                 Ok(release) => Ok(release),
-                Err(web_err) => Err(UpdateError::Upstream(format!(
-                    "{}；网页回退查询也失败：{}",
-                    api_err.message(),
-                    web_err.message()
-                ))),
+                Err(api_err) => {
+                    tracing::warn!(
+                        "GitHub Releases API fallback failed: {}",
+                        api_err.message()
+                    );
+                    Err(UpdateError::Upstream(format!(
+                        "{}；API 兜底查询也失败：{}",
+                        web_err.message(),
+                        api_err.message()
+                    )))
+                }
             }
         }
     }
@@ -738,7 +757,9 @@ async fn check_locked(state: &AppState, trigger: &str) -> Result<UpdateState, Up
         }
         Err(e) => {
             // Keep the last known release metadata, only record the failure.
-            st.last_error = Some(e.message().to_string());
+            // Persist a coarse message; keep the detailed cause in logs.
+            tracing::warn!("update check failed: {}", e.message());
+            st.last_error = Some(e.user_message());
             st.last_checked_by = Some(trigger.to_string());
             st.last_check_at = Some(now_rfc3339());
             save_state(state, &st)?;
@@ -842,6 +863,7 @@ async fn background_check(state: &AppState) {
         }
         Err(e) => {
             tracing::warn!("background update check failed: {}", e.message());
+            let msg = e.user_message();
             record_audit(
                 state,
                 "update.check_failed",
@@ -850,8 +872,8 @@ async fn background_check(state: &AppState) {
                 None,
                 json!({
                     "trigger": trigger,
-                    "error": e.message(),
-                    "message": format!("后台检查更新失败：{}", e.message()),
+                    "error": msg,
+                    "message": format!("后台检查更新失败：{msg}"),
                 }),
             );
         }
@@ -1379,12 +1401,16 @@ pub async fn start_install(
         )
         .await
         {
-            let msg = err.message().to_string();
+            tracing::warn!("update install failed: {}", err.message());
+            let msg = match &err {
+                UpdateError::BadRequest(m) => m.clone(),
+                _ => "升级失败，请稍后重试或前往发布页手动下载".to_string(),
+            };
             mutate_job(|job| {
                 job.running = false;
                 job.phase = "failed".into();
                 job.error = Some(msg.clone());
-                job.message = format!("升级失败：{msg}");
+                job.message = msg.clone();
                 job.finished_at = Some(now_rfc3339());
             });
             record_audit(
@@ -1582,6 +1608,22 @@ mod tests {
         assert!(notes.contains("Fix \"x\""), "{notes}");
         assert!(!notes.contains("<"), "tags should be stripped: {notes}");
         assert!(extract_atom_release(atom, "v9.9.9").is_none());
+    }
+
+    #[test]
+    fn upstream_errors_are_sanitized_for_users() {
+        let e = UpdateError::Upstream(
+            "GitHub Releases API 返回 HTTP 403（GitHub API 匿名配额已用尽）".into(),
+        );
+        assert!(e.message().contains("403"));
+        let user = e.user_message();
+        assert!(!user.contains("403"), "{user}");
+        assert!(!user.contains("HTTP"), "{user}");
+        assert!(!user.contains("配额"), "{user}");
+        assert_eq!(
+            UpdateError::BadRequest("已有升级任务正在进行中".into()).user_message(),
+            "已有升级任务正在进行中"
+        );
     }
 
     #[test]
