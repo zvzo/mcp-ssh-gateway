@@ -150,6 +150,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "app-updater"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "futures-util",
+ "hex",
+ "parking_lot",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zip",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4210,6 +4232,7 @@ name = "ssh-mcp-gateway"
 version = "0.0.12"
 dependencies = [
  "anyhow",
+ "app-updater",
  "argon2 0.5.3",
  "axum",
  "base64 0.22.1",

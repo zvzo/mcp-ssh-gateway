@@ -1,0 +1,119 @@
+//! Environment CRUD endpoints.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Environments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub(super) struct EnvironmentInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub(super) async fn list_environments(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+    let envs = state
+        .db()
+        .list_environments()
+        .map_err(|e| ApiError::internal(format!("读取环境失败：{e}")))?;
+    Ok(Json(json!({"environments": envs})))
+}
+
+pub(super) async fn create_environment(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Json(input): Json<EnvironmentInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let name = validate_environment_name(&input.name).map_err(ApiError::bad_request)?;
+    let description = validate_environment_description(input.description.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let envs = state.db().list_environments().map_err(|e| ApiError::internal(e.to_string()))?;
+    if envs.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+        return Err(ApiError::conflict(format!("环境名称已存在：{name}")));
+    }
+    let env = state
+        .db()
+        .create_environment(&name, description.as_deref())
+        .map_err(|e| ApiError::conflict(format!("创建环境失败：{e}")))?;
+    audit_event(
+        &state,
+        "config",
+        "environment.created",
+        "info",
+        "success",
+        "admin",
+        auth.source_ip.as_deref(),
+        json!({"id": env.id, "name": env.name, "description": env.description}),
+    );
+    Ok((StatusCode::CREATED, Json(json!({"environment": env}))))
+}
+
+pub(super) async fn update_environment(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Path(id): Path<String>,
+    Json(input): Json<EnvironmentInput>,
+) -> ApiResult<Json<Value>> {
+    let Some(existing) = state.db().get_environment(&id).map_err(|e| ApiError::internal(e.to_string()))? else {
+        return Err(ApiError::not_found("环境不存在"));
+    };
+    let name = validate_environment_name(&input.name).map_err(ApiError::bad_request)?;
+    let description = validate_environment_description(input.description.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let envs = state.db().list_environments().map_err(|e| ApiError::internal(e.to_string()))?;
+    if envs
+        .iter()
+        .any(|e| e.id != id && e.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(ApiError::conflict(format!("环境名称已存在：{name}")));
+    }
+    let env = state
+        .db()
+        .update_environment(&id, &name, description.as_deref())
+        .map_err(|e| ApiError::conflict(format!("更新环境失败：{e}")))?
+        .ok_or_else(|| ApiError::not_found("环境不存在"))?;
+    audit_event(
+        &state,
+        "config",
+        "environment.updated",
+        "info",
+        "success",
+        "admin",
+        auth.source_ip.as_deref(),
+        json!({"id": env.id, "name": env.name, "before": {"name": existing.name, "description": existing.description}}),
+    );
+    Ok(Json(json!({"environment": env})))
+}
+
+pub(super) async fn delete_environment(
+    State(state): State<AppState>,
+    auth: AdminAuth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let Some(existing) = state.db().get_environment(&id).map_err(|e| ApiError::internal(e.to_string()))? else {
+        return Err(ApiError::not_found("环境不存在"));
+    };
+    if existing.host_count > 0 || existing.datasource_count > 0 {
+        return Err(ApiError::conflict(format!(
+            "环境 {} 下仍有 {} 台主机、{} 个数据库数据源，请先删除或迁移这些资源",
+            existing.name, existing.host_count, existing.datasource_count
+        )));
+    }
+    state
+        .db()
+        .delete_environment(&id)
+        .map_err(|e| ApiError::internal(format!("删除环境失败：{e}")))?;
+    audit_event(
+        &state,
+        "config",
+        "environment.deleted",
+        "info",
+        "success",
+        "admin",
+        auth.source_ip.as_deref(),
+        json!({"id": existing.id, "name": existing.name}),
+    );
+    Ok(Json(json!({"ok": true})))
+}
