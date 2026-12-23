@@ -6,6 +6,7 @@ description = "A secure, auditable SSH gateway for MCP clients with multi-enviro
 license = "MIT"
 repository = "https://github.com/zvzo/mcp-ssh-gateway"
 default-run = "ssh-mcp-gateway"
+build = "build.rs"
 
 [lib]
 name = "ssh_mcp_gateway"

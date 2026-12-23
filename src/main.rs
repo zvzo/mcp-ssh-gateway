@@ -19,7 +19,7 @@ use ssh_mcp_gateway::server;
 #[derive(Debug, Parser)]
 #[command(
     name = "ssh-mcp-gateway",
-    version,
+    version = env!("SSH_MCP_VERSION"),
     about = "安全、可审计的 SSH MCP 网关：多环境多主机连接池、保活、危险指令拦截与人工审批",
     long_about = None,
     args_conflicts_with_subcommands = false

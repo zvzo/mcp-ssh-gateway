@@ -32,7 +32,7 @@ use crate::sqlguard;
 use crate::ssh::SshErrorKind;
 
 pub const SERVER_NAME: &str = "ssh-mcp-gateway";
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SERVER_VERSION: &str = env!("SSH_MCP_VERSION");
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-11-25",

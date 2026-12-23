@@ -2009,7 +2009,7 @@ fn settings_json(state: &AppState) -> Value {
         "base_url": runtime.base_url(),
         "mcp_url": runtime.mcp_url(),
         "ui_enabled": runtime.ui_enabled,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": update::current_version(),
         "data_dir": runtime.data_dir.to_string_lossy(),
         "bind": runtime.bind,
         "started_at": format_iso(state.inner.started_at),
@@ -2368,7 +2368,10 @@ pub async fn restart_restart(
 
 #[derive(Debug, Deserialize)]
 pub struct UpdatePrefsInput {
-    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_check: Option<bool>,
+    #[serde(default)]
+    pub preview_channel: Option<bool>,
 }
 
 pub async fn update_update_settings(
@@ -2376,11 +2379,27 @@ pub async fn update_update_settings(
     auth: AdminAuth,
     Json(input): Json<UpdatePrefsInput>,
 ) -> ApiResult<Json<Value>> {
-    update::set_auto_check(&state, input.auto_check).map_err(update_error)?;
-    update::audit_auto_check_toggled(&state, "admin", auth.source_ip.as_deref(), input.auto_check);
-    if input.auto_check {
-        // If no check happened in the last 24h, run one right away.
-        update::kick_background_check(&state);
+    if input.auto_check.is_none() && input.preview_channel.is_none() {
+        return Err(update_error(UpdateError::BadRequest(
+            "没有需要更新的更新设置".into(),
+        )));
+    }
+    if let Some(auto_check) = input.auto_check {
+        update::set_auto_check(&state, auto_check).map_err(update_error)?;
+        update::audit_auto_check_toggled(&state, "admin", auth.source_ip.as_deref(), auto_check);
+        if auto_check {
+            // If no check happened in the last 24h, run one right away.
+            update::kick_background_check(&state);
+        }
+    }
+    if let Some(preview_channel) = input.preview_channel {
+        update::set_preview(&state, preview_channel).map_err(update_error)?;
+        update::audit_preview_toggled(
+            &state,
+            "admin",
+            auth.source_ip.as_deref(),
+            preview_channel,
+        );
     }
     Ok(Json(update::status_json(&state)))
 }

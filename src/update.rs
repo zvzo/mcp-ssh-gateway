@@ -24,8 +24,16 @@ use crate::gateway::AppState;
 
 /// Setting key: whether the background checker is enabled (`"true"` / `"false"`).
 pub const SETTING_AUTO_CHECK: &str = "update_auto_check";
+/// Setting key: whether `main` preview builds (rolling `preview` prerelease)
+/// are considered when checking for updates.
+pub const SETTING_PREVIEW: &str = "update_preview";
 /// Setting key: JSON snapshot of the last known release and install state.
 pub const SETTING_STATE: &str = "update_state";
+
+/// Tag of the rolling prerelease updated by every push to `main`.
+pub const PREVIEW_TAG: &str = "preview";
+/// File name of the preview build manifest uploaded alongside the archives.
+pub const PREVIEW_MANIFEST_ASSET: &str = "preview.json";
 
 /// Background check interval (startup check + daily).
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 3600;
@@ -107,6 +115,11 @@ pub struct UpdateState {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksum_available: bool,
+    /// Whether `latest_*` describes a `main` preview build instead of a
+    /// tagged stable release.
+    pub latest_is_preview: bool,
+    /// Commit SHA of the preview build (best effort).
+    pub latest_commit: Option<String>,
     /// Latest version already announced via audit log (avoids repeat entries).
     pub notified_version: Option<String>,
     /// Set after a successful install; cleared once the new binary is running.
@@ -118,8 +131,11 @@ pub struct UpdateState {
     pub install_message: Option<String>,
 }
 
+/// Version of the running binary: the Cargo package version for tagged
+/// releases, or the `SSH_MCP_BUILD_VERSION` override embedded by preview
+/// builds (see `build.rs`).
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    env!("SSH_MCP_VERSION")
 }
 
 /// `owner/repo` slug used for GitHub Releases lookups.
@@ -200,6 +216,22 @@ pub fn set_auto_check(state: &AppState, enabled: bool) -> Result<(), UpdateError
         .map_err(|e| UpdateError::Internal(format!("保存自动检查设置失败：{e}")))
 }
 
+/// Whether update checks should include the rolling `preview` prerelease
+/// (latest `main` build). Off by default: only tagged releases are offered.
+pub fn preview_enabled(state: &AppState) -> bool {
+    matches!(
+        state.db().get_setting(SETTING_PREVIEW),
+        Ok(Some(v)) if matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes")
+    )
+}
+
+pub fn set_preview(state: &AppState, enabled: bool) -> Result<(), UpdateError> {
+    state
+        .db()
+        .set_setting(SETTING_PREVIEW, if enabled { "true" } else { "false" })
+        .map_err(|e| UpdateError::Internal(format!("保存预览版更新设置失败：{e}")))
+}
+
 pub fn load_state(state: &AppState) -> UpdateState {
     match state.db().get_setting(SETTING_STATE) {
         Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
@@ -266,6 +298,7 @@ pub fn status_json(state: &AppState) -> Value {
         "repo": repo_slug(),
         "platform": platform_target(),
         "auto_check": auto_check_enabled(state),
+        "preview_channel": preview_enabled(state),
         "check_interval_hours": CHECK_INTERVAL_SECS / 3600,
         "last_check_at": st.last_check_at,
         "last_success_at": st.last_success_at,
@@ -285,6 +318,8 @@ pub fn status_json(state: &AppState) -> Value {
             "asset_url": st.asset_url,
             "asset_size": st.asset_size,
             "checksum_available": st.checksum_available,
+            "is_preview": st.latest_is_preview,
+            "commit": st.latest_commit,
         },
         "restart_required": st.restart_required,
         "restart_deferred": st.restart_deferred,
@@ -315,6 +350,28 @@ struct GhRelease {
     /// Not part of the JSON payload: `api` or `web`.
     #[serde(skip)]
     source: Option<String>,
+    /// Explicit version when it is not `tag_name` (used by the rolling
+    /// `preview` release, whose tag never changes).
+    #[serde(skip)]
+    version: Option<String>,
+    /// Commit SHA for preview builds.
+    #[serde(skip)]
+    commit: Option<String>,
+    /// True when this describes the rolling `main` preview build.
+    #[serde(skip)]
+    is_preview: bool,
+}
+
+/// `preview.json` uploaded with every `main` preview build.
+#[derive(Debug, Deserialize)]
+struct PreviewManifest {
+    version: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    built_at: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -382,33 +439,53 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Look up the latest release: web first (`/releases/latest` redirect + asset
-/// probe + atom feed), which is not subject to the 60-requests/hour anonymous
-/// API rate limit. The GitHub REST API is only used as a fallback (e.g. when
-/// the web endpoints change or for private repositories).
+fn force_web_only() -> bool {
+    std::env::var("SSH_MCP_UPDATE_FORCE_WEB")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Look up the latest stable release: web first (`/releases/latest` redirect +
+/// asset probe + atom feed), which is not subject to the 60-requests/hour
+/// anonymous API rate limit. The GitHub REST API is only used as a fallback
+/// (e.g. when the web endpoints change or for private repositories).
 ///
 /// Set `SSH_MCP_UPDATE_FORCE_WEB=1` to skip the API fallback entirely.
 async fn fetch_latest_release() -> Result<GhRelease, UpdateError> {
-    let force_web = std::env::var("SSH_MCP_UPDATE_FORCE_WEB")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    match fetch_latest_release_web().await {
+    fetch_release_with_fallback(false).await
+}
+
+/// Look up the rolling `preview` prerelease (latest `main` build).
+async fn fetch_preview_release() -> Result<GhRelease, UpdateError> {
+    fetch_release_with_fallback(true).await
+}
+
+async fn fetch_release_with_fallback(preview: bool) -> Result<GhRelease, UpdateError> {
+    let label = if preview { "preview" } else { "release" };
+    let web = if preview {
+        fetch_preview_release_web().await
+    } else {
+        fetch_latest_release_web().await
+    };
+    match web {
         Ok(release) => Ok(release),
         Err(web_err) => {
             tracing::warn!(
-                "GitHub web release lookup failed ({}); trying API fallback",
+                "GitHub {label} web lookup failed ({}); trying API fallback",
                 web_err.message()
             );
-            if force_web {
+            if force_web_only() {
                 return Err(web_err);
             }
-            match fetch_latest_release_api().await {
+            let api = if preview {
+                fetch_preview_release_api().await
+            } else {
+                fetch_latest_release_api().await
+            };
+            match api {
                 Ok(release) => Ok(release),
                 Err(api_err) => {
-                    tracing::warn!(
-                        "GitHub Releases API fallback failed: {}",
-                        api_err.message()
-                    );
+                    tracing::warn!("GitHub {label} API fallback failed: {}", api_err.message());
                     Err(UpdateError::Upstream(format!(
                         "{}；API 兜底查询也失败：{}",
                         web_err.message(),
@@ -420,11 +497,63 @@ async fn fetch_latest_release() -> Result<GhRelease, UpdateError> {
     }
 }
 
+/// Release selected for an update check: the newest stable release, or — when
+/// the preview channel is enabled — the newer of the stable release and the
+/// rolling `preview` build from `main`.
+async fn fetch_candidate_release(preview_channel: bool) -> Result<GhRelease, UpdateError> {
+    if !preview_channel {
+        return fetch_latest_release().await;
+    }
+    let stable = fetch_latest_release().await;
+    let preview = match fetch_preview_release().await {
+        Ok(release) => Some(release),
+        Err(e) => {
+            tracing::debug!("preview release lookup failed: {}", e.message());
+            None
+        }
+    };
+    match (stable, preview) {
+        (Ok(stable), Some(preview)) => {
+            if is_newer(&release_version(&preview), &release_version(&stable)) {
+                Ok(preview)
+            } else {
+                Ok(stable)
+            }
+        }
+        (Ok(stable), None) => Ok(stable),
+        (Err(e), Some(preview)) => {
+            tracing::warn!(
+                "stable release lookup failed ({}); falling back to preview build",
+                e.message()
+            );
+            Ok(preview)
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Version of a release: the explicit override (rolling preview release) or
+/// the tag with any leading `v` stripped.
+fn release_version(release: &GhRelease) -> String {
+    release
+        .version
+        .clone()
+        .unwrap_or_else(|| release.tag_name.trim().trim_start_matches(['v', 'V']).to_string())
+}
+
 async fn fetch_latest_release_api() -> Result<GhRelease, UpdateError> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo_slug());
+    fetch_api_release(
+        &url,
+        "尚未发布任何 GitHub Release（或仓库不存在 / 为私有仓库且未配置 SSH_MCP_GITHUB_TOKEN）",
+    )
+    .await
+}
+
+async fn fetch_api_release(url: &str, not_found: &str) -> Result<GhRelease, UpdateError> {
     let client = http_client(API_TIMEOUT_SECS)?;
     let mut req = client
-        .get(&url)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(token) = github_token() {
@@ -436,9 +565,7 @@ async fn fetch_latest_release_api() -> Result<GhRelease, UpdateError> {
         .map_err(|e| UpdateError::Upstream(format!("无法连接 GitHub：{e}")))?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(UpdateError::Upstream(
-            "尚未发布任何 GitHub Release（或仓库不存在 / 为私有仓库且未配置 SSH_MCP_GITHUB_TOKEN）".into(),
-        ));
+        return Err(UpdateError::Upstream(not_found.to_string()));
     }
     if !status.is_success() {
         let remaining = resp
@@ -484,7 +611,7 @@ fn http_client_no_redirect(timeout_secs: u64) -> Result<reqwest::Client, UpdateE
         .map_err(|e| UpdateError::Upstream(format!("初始化 HTTP 客户端失败：{e}")))
 }
 
-/// Web-based fallback that does not consume GitHub API quota:
+/// Web-based stable release lookup that does not consume GitHub API quota:
 /// 1. `GET /releases/latest` → 302 `Location: .../releases/tag/<tag>`
 /// 2. probe `<asset>.sha256` and the asset itself (`Range: bytes=0-0`) on
 ///    `github.com/<repo>/releases/download/<tag>/<name>` (matched by target)
@@ -518,43 +645,9 @@ async fn fetch_latest_release_web() -> Result<GhRelease, UpdateError> {
         )));
     };
 
-    let target = platform_target();
-    let exts: [&str; 2] = if cfg!(target_os = "windows") {
-        [".zip", ".tar.gz"]
-    } else {
-        [".tar.gz", ".zip"]
-    };
     let client_follow = http_client(API_TIMEOUT_SECS)?;
-    let mut chosen: Option<(GhAsset, bool)> = None;
-    for ext in exts {
-        let name = format!("ssh-mcp-gateway-{target}{ext}");
-        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
-        if let Some((size, has_sum)) = probe_release_asset(&client_follow, &url).await {
-            chosen = Some((
-                GhAsset {
-                    browser_download_url: url,
-                    name,
-                    size: size.unwrap_or(0),
-                },
-                has_sum,
-            ));
-            break;
-        }
-    }
+    let assets = probe_web_assets(&repo, &tag, &client_follow).await;
     let (published_at, notes) = fetch_atom_release(&client_follow, &repo, &tag).await;
-    // Mirror the API shape so `select_asset` can detect the published checksum
-    // file: expose the archive plus its `.sha256` companion.
-    let mut assets: Vec<GhAsset> = Vec::new();
-    if let Some((asset, has_sum)) = &chosen {
-        assets.push(asset.clone());
-        if *has_sum {
-            assets.push(GhAsset {
-                name: format!("{}.sha256", asset.name),
-                browser_download_url: format!("{}.sha256", asset.browser_download_url),
-                size: 0,
-            });
-        }
-    }
     Ok(GhRelease {
         tag_name: tag.clone(),
         name: Some(tag.clone()),
@@ -563,7 +656,149 @@ async fn fetch_latest_release_web() -> Result<GhRelease, UpdateError> {
         published_at,
         assets,
         source: Some("web".into()),
+        version: None,
+        commit: None,
+        is_preview: false,
     })
+}
+
+/// Web-based preview lookup: read the `preview.json` manifest of the rolling
+/// `preview` prerelease, then probe the platform archive next to it.
+async fn fetch_preview_release_web() -> Result<GhRelease, UpdateError> {
+    let repo = repo_slug();
+    let client = http_client(API_TIMEOUT_SECS)?;
+    let manifest_url = format!(
+        "https://github.com/{repo}/releases/download/{PREVIEW_TAG}/{PREVIEW_MANIFEST_ASSET}"
+    );
+    let resp = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Upstream(format!("无法连接 GitHub：{e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(UpdateError::Upstream(
+            "尚未发布预览版构建（main 分支尚未生成 preview 预发布版本）".into(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(UpdateError::Upstream(format!(
+            "GitHub 预览版清单返回 HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let manifest: PreviewManifest = resp
+        .json()
+        .await
+        .map_err(|e| UpdateError::Upstream(format!("解析预览版清单失败：{e}")))?;
+    let version = manifest
+        .version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if version.is_empty() {
+        return Err(UpdateError::Upstream("预览版清单缺少版本号".into()));
+    }
+    let assets = probe_web_assets(&repo, PREVIEW_TAG, &client).await;
+    Ok(GhRelease {
+        tag_name: PREVIEW_TAG.into(),
+        version: Some(version),
+        name: Some("预览版（main 最新构建）".into()),
+        body: manifest.notes.filter(|n| !n.trim().is_empty()),
+        html_url: format!("https://github.com/{repo}/releases/tag/{PREVIEW_TAG}"),
+        published_at: manifest.built_at,
+        assets,
+        source: Some("web".into()),
+        commit: manifest.commit,
+        is_preview: true,
+    })
+}
+
+/// API fallback for the rolling `preview` prerelease: the release payload plus
+/// its `preview.json` asset for the embedded version and commit metadata.
+async fn fetch_preview_release_api() -> Result<GhRelease, UpdateError> {
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/tags/{PREVIEW_TAG}",
+        repo_slug()
+    );
+    let mut release = fetch_api_release(
+        &url,
+        "尚未发布预览版构建（main 分支尚未生成 preview 预发布版本）",
+    )
+    .await?;
+    let manifest_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == PREVIEW_MANIFEST_ASSET)
+        .cloned()
+        .ok_or_else(|| UpdateError::Upstream("预览版发布缺少 preview.json 清单".into()))?;
+    let client = http_client(API_TIMEOUT_SECS)?;
+    let mut req = client.get(&manifest_asset.browser_download_url);
+    if let Some(token) = github_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| UpdateError::Upstream(format!("下载预览版清单失败：{e}")))?;
+    if !resp.status().is_success() {
+        return Err(UpdateError::Upstream(format!(
+            "下载预览版清单失败：HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let manifest: PreviewManifest = resp
+        .json()
+        .await
+        .map_err(|e| UpdateError::Upstream(format!("解析预览版清单失败：{e}")))?;
+    let version = manifest
+        .version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if version.is_empty() {
+        return Err(UpdateError::Upstream("预览版清单缺少版本号".into()));
+    }
+    release.version = Some(version);
+    if let Some(notes) = manifest.notes.filter(|n| !n.trim().is_empty()) {
+        release.body = Some(notes);
+    }
+    release.published_at = manifest.built_at.or(release.published_at);
+    release.commit = manifest.commit;
+    release.is_preview = true;
+    Ok(release)
+}
+
+/// Probe `github.com/<repo>/releases/download/<tag>/<asset>` for the running
+/// platform and mirror the result in the API asset shape: the archive plus
+/// its `.sha256` companion when the checksum file is published.
+async fn probe_web_assets(repo: &str, tag: &str, client: &reqwest::Client) -> Vec<GhAsset> {
+    let target = platform_target();
+    let exts: [&str; 2] = if cfg!(target_os = "windows") {
+        [".zip", ".tar.gz"]
+    } else {
+        [".tar.gz", ".zip"]
+    };
+    for ext in exts {
+        let name = format!("ssh-mcp-gateway-{target}{ext}");
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        if let Some((size, has_sum)) = probe_release_asset(client, &url).await {
+            let mut assets = vec![GhAsset {
+                browser_download_url: url.clone(),
+                name: name.clone(),
+                size: size.unwrap_or(0),
+            }];
+            if has_sum {
+                assets.push(GhAsset {
+                    name: format!("{name}.sha256"),
+                    browser_download_url: format!("{url}.sha256"),
+                    size: 0,
+                });
+            }
+            return assets;
+        }
+    }
+    Vec::new()
 }
 
 /// Returns `(size, checksum_available)` when the asset URL exists.
@@ -727,13 +962,16 @@ async fn check_locked(state: &AppState, trigger: &str) -> Result<UpdateState, Up
     let now = now_rfc3339();
     st.last_check_at = Some(now);
 
-    match fetch_latest_release().await {
+    let preview_channel = preview_enabled(state);
+    match fetch_candidate_release(preview_channel).await {
         Ok(release) => {
             let tag = release.tag_name.trim().to_string();
-            let version = tag.trim_start_matches(['v', 'V']).to_string();
+            let version = release_version(&release);
             let target = platform_target();
             let (asset, checksum_available) = select_asset(&release.assets, target);
             st.last_source = release.source.clone();
+            st.latest_is_preview = release.is_preview;
+            st.latest_commit = release.commit.clone();
             st.latest_version = Some(version.clone());
             st.latest_tag = Some(tag);
             st.release_name = release.name.filter(|n| !n.trim().is_empty());
@@ -841,8 +1079,9 @@ async fn background_check(state: &AppState) {
                     if let Err(e) = save_state(state, &updated) {
                         tracing::warn!("failed to persist update notification: {e}");
                     }
+                    let kind = if updated.latest_is_preview { "预览版" } else { "版本" };
                     tracing::info!(
-                        "new version v{latest} available (running v{})",
+                        "new {kind} v{latest} available (running v{})",
                         current_version()
                     );
                     record_audit(
@@ -854,8 +1093,9 @@ async fn background_check(state: &AppState) {
                         json!({
                             "current_version": current_version(),
                             "latest_version": latest,
+                            "is_preview": updated.latest_is_preview,
                             "release_url": updated.release_url,
-                            "message": format!("发现新版本 v{latest}（当前 v{}）", current_version()),
+                            "message": format!("发现新{kind} v{latest}（当前 v{}）", current_version()),
                         }),
                     );
                 }
@@ -1203,8 +1443,13 @@ pub fn audit_manual_check(state: &AppState, actor: &str, source_ip: Option<&str>
         .pointer("/latest/version")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let is_preview = result
+        .pointer("/latest/is_preview")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kind = if is_preview { "预览版" } else { "版本" };
     let msg = if has_update {
-        format!("手动检查更新：发现新版本 v{latest}（当前 v{}）", current_version())
+        format!("手动检查更新：发现新{kind} v{latest}（当前 v{}）", current_version())
     } else {
         format!("手动检查更新：当前已是最新版本 v{}", current_version())
     };
@@ -1217,6 +1462,7 @@ pub fn audit_manual_check(state: &AppState, actor: &str, source_ip: Option<&str>
         json!({
             "current_version": current_version(),
             "latest_version": if latest.is_empty() { Value::Null } else { json!(latest) },
+            "is_preview": is_preview,
             "has_update": has_update,
             "message": msg,
         }),
@@ -1253,6 +1499,25 @@ pub fn audit_auto_check_toggled(
         json!({
             "auto_check": enabled,
             "message": if enabled { "已开启每日自动检查更新" } else { "已关闭自动检查更新" },
+        }),
+    );
+}
+
+pub fn audit_preview_toggled(
+    state: &AppState,
+    actor: &str,
+    source_ip: Option<&str>,
+    enabled: bool,
+) {
+    record_audit(
+        state,
+        "update.settings_updated",
+        "success",
+        actor,
+        source_ip,
+        json!({
+            "preview_channel": enabled,
+            "message": if enabled { "已开启预览版（main 最新构建）更新检查" } else { "已关闭预览版更新检查" },
         }),
     );
 }
@@ -1736,5 +2001,60 @@ mod tests {
         let archive = buf.into_inner();
         let out = extract_binary("ssh-mcp-gateway.zip", &archive).unwrap();
         assert_eq!(out, b"zip-binary");
+    }
+
+    #[test]
+    fn preview_version_ordering() {
+        assert!(is_newer("0.0.12-preview.42", "0.0.11"));
+        assert!(is_newer("0.0.12-preview.43", "0.0.12-preview.42"));
+        assert!(!is_newer("0.0.12-preview.42", "0.0.12-preview.42"));
+        assert!(is_newer("0.0.12", "0.0.12-preview.42"));
+        assert!(!is_newer("0.0.12-preview.42", "0.0.12"));
+    }
+
+    #[test]
+    fn preview_manifest_parsing() {
+        let m: PreviewManifest = serde_json::from_str(
+            r#"{"version":"0.0.12-preview.7","commit":"abc","built_at":"2026-12-23T00:00:00Z","notes":"- feat: x"}"#,
+        )
+        .unwrap();
+        assert_eq!(m.version, "0.0.12-preview.7");
+        assert_eq!(m.commit.as_deref(), Some("abc"));
+        assert_eq!(m.built_at.as_deref(), Some("2026-12-23T00:00:00Z"));
+        assert_eq!(m.notes.as_deref(), Some("- feat: x"));
+        let minimal: PreviewManifest =
+            serde_json::from_str(r#"{"version":"0.0.12-preview.8"}"#).unwrap();
+        assert!(minimal.commit.is_none());
+        assert!(minimal.notes.is_none());
+    }
+
+    #[test]
+    fn release_version_prefers_manifest_override() {
+        let preview = GhRelease {
+            tag_name: "preview".into(),
+            name: None,
+            body: None,
+            html_url: String::new(),
+            published_at: None,
+            assets: vec![],
+            source: None,
+            version: Some("0.0.12-preview.9".into()),
+            commit: None,
+            is_preview: true,
+        };
+        assert_eq!(release_version(&preview), "0.0.12-preview.9");
+        let stable = GhRelease {
+            tag_name: "v0.0.11".into(),
+            name: None,
+            body: None,
+            html_url: String::new(),
+            published_at: None,
+            assets: vec![],
+            source: None,
+            version: None,
+            commit: None,
+            is_preview: false,
+        };
+        assert_eq!(release_version(&stable), "0.0.11");
     }
 }

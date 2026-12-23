@@ -27,15 +27,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS Intel
+          # macOS Intel（GitHub 的 arm64 macOS runner 经常长时间排队/获取超时，已取消 macOS arm64 构建；
+          # Apple Silicon 可自行从源码构建：cargo build --release）
           - platform: macos-intel
             os: macos-15-intel
             target: x86_64-apple-darwin
-            archive: tar.gz
-          # macOS Apple Silicon
-          - platform: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
             archive: tar.gz
           # Windows x64
           - platform: windows-amd64
@@ -50,6 +46,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      # 推送 main 时生成一个“下一补丁版本 + -preview.<run_number>”的预览版本号并编译进二进制，
+      # 使 main 上的预览构建在版本比较时高于当前正式版、且每次推送都单调递增。
+      # tag 构建不设置该版本号，沿用 Cargo.toml 里的正式版本。
+      - name: Compute preview version
+        id: preview_meta
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          major=${ver%%.*}
+          rest=${ver#*.}
+          minor=${rest%%.*}
+          patch=${rest#*.}
+          echo "version=${major}.${minor}.$((patch + 1))-preview.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -72,6 +84,7 @@ jobs:
         shell: bash
         env:
           AWS_LC_SYS_PREBUILT_NASM: "1"
+          SSH_MCP_BUILD_VERSION: ${{ steps.preview_meta.outputs.version }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (macOS)
@@ -140,3 +153,106 @@ jobs:
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  # 每次推送 main 都滚动更新同一个 preview 预发布版本（不是正式 tag，不占用版本号），
+  # 无 tag 也能下载；应用端开启「接收预览版更新」后即可像正式版本一样校验并一键升级。
+  preview:
+    name: Publish Preview Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute preview version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          major=${ver%%.*}
+          rest=${ver#*.}
+          minor=${rest%%.*}
+          patch=${rest#*.}
+          echo "version=${major}.${minor}.$((patch + 1))-preview.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify checksums and list assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          (cd dist && sha256sum -c *.sha256)
+
+      - name: Generate preview manifest
+        shell: bash
+        env:
+          PREVIEW_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          prev=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -n "$prev" ]; then
+            notes=$(git log --no-merges --pretty='- %s' "${prev}..HEAD" | head -n 20)
+            compare="https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA}"
+          else
+            notes=$(git log --no-merges -n 20 --pretty='- %s')
+            compare=""
+          fi
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg version "$PREVIEW_VERSION" \
+            --arg commit "$GITHUB_SHA" \
+            --arg built_at "$built_at" \
+            --arg notes "$notes" \
+            --arg compare "$compare" \
+            '{version: $version, commit: $commit, built_at: $built_at, notes: $notes, compare: $compare}' \
+            > dist/preview.json
+          {
+            printf 'main 分支最新构建（预览版，不代表稳定版本），每次推送 `main` 自动覆盖更新。\n\n'
+            printf -- '- 版本：`v%s`\n' "$PREVIEW_VERSION"
+            printf -- '- 提交：`%s`\n' "$GITHUB_SHA"
+            printf -- '- 构建时间：%s\n' "$built_at"
+            printf -- '- 工作流运行：%s/%s/actions/runs/%s\n' "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}"
+            if [ -n "$compare" ]; then printf -- '- 变更对比：%s\n' "$compare"; fi
+            printf '\n### 自上个正式版本以来的提交\n\n'
+            printf '%s\n' "${notes:-（无）}"
+            printf '\n> 在管理界面「设置 → 版本与更新」勾选「接收预览版更新」即可检查并升级到此类构建。\n'
+          } > preview-body.md
+
+      - name: Publish rolling preview release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: preview
+          target_commitish: ${{ github.sha }}
+          name: 预览版（main 最新构建）
+          body_path: preview-body.md
+          prerelease: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: dist/*
+
+      # 平台矩阵变化（例如取消 macOS arm64）后，清掉预览版里不再产出的旧资产
+      - name: Prune stale preview assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view preview --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > existing-assets.txt
+          while IFS= read -r name; do
+            [ -z "$name" ] && continue
+            if [ ! -f "dist/$name" ]; then
+              echo "Deleting stale preview asset: $name"
+              gh release delete-asset preview "$name" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done < existing-assets.txt

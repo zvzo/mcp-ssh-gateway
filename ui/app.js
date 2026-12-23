@@ -2739,7 +2739,9 @@
           '</span></div>';
       }
       status = '<div class="update-box has-update">' +
-        '<div class="update-box-head"><span class="badge info"><span class="dot"></span>发现新版本</span><b class="mono">v' + esc(latest.version) + '</b>' + published + '</div>' +
+        '<div class="update-box-head"><span class="badge info"><span class="dot"></span>' + (latest.is_preview ? '发现新预览版' : '发现新版本') + '</span>' +
+          (latest.is_preview ? '<span class="badge purple">main 构建</span>' : '') +
+          '<b class="mono">v' + esc(latest.version) + '</b>' + published + '</div>' +
         notesBlock + warn +
         '<div class="update-actions">' + upgradeBtn + links + '</div>' +
       '</div>';
@@ -2769,6 +2771,7 @@
       '</div>' + status + errorNote +
       '<div id="update-progress">' + progressHtml + '</div>' +
       '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b><span>首次启动及之后每 ' + esc(u.check_interval_hours || 24) + ' 小时检查一次，仅提示不自动下载。</span></span></label>' +
+      '<label class="check-row" style="margin-top:8px"><input type="checkbox" data-change="update-preview"' + (u.preview_channel ? ' checked' : '') + ' /><span><b>接收预览版更新</b><span>勾选后会把 <code class="inline-code">main</code> 分支最新构建（滚动预发布的 <code class="inline-code">preview</code> 版本）也纳入检查，无需等待正式 tag 即可提前升级；关闭时只检查正式 Release。</span></span></label>' +
       '</div></div>';
   }
 
@@ -2831,7 +2834,8 @@
     setBtnLoading(btn, true, '检查中…');
     try {
       state.update = await api('/update/check', { method: 'POST', body: {} });
-      toast(state.update.has_update ? ('发现新版本 v' + state.update.latest.version) : '当前已是最新版本', state.update.has_update ? 'info' : 'success');
+      const latest = state.update.latest || {};
+      toast(state.update.has_update ? ((latest.is_preview ? '发现新预览版 v' : '发现新版本 v') + latest.version) : '当前已是最新版本', state.update.has_update ? 'info' : 'success');
       if (state.route === 'settings') renderPage();
     } catch (err) {
       if (err && err.status === 401) return;
@@ -2937,6 +2941,29 @@
     try {
       state.update = await api('/update/settings', { method: 'PUT', body: { auto_check: enabled } });
       toast(enabled ? '已开启自动检查更新' : '已关闭自动检查更新', 'success');
+      if (state.route === 'settings') renderPage();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      el.checked = !enabled;
+      el.disabled = false;
+      toast(err.message || '保存失败', 'error');
+    }
+  }
+
+  async function handleUpdatePreviewChange(el) {
+    const enabled = !!el.checked;
+    el.disabled = true;
+    try {
+      state.update = await api('/update/settings', { method: 'PUT', body: { preview_channel: enabled } });
+      toast(enabled ? '已开启预览版更新检查' : '已关闭预览版更新检查', 'success');
+      // Re-check right away so the card reflects the newly selected channel.
+      try {
+        state.update = await api('/update/check', { method: 'POST', body: {} });
+      } catch (err) {
+        if (err && err.status === 401) return;
+        toast('检查更新失败：' + (err.message || '未知错误'), 'error');
+        try { state.update = await api('/update'); } catch (e) { /* ignore */ }
+      }
       if (state.route === 'settings') renderPage();
     } catch (err) {
       if (err && err.status === 401) return;
@@ -4216,6 +4243,7 @@
     if (t.dataset && t.dataset.change === 'toggle-sql-rule') { await toggleSqlRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
     if (t.dataset && t.dataset.change === 'update-auto-check') { await handleUpdateAutoChange(t); return; }
+    if (t.dataset && t.dataset.change === 'update-preview') { await handleUpdatePreviewChange(t); return; }
   }
 
   function onInput(e) {
