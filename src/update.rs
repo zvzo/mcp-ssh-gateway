@@ -35,8 +35,8 @@ pub const PREVIEW_TAG: &str = "preview";
 /// File name of the preview build manifest uploaded alongside the archives.
 pub const PREVIEW_MANIFEST_ASSET: &str = "preview.json";
 
-/// Background check interval (startup check + daily).
-pub const CHECK_INTERVAL_SECS: i64 = 24 * 3600;
+/// Background check interval (startup check + every 8 hours).
+pub const CHECK_INTERVAL_SECS: i64 = 8 * 3600;
 const WORKER_TICK_SECS: u64 = 30 * 60;
 const STARTUP_DELAY_SECS: u64 = 5;
 const API_TIMEOUT_SECS: u64 = 20;
@@ -1088,7 +1088,7 @@ fn is_due(st: &UpdateState) -> bool {
 }
 
 /// Spawn the background updater: runs shortly after startup (so first launch
-/// checks automatically) and then re-checks at most once every 24 hours.
+/// checks automatically) and then re-checks at most once every 8 hours.
 pub fn spawn_update_worker(state: &AppState) {
     let st = state.clone();
     let handle = tokio::spawn(async move {
@@ -1564,7 +1564,7 @@ pub fn audit_auto_check_toggled(
         source_ip,
         json!({
             "auto_check": enabled,
-            "message": if enabled { "已开启每日自动检查更新" } else { "已关闭自动检查更新" },
+            "message": if enabled { "已开启自动检查更新（每 8 小时）" } else { "已关闭自动检查更新" },
         }),
     );
 }

@@ -863,7 +863,7 @@ fn spawn_background_workers(state: &AppState) {
     });
     state.spawn_task(retention);
 
-    // Update checker: once after startup (first launch / daily) and then at most once per 24h.
+    // Update checker: once after startup (first launch) and then at most once per 8h.
     crate::update::reconcile_startup(state);
     crate::update::spawn_update_worker(state);
 }

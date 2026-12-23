@@ -2698,7 +2698,7 @@
     if (!u) return '';
     const latest = u.latest || {};
     const platform = u.platform || '';
-    const sourceLabel = { manual: '手动检查', startup: '首次启动后台检查', daily: '每日后台检查' }[u.last_checked_by] || u.last_checked_by || '';
+    const sourceLabel = { manual: '手动检查', startup: '首次启动后台检查', daily: '定时后台检查' }[u.last_checked_by] || u.last_checked_by || '';
     const pendingRestart = !!u.restart_required;
     const pendingVersion = u.installed_version || latest.version || '';
     const releaseLink = '<a class="btn btn-sm" href="' + esc(latest.url || '#') + '" target="_blank" rel="noopener noreferrer">' + icon('arrow', 14) + ' 查看 Release</a>';
@@ -2770,8 +2770,8 @@
         '<div class="kv-list-row"><span class="k">上次检查</span><span class="v" style="font-size:12px">' + lastCheck + '</span></div>' +
       '</div>' + status + errorNote +
       '<div id="update-progress">' + progressHtml + '</div>' +
-      '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b><span>首次启动及之后每 ' + esc(u.check_interval_hours || 24) + ' 小时检查一次，仅提示不自动下载。</span></span></label>' +
-      '<label class="check-row" style="margin-top:8px"><input type="checkbox" data-change="update-preview"' + (u.preview_channel ? ' checked' : '') + ' /><span><b>接收预览版更新</b><span>勾选后，之后检查更新时会把 <code class="inline-code">main</code> 分支最新构建（滚动预发布的 <code class="inline-code">preview</code> 版本）也纳入候选，无需等待正式 tag 即可提前升级；切换本开关本身不会立即检查更新，关闭后只检查正式 Release。</span></span></label>' +
+      '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b></span></label>' +
+      '<label class="check-row" style="margin-top:8px"><input type="checkbox" data-change="update-preview"' + (u.preview_channel ? ' checked' : '') + ' /><span><b>接收预览版更新</b></span></label>' +
       '</div></div>';
   }
 
