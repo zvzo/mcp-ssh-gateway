@@ -2771,7 +2771,7 @@
       '</div>' + status + errorNote +
       '<div id="update-progress">' + progressHtml + '</div>' +
       '<label class="check-row" style="margin-top:12px"><input type="checkbox" data-change="update-auto-check"' + (u.auto_check ? ' checked' : '') + ' /><span><b>自动检查更新</b><span>首次启动及之后每 ' + esc(u.check_interval_hours || 24) + ' 小时检查一次，仅提示不自动下载。</span></span></label>' +
-      '<label class="check-row" style="margin-top:8px"><input type="checkbox" data-change="update-preview"' + (u.preview_channel ? ' checked' : '') + ' /><span><b>接收预览版更新</b><span>勾选后会把 <code class="inline-code">main</code> 分支最新构建（滚动预发布的 <code class="inline-code">preview</code> 版本）也纳入检查，无需等待正式 tag 即可提前升级；关闭时只检查正式 Release。</span></span></label>' +
+      '<label class="check-row" style="margin-top:8px"><input type="checkbox" data-change="update-preview"' + (u.preview_channel ? ' checked' : '') + ' /><span><b>接收预览版更新</b><span>勾选后，之后检查更新时会把 <code class="inline-code">main</code> 分支最新构建（滚动预发布的 <code class="inline-code">preview</code> 版本）也纳入候选，无需等待正式 tag 即可提前升级；切换本开关本身不会立即检查更新，关闭后只检查正式 Release。</span></span></label>' +
       '</div></div>';
   }
 
@@ -2954,16 +2954,10 @@
     const enabled = !!el.checked;
     el.disabled = true;
     try {
+      // Only persist the preference: toggling the preview channel must not
+      // trigger an update check by itself.
       state.update = await api('/update/settings', { method: 'PUT', body: { preview_channel: enabled } });
-      toast(enabled ? '已开启预览版更新检查' : '已关闭预览版更新检查', 'success');
-      // Re-check right away so the card reflects the newly selected channel.
-      try {
-        state.update = await api('/update/check', { method: 'POST', body: {} });
-      } catch (err) {
-        if (err && err.status === 401) return;
-        toast('检查更新失败：' + (err.message || '未知错误'), 'error');
-        try { state.update = await api('/update'); } catch (e) { /* ignore */ }
-      }
+      toast(enabled ? '已开启预览版更新（下次检查更新时生效）' : '已关闭预览版更新', 'success');
       if (state.route === 'settings') renderPage();
     } catch (err) {
       if (err && err.status === 401) return;

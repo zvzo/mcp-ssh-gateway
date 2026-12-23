@@ -131,6 +131,29 @@ pub struct UpdateState {
     pub install_message: Option<String>,
 }
 
+/// Git commit the running binary was built from, embedded by `build.rs`
+/// (`SSH_MCP_BUILD_COMMIT`). `None` for local builds or older binaries.
+pub fn current_commit() -> Option<&'static str> {
+    let commit = env!("SSH_MCP_BUILD_COMMIT").trim();
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit)
+    }
+}
+
+/// Whether both commits are known and identical (case-insensitive).
+fn same_commit(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let a = a.trim();
+            let b = b.trim();
+            !a.is_empty() && a.eq_ignore_ascii_case(b)
+        }
+        _ => false,
+    }
+}
+
 /// Version of the running binary: the Cargo package version for tagged
 /// releases, or the `SSH_MCP_BUILD_VERSION` override embedded by preview
 /// builds (see `build.rs`).
@@ -229,7 +252,30 @@ pub fn set_preview(state: &AppState, enabled: bool) -> Result<(), UpdateError> {
     state
         .db()
         .set_setting(SETTING_PREVIEW, if enabled { "true" } else { "false" })
-        .map_err(|e| UpdateError::Internal(format!("保存预览版更新设置失败：{e}")))
+        .map_err(|e| UpdateError::Internal(format!("保存预览版更新设置失败：{e}")))?;
+    if !enabled {
+        // Drop a cached preview candidate so the UI does not keep offering a
+        // preview build after the channel has been switched off. The next
+        // check (manual or background) will only consider stable releases.
+        let mut st = load_state(state);
+        if st.latest_is_preview && !st.restart_required {
+            st.latest_version = None;
+            st.latest_tag = None;
+            st.release_name = None;
+            st.release_notes = None;
+            st.release_url = None;
+            st.published_at = None;
+            st.asset_name = None;
+            st.asset_url = None;
+            st.asset_size = None;
+            st.checksum_available = false;
+            st.latest_is_preview = false;
+            st.latest_commit = None;
+            st.notified_version = None;
+            save_state(state, &st)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn load_state(state: &AppState) -> UpdateState {
@@ -286,7 +332,11 @@ pub fn status_json(state: &AppState) -> Value {
     let current = current_version();
     // Once a freshly installed binary is waiting for a restart there is no
     // further update to offer: only "restart now" / "apply on next start".
+    // A preview candidate cached while the channel was enabled must not be
+    // offered after the channel has been switched off.
+    let preview_blocked = st.latest_is_preview && !preview_enabled(state);
     let has_update = !st.restart_required
+        && !preview_blocked
         && st
             .latest_version
             .as_deref()
@@ -295,6 +345,7 @@ pub fn status_json(state: &AppState) -> Value {
     let can_self_install = has_update && st.asset_url.is_some() && st.checksum_available;
     json!({
         "current_version": current,
+        "current_commit": current_commit(),
         "repo": repo_slug(),
         "platform": platform_target(),
         "auto_check": auto_check_enabled(state),
@@ -505,8 +556,23 @@ async fn fetch_candidate_release(preview_channel: bool) -> Result<GhRelease, Upd
         return fetch_latest_release().await;
     }
     let stable = fetch_latest_release().await;
+    let current = current_commit();
     let preview = match fetch_preview_release().await {
-        Ok(release) => Some(release),
+        Ok(release) => {
+            // A preview build of the exact commit that is already running is
+            // not an update, even though its `-preview.<n>` version compares
+            // higher (e.g. the release commit was also built by the `main`
+            // preview workflow).
+            if same_commit(release.commit.as_deref(), current) {
+                tracing::debug!(
+                    "preview build {} is from the running commit; ignoring it",
+                    release.commit.as_deref().unwrap_or("")
+                );
+                None
+            } else {
+                Some(release)
+            }
+        }
         Err(e) => {
             tracing::debug!("preview release lookup failed: {}", e.message());
             None
@@ -1605,6 +1671,11 @@ pub async fn start_install(
             "新版本已下载并安装，请先「立即重启并更新」或「下次启动时更新」，无需重复下载".into(),
         ));
     }
+    if st.latest_is_preview && !preview_enabled(state) {
+        return Err(UpdateError::BadRequest(
+            "当前已关闭预览版更新，请开启后重新检查更新".into(),
+        ));
+    }
     let has_update = st
         .latest_version
         .as_deref()
@@ -2056,5 +2127,14 @@ mod tests {
             is_preview: false,
         };
         assert_eq!(release_version(&stable), "0.0.11");
+    }
+
+    #[test]
+    fn same_commit_comparison() {
+        assert!(same_commit(Some("ABC123"), Some("abc123")));
+        assert!(same_commit(Some(" abc123 "), Some("abc123")));
+        assert!(!same_commit(Some("abc123"), Some("abc124")));
+        assert!(!same_commit(Some(""), Some("")));
+        assert!(!same_commit(None, Some("abc123")));
     }
 }

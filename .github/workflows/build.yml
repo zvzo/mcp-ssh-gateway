@@ -85,6 +85,7 @@ jobs:
         env:
           AWS_LC_SYS_PREBUILT_NASM: "1"
           SSH_MCP_BUILD_VERSION: ${{ steps.preview_meta.outputs.version }}
+          SSH_MCP_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (macOS)
@@ -153,6 +154,9 @@ jobs:
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+          # 正式 tag 版本始终作为仓库的 Latest release；preview 为 prerelease，
+          # GitHub 不会把它选为 Latest。
+          make_latest: true
 
   # 每次推送 main 都滚动更新同一个 preview 预发布版本（不是正式 tag，不占用版本号），
   # 无 tag 也能下载；应用端开启「接收预览版更新」后即可像正式版本一样校验并一键升级。
@@ -169,7 +173,22 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 提交本身已打上正式 v* tag（例如发布提交同时推了 main 与 tag）时，
+      # 不再为同一提交生成/刷新 preview 预发布版本，避免“同代码两个版本”的提示。
+      - name: Check whether HEAD is already a release tag
+        id: guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git describe --tags --exact-match --match 'v*' HEAD >/dev/null 2>&1; then
+            echo "HEAD is already tagged with a release version; skipping preview publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download artifacts
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           path: dist
@@ -177,6 +196,7 @@ jobs:
 
       - name: Compute preview version
         id: meta
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -188,6 +208,7 @@ jobs:
           echo "version=${major}.${minor}.$((patch + 1))-preview.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Verify checksums and list assets
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -195,6 +216,7 @@ jobs:
           (cd dist && sha256sum -c *.sha256)
 
       - name: Generate preview manifest
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         env:
           PREVIEW_VERSION: ${{ steps.meta.outputs.version }}
@@ -230,6 +252,7 @@ jobs:
           } > preview-body.md
 
       - name: Publish rolling preview release
+        if: steps.guard.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: preview
@@ -243,6 +266,7 @@ jobs:
 
       # 平台矩阵变化（例如取消 macOS arm64）后，清掉预览版里不再产出的旧资产
       - name: Prune stale preview assets
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
