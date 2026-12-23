@@ -8,7 +8,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
+use chrono::{Local, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -377,11 +377,20 @@ pub async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiRes
     let ds_offline = count_ds(&|s| s == "offline" || s == "reconnecting" || s == "connecting");
     let ds_disabled = count_ds(&|s| s == "disabled");
 
-    let midnight = Utc::now()
+    // "Today" follows the server's local timezone (matching the audit page's
+    // local-midnight filter), then converts to UTC for comparison with stored timestamps.
+    let midnight = Local::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+        .and_then(|naive| naive.and_local_timezone(Local).earliest())
+        .map(|local| local.with_timezone(&Utc))
+        .unwrap_or_else(|| {
+            Utc::now()
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        });
     let midnight_iso = format_iso(midnight);
     let execs_today = state.db().count_execs_since(&midnight_iso).unwrap_or(0);
     let events_today = state.db().count_audit_since(&midnight_iso).unwrap_or(0);

@@ -1259,9 +1259,14 @@ FROM db_datasources d JOIN environments e ON e.id = d.environment_id
         )
     }
 
+    /// Count user-initiated executions since `since_iso`: SSH commands and
+    /// database SQL (both read queries and write executions).
     pub fn count_execs_since(&self, since_iso: &str) -> rusqlite::Result<i64> {
         self.conn.lock().query_row(
-            "SELECT COUNT(*) FROM audit_logs WHERE ts >= ?1 AND category = 'ssh' AND action = 'exec'",
+            "SELECT COUNT(*) FROM audit_logs WHERE ts >= ?1 AND ( \
+                 (category = 'ssh' AND action = 'exec') \
+                 OR (category = 'db' AND action IN ('query', 'exec')) \
+             )",
             params![since_iso],
             |r| r.get(0),
         )
@@ -1737,6 +1742,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn count_execs_includes_ssh_and_database_sql() {
+        let db = Db::open_in_memory().unwrap();
+        for (category, action) in [
+            ("ssh", "exec"),
+            ("ssh", "connect"),
+            ("db", "query"),
+            ("db", "exec"),
+            ("auth", "login"),
+            ("approval", "requested"),
+        ] {
+            db.insert_audit(&AuditEvent::new(category, action, "mcp"))
+                .unwrap();
+        }
+        assert_eq!(
+            db.count_execs_since("2000-01-01T00:00:00.000Z").unwrap(),
+            3
+        );
+        assert_eq!(
+            db.count_execs_since("2999-01-01T00:00:00.000Z").unwrap(),
+            0
+        );
     }
 
     #[test]
