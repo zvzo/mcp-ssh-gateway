@@ -450,6 +450,9 @@ struct SourceConn {
     id: String,
     runtime: RwLock<Rt>,
     desired: AtomicBool,
+    /// Set by a manual disconnect; keepalive and automatic reconnect stay
+    /// paused until an explicit connect/reconnect or config reactivation.
+    manual_disconnect: AtomicBool,
     removed: AtomicBool,
     dirty: AtomicBool,
     /// Set by manual connect/reconnect so the supervisor knows the next connect
@@ -466,6 +469,7 @@ impl SourceConn {
             id: id.to_string(),
             runtime: RwLock::new(Rt::default()),
             desired: AtomicBool::new(false),
+            manual_disconnect: AtomicBool::new(false),
             removed: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             manual_pending: AtomicBool::new(false),
@@ -603,6 +607,7 @@ impl DbSourceManager {
 
     pub async fn on_source_created(self: &Arc<Self>, row: &DataSourceRow) {
         let conn = self.entry(&row.id);
+        conn.manual_disconnect.store(false, Ordering::SeqCst);
         conn.set_rt(|r| {
             *r = Rt::default();
             if !row.enabled {
@@ -639,6 +644,9 @@ impl DbSourceManager {
         let connection_changed = source_connection_changed(previous, row);
         let lifecycle_changed =
             previous.enabled != row.enabled || previous.keepalive_enabled != row.keepalive_enabled;
+        let keepalive_activated =
+            !previous.keepalive_enabled && row.keepalive_enabled && row.enabled;
+        let source_reenabled = !previous.enabled && row.enabled;
         if !connection_changed && !lifecycle_changed {
             tracing::info!(
                 actor,
@@ -652,7 +660,13 @@ impl DbSourceManager {
             }
             return false;
         }
-        let should_connect = row.enabled && row.keepalive_enabled;
+        // Explicitly turning keepalive back on or re-enabling the datasource
+        // lifts a previous manual-disconnect pause; other config edits keep it paused.
+        if keepalive_activated || source_reenabled {
+            conn.manual_disconnect.store(false, Ordering::SeqCst);
+        }
+        let manual_paused = conn.manual_disconnect.load(Ordering::SeqCst);
+        let should_connect = row.enabled && row.keepalive_enabled && !manual_paused;
         conn.dirty.store(true, Ordering::SeqCst);
         conn.manual_pending.store(false, Ordering::SeqCst);
         conn.desired.store(should_connect, Ordering::SeqCst);
@@ -765,6 +779,7 @@ impl DbSourceManager {
             return Ok(row);
         }
         let timeout_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
+        conn.manual_disconnect.store(false, Ordering::SeqCst);
         conn.manual_pending.store(true, Ordering::SeqCst);
         conn.desired.store(true, Ordering::SeqCst);
         if force_reconnect {
@@ -835,6 +850,7 @@ impl DbSourceManager {
     ) -> Result<DataSourceRow, DbError> {
         let row = self.load_source(source_id)?;
         let conn = self.entry(&row.id);
+        conn.manual_disconnect.store(true, Ordering::SeqCst);
         conn.desired.store(false, Ordering::SeqCst);
         conn.dirty.store(false, Ordering::SeqCst);
         conn.manual_pending.store(false, Ordering::SeqCst);
@@ -987,6 +1003,9 @@ impl DbSourceManager {
                 }
             };
 
+            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                conn.desired.store(false, Ordering::SeqCst);
+            }
             if !conn.desired.load(Ordering::SeqCst) {
                 let want = if row.enabled { "disconnected" } else { "disabled" };
                 if probe.take().is_some() {
@@ -1059,6 +1078,21 @@ impl DbSourceManager {
                 };
                 match attempt {
                     Ok(p) => {
+                        if conn.manual_disconnect.load(Ordering::SeqCst) {
+                            drop(p);
+                            conn.desired.store(false, Ordering::SeqCst);
+                            let want = if row.enabled { "disconnected" } else { "disabled" };
+                            conn.set_rt(|r| {
+                                r.state = want;
+                                r.connected_at = None;
+                                r.last_keepalive_at = None;
+                                r.last_latency_ms = None;
+                                r.last_error = None;
+                                r.keepalive_failures = 0;
+                                r.reconnect_attempts = 0;
+                            });
+                            continue;
+                        }
                         let latency = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         let trigger = if ever_connected { "reconnect" } else { "auto" };
                         probe = Some(p);
@@ -1092,6 +1126,20 @@ impl DbSourceManager {
                     }
                     Err(message) => {
                         probe = None;
+                        if conn.manual_disconnect.load(Ordering::SeqCst) {
+                            conn.desired.store(false, Ordering::SeqCst);
+                            let want = if row.enabled { "disconnected" } else { "disabled" };
+                            conn.set_rt(|r| {
+                                r.state = want;
+                                r.connected_at = None;
+                                r.last_keepalive_at = None;
+                                r.last_latency_ms = None;
+                                r.last_error = None;
+                                r.keepalive_failures = 0;
+                                r.reconnect_attempts = 0;
+                            });
+                            continue;
+                        }
                         let next_state = if row.keepalive_enabled {
                             "reconnecting"
                         } else {
@@ -2711,7 +2759,18 @@ mod tests {
         let rt = manager.runtime(&row);
         assert_eq!(rt.state, "disconnected");
 
-        // Manual reconnect works after disconnect.
+        // Keepalive must not reconnect after a manual disconnect.
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(manager.runtime(&row).state, "disconnected");
+
+        // Editing connection settings while paused must not auto-reconnect either.
+        let mut edited = row.clone();
+        edited.host = "changed.example".into();
+        assert!(manager.on_source_updated(&row, &edited, "admin").await);
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(manager.runtime(&row).state, "disconnected");
+
+        // Manual reconnect works after disconnect and clears the pause.
         manager.connect_source(&row.id, true, "admin", Some("127.0.0.1")).await.unwrap();
         assert_eq!(manager.runtime(&row).state, "online");
 

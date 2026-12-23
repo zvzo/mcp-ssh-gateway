@@ -179,6 +179,9 @@ struct HostConnection {
     handle: RwLock<Option<Arc<Handle<ClientHandler>>>>,
     runtime: RwLock<ConnRuntime>,
     desired: AtomicBool,
+    /// Set by a manual disconnect; background reconnects and on-demand tool
+    /// execution stay paused until an explicit connect/reconnect.
+    manual_disconnect: AtomicBool,
     ever_connected: AtomicBool,
     removed: AtomicBool,
     generation: AtomicU64,
@@ -195,6 +198,7 @@ impl HostConnection {
             handle: RwLock::new(None),
             runtime: RwLock::new(ConnRuntime::default()),
             desired: AtomicBool::new(false),
+            manual_disconnect: AtomicBool::new(false),
             ever_connected: AtomicBool::new(false),
             removed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -359,6 +363,7 @@ impl SshManager {
         *conn.semaphore.write() = Arc::new(Semaphore::new(host.max_sessions.max(1) as usize));
         conn.generation.fetch_add(1, Ordering::SeqCst);
         conn.ever_connected.store(false, Ordering::SeqCst);
+        conn.manual_disconnect.store(false, Ordering::SeqCst);
         if !host.enabled {
             conn.update(|r| {
                 r.state = "disabled";
@@ -400,6 +405,7 @@ impl SshManager {
         let connection_changed = host_connection_changed(previous, host);
         let lifecycle_changed = previous.enabled != host.enabled;
         let auto_connect_activated = !previous.auto_connect && host.auto_connect && host.enabled;
+        let host_reenabled = !previous.enabled && host.enabled;
 
         if !connection_changed && !lifecycle_changed && !auto_connect_activated {
             // Only metadata / limits / keepalive settings changed: keep the
@@ -418,6 +424,12 @@ impl SshManager {
         }
 
         conn.generation.fetch_add(1, Ordering::SeqCst);
+        // Explicitly turning auto-connect back on or re-enabling the host lifts
+        // a previous manual-disconnect pause; other config edits keep it paused.
+        if auto_connect_activated || host_reenabled {
+            conn.manual_disconnect.store(false, Ordering::SeqCst);
+        }
+        let manual_paused = conn.manual_disconnect.load(Ordering::SeqCst);
         let was_desired = conn.desired.load(Ordering::SeqCst);
         let old_handle = { conn.handle.write().take() };
         if let Some(old) = old_handle {
@@ -429,7 +441,7 @@ impl SshManager {
         }
         *conn.semaphore.write() = Arc::new(Semaphore::new(host.max_sessions.max(1) as usize));
 
-        let should_connect = host.enabled && (host.auto_connect || was_desired);
+        let should_connect = host.enabled && !manual_paused && (host.auto_connect || was_desired);
         conn.desired.store(should_connect, Ordering::SeqCst);
         conn.ever_connected.store(false, Ordering::SeqCst);
         conn.update(|r| {
@@ -519,6 +531,7 @@ impl SshManager {
             return Err(SshError::new(SshErrorKind::Disabled, "主机已停用，无法建立连接"));
         }
         let conn = self.entry(&host.id, host.max_sessions);
+        conn.manual_disconnect.store(false, Ordering::SeqCst);
         conn.desired.store(true, Ordering::SeqCst);
         conn.update(|r| {
             r.reconnect_attempts = 0;
@@ -557,7 +570,10 @@ impl SshManager {
     ) -> Result<HostRow, SshError> {
         let host = self.load_host(host_id)?;
         let conn = self.entry(&host.id, host.max_sessions);
+        conn.manual_disconnect.store(true, Ordering::SeqCst);
         conn.desired.store(false, Ordering::SeqCst);
+        // Cancel any in-flight connect attempt so it cannot restore the link.
+        conn.generation.fetch_add(1, Ordering::SeqCst);
         conn.notify.notify_one();
         let _ = self
             .invalidate_handle(&conn, None, "已手动断开连接", actor, source_ip)
@@ -584,6 +600,7 @@ impl SshManager {
         let conn = self.entry(&host.id, host.max_sessions);
         // Bump generation so any in-flight connect with old settings is discarded.
         conn.generation.fetch_add(1, Ordering::SeqCst);
+        conn.manual_disconnect.store(false, Ordering::SeqCst);
         conn.desired.store(true, Ordering::SeqCst);
         let _ = self
             .invalidate_handle(&conn, None, "正在重新建立连接", actor, source_ip)
@@ -776,6 +793,9 @@ impl SshManager {
             if self.shutdown.load(Ordering::SeqCst) || conn.removed.load(Ordering::SeqCst) {
                 break;
             }
+            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                conn.desired.store(false, Ordering::SeqCst);
+            }
             if !conn.desired.load(Ordering::SeqCst) {
                 tokio::select! {
                     _ = conn.notify.notified() => {}
@@ -847,6 +867,16 @@ impl SshManager {
                         continue;
                     }
                     Err(e) => {
+                        if conn.manual_disconnect.load(Ordering::SeqCst) {
+                            conn.desired.store(false, Ordering::SeqCst);
+                            conn.update(|r| {
+                                r.state = "disconnected";
+                                r.connected_at = None;
+                                r.last_error = None;
+                                r.reconnect_attempts = 0;
+                            });
+                            continue;
+                        }
                         conn.update(|r| {
                             r.state = "reconnecting";
                             r.last_error = Some(e.message);
@@ -998,6 +1028,12 @@ impl SshManager {
             return Err(SshError::new(SshErrorKind::Disabled, "主机已停用"));
         }
         let conn = self.entry(&host.id, host.max_sessions);
+        if conn.manual_disconnect.load(Ordering::SeqCst) {
+            return Err(SshError::new(
+                SshErrorKind::Connection,
+                "主机已手动断开连接，请先重新连接后再执行",
+            ));
+        }
 
         if let Some(handle) = conn.live_handle() {
             conn.desired.store(true, Ordering::SeqCst);
@@ -1039,6 +1075,13 @@ impl SshManager {
     ) -> Result<(Arc<Handle<ClientHandler>>, HostRow), SshError> {
         let host_id = conn.host_id.as_str();
         for attempt in 0..2 {
+            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                conn.desired.store(false, Ordering::SeqCst);
+                return Err(SshError::new(
+                    SshErrorKind::Connection,
+                    "主机已手动断开连接，请先重新连接后再执行",
+                ));
+            }
             let fresh = self.load_host(host_id)?;
             if !fresh.enabled {
                 conn.update(|r| {
@@ -1055,6 +1098,27 @@ impl SshManager {
             let started = Instant::now();
             match self.connect_once(&fresh, trigger).await {
                 Ok((handle, observed_fp)) => {
+                    // A manual disconnect happened while the handshake was in
+                    // flight: drop the result instead of reviving the link.
+                    if conn.manual_disconnect.load(Ordering::SeqCst) {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            handle.disconnect(Disconnect::ByApplication, "", "en"),
+                        )
+                        .await;
+                        conn.desired.store(false, Ordering::SeqCst);
+                        conn.update(|r| {
+                            r.state = "disconnected";
+                            r.connected_at = None;
+                            r.last_error = None;
+                            r.keepalive_failures = 0;
+                            r.reconnect_attempts = 0;
+                        });
+                        return Err(SshError::new(
+                            SshErrorKind::Connection,
+                            "主机已手动断开连接，请先重新连接后再执行",
+                        ));
+                    }
                     // Discard the result if configuration changed (or host was removed)
                     // while the handshake was in flight, then retry with fresh settings.
                     if conn.removed.load(Ordering::SeqCst)
@@ -1101,6 +1165,33 @@ impl SshManager {
 
                     let handle = Arc::new(handle);
                     *conn.handle.write() = Some(Arc::clone(&handle));
+                    // Re-check after publishing the handle: a manual disconnect
+                    // racing with the install must win and tear it down.
+                    if conn.manual_disconnect.load(Ordering::SeqCst) {
+                        {
+                            let mut guard = conn.handle.write();
+                            if guard.as_ref().map(|h| Arc::ptr_eq(h, &handle)).unwrap_or(false) {
+                                guard.take();
+                            }
+                        }
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            handle.disconnect(Disconnect::ByApplication, "", "en"),
+                        )
+                        .await;
+                        conn.desired.store(false, Ordering::SeqCst);
+                        conn.update(|r| {
+                            r.state = "disconnected";
+                            r.connected_at = None;
+                            r.last_error = None;
+                            r.keepalive_failures = 0;
+                            r.reconnect_attempts = 0;
+                        });
+                        return Err(SshError::new(
+                            SshErrorKind::Connection,
+                            "主机已手动断开连接，请先重新连接后再执行",
+                        ));
+                    }
                     conn.ever_connected.store(true, Ordering::SeqCst);
                     conn.desired.store(true, Ordering::SeqCst);
                     conn.update(|r| {
@@ -1128,7 +1219,13 @@ impl SshManager {
                     return Ok((handle, fresh));
                 }
                 Err(e) => {
-                    let state = if matches!(trigger, "auto" | "reconnect") {
+                    let manual = conn.manual_disconnect.load(Ordering::SeqCst);
+                    if manual {
+                        conn.desired.store(false, Ordering::SeqCst);
+                    }
+                    let state = if manual {
+                        "disconnected"
+                    } else if matches!(trigger, "auto" | "reconnect") {
                         "reconnecting"
                     } else {
                         "offline"
@@ -1137,7 +1234,10 @@ impl SshManager {
                         r.state = state;
                         r.connected_at = None;
                         r.keepalive_failures = 0;
-                        r.last_error = Some(e.message.clone());
+                        r.last_error = if manual { None } else { Some(e.message.clone()) };
+                        if manual {
+                            r.reconnect_attempts = 0;
+                        }
                     });
                     self.audit(
                         &fresh,
@@ -1668,5 +1768,43 @@ mod tests {
         disabled.enabled = false;
         let err = manager.test_host(&disabled, "admin", None).await.unwrap_err();
         assert_eq!(err.kind, SshErrorKind::Disabled);
+    }
+
+    #[tokio::test]
+    async fn manual_disconnect_stays_paused_until_explicit_connect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("gateway");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+        let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+        let env = db.create_environment("dev", None).unwrap();
+        let mut host = sample_host();
+        host.environment_id = env.id.clone();
+        db.insert_host(&host).unwrap();
+        let manager = SshManager::new(db.clone(), crypto);
+        let conn = manager.entry(&host.id, host.max_sessions);
+
+        manager.disconnect_host(&host.id, "admin", None).await.unwrap();
+        assert!(conn.manual_disconnect.load(Ordering::SeqCst));
+        assert_eq!(manager.runtime(&host).state, "disconnected");
+
+        // Saving connection settings while paused must not auto-reconnect.
+        let mut edited = host.clone();
+        edited.host = "10.0.0.9".into();
+        assert!(manager.on_host_updated(&host, &edited, "admin").await);
+        assert!(conn.manual_disconnect.load(Ordering::SeqCst));
+        assert!(!conn.desired.load(Ordering::SeqCst));
+        assert_eq!(manager.runtime(&edited).state, "disconnected");
+
+        // On-demand tool execution must not silently revive the connection.
+        let req = ExecRequest {
+            command: "echo ok".into(),
+            timeout_secs: 5,
+            max_output_bytes: 1024,
+        };
+        let err = manager.execute(&edited, &req, "mcp", None).await.unwrap_err();
+        assert!(err.message.contains("手动断开"));
+        assert!(conn.live_handle().is_none());
+        manager.shutdown().await;
     }
 }
