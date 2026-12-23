@@ -1,6 +1,17 @@
 //! Environment CRUD endpoints.
 
-use super::*;
+use crate::gateway::AppState;
+use crate::models::validate_environment_description;
+use crate::models::validate_environment_name;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{audit_event, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Environments
@@ -13,7 +24,10 @@ pub(super) struct EnvironmentInput {
     pub description: Option<String>,
 }
 
-pub(super) async fn list_environments(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+pub(super) async fn list_environments(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
     let envs = state
         .db()
         .list_environments()
@@ -29,7 +43,10 @@ pub(super) async fn create_environment(
     let name = validate_environment_name(&input.name).map_err(ApiError::bad_request)?;
     let description = validate_environment_description(input.description.as_deref())
         .map_err(ApiError::bad_request)?;
-    let envs = state.db().list_environments().map_err(|e| ApiError::internal(e.to_string()))?;
+    let envs = state
+        .db()
+        .list_environments()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if envs.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
         return Err(ApiError::conflict(format!("环境名称已存在：{name}")));
     }
@@ -56,13 +73,20 @@ pub(super) async fn update_environment(
     Path(id): Path<String>,
     Json(input): Json<EnvironmentInput>,
 ) -> ApiResult<Json<Value>> {
-    let Some(existing) = state.db().get_environment(&id).map_err(|e| ApiError::internal(e.to_string()))? else {
+    let Some(existing) = state
+        .db()
+        .get_environment(&id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    else {
         return Err(ApiError::not_found("环境不存在"));
     };
     let name = validate_environment_name(&input.name).map_err(ApiError::bad_request)?;
     let description = validate_environment_description(input.description.as_deref())
         .map_err(ApiError::bad_request)?;
-    let envs = state.db().list_environments().map_err(|e| ApiError::internal(e.to_string()))?;
+    let envs = state
+        .db()
+        .list_environments()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if envs
         .iter()
         .any(|e| e.id != id && e.name.eq_ignore_ascii_case(&name))
@@ -92,7 +116,11 @@ pub(super) async fn delete_environment(
     auth: AdminAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let Some(existing) = state.db().get_environment(&id).map_err(|e| ApiError::internal(e.to_string()))? else {
+    let Some(existing) = state
+        .db()
+        .get_environment(&id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    else {
         return Err(ApiError::not_found("环境不存在"));
     };
     if existing.host_count > 0 || existing.datasource_count > 0 {

@@ -10,33 +10,34 @@
 //! connection with the same configuration so a long query never blocks or
 //! interferes with keepalive.
 
-use std::collections::HashMap;
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
-use chrono::{DateTime, Utc};
-use futures_util::TryStreamExt;
-use parking_lot::RwLock;
-use serde::Serialize;
-use serde_json::{json, Value};
-use sqlx::{Column as _, Connection as _, Row as _, TypeInfo as _};
-use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
-use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout, Instant};
-use tokio_util::compat::TokioAsyncWriteCompatExt;
-
 use crate::audit::AuditEvent;
 use crate::crypto::Crypto;
-use crate::db::{format_iso, Db};
-use crate::models::{
-    DataSourceRow, DataSourceRuntime, DbAccessMode, DbColumnInfo, DbExecResult, DbQueryResult,
-    DbTableDescription, DbTableInfo, DbType,
-};
-use crate::sqlguard;
+use crate::db::format_iso;
+use crate::db::Db;
+use crate::models::DataSourceRow;
+use crate::models::DataSourceRuntime;
+use crate::models::DbType;
+use chrono::DateTime;
+use chrono::Utc;
+use parking_lot::RwLock;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+use tokio::time::timeout;
+use tokio::time::Instant;
+use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbErrorKind {
@@ -154,7 +155,9 @@ impl Probe {
                 let single: sqlx::PgConnection = timeout(t, sqlx::Connection::connect_with(&opts))
                     .await
                     .map_err(|_| format!("连接 PostgreSQL 超时（{connect_secs} 秒）"))?
-                    .map_err(|e| format!("连接 PostgreSQL 失败：{}", one_line(&e.to_string(), 300)))?;
+                    .map_err(|e| {
+                        format!("连接 PostgreSQL 失败：{}", one_line(&e.to_string(), 300))
+                    })?;
                 let _ = sqlx::Connection::close(single).await;
                 let pool = timeout(
                     t,
@@ -169,7 +172,9 @@ impl Probe {
                 timeout(t, sqlx::query("SELECT 1").execute(&pool))
                     .await
                     .map_err(|_| "PostgreSQL 探测超时".to_string())?
-                    .map_err(|e| format!("PostgreSQL 探测失败：{}", one_line(&e.to_string(), 300)))?;
+                    .map_err(|e| {
+                        format!("PostgreSQL 探测失败：{}", one_line(&e.to_string(), 300))
+                    })?;
                 Ok(Probe::Postgres(pool))
             }
             DbType::MySql => {
@@ -189,10 +194,13 @@ impl Probe {
                 if let Some(pw) = password {
                     opts = opts.password(pw);
                 }
-                let single: sqlx::MySqlConnection = timeout(t, sqlx::Connection::connect_with(&opts))
-                    .await
-                    .map_err(|_| format!("连接 MySQL 超时（{connect_secs} 秒）"))?
-                    .map_err(|e| format!("连接 MySQL 失败：{}", one_line(&e.to_string(), 300)))?;
+                let single: sqlx::MySqlConnection =
+                    timeout(t, sqlx::Connection::connect_with(&opts))
+                        .await
+                        .map_err(|_| format!("连接 MySQL 超时（{connect_secs} 秒）"))?
+                        .map_err(|e| {
+                            format!("连接 MySQL 失败：{}", one_line(&e.to_string(), 300))
+                        })?;
                 let _ = sqlx::Connection::close(single).await;
                 let pool = timeout(
                     t,
@@ -251,9 +259,7 @@ impl Probe {
                 timeout(t, client.simple_query("SELECT 1"))
                     .await
                     .map_err(|_| "SQL Server 探测超时".to_string())?
-                    .map_err(|e| {
-                        format!("SQL Server 探测失败：{}", one_line(&e.to_string(), 300))
-                    })?
+                    .map_err(|e| format!("SQL Server 探测失败：{}", one_line(&e.to_string(), 300)))?
                     .into_first_result()
                     .await
                     .map_err(|e| {
@@ -316,8 +322,9 @@ impl Probe {
                     uri.push('@');
                 }
                 uri.push_str(&format!("{}:{}/0", row.host, row.port));
-                let client = redis::Client::open(uri)
-                    .map_err(|e| format!("Redis 连接参数无效：{}", one_line(&e.to_string(), 300)))?;
+                let client = redis::Client::open(uri).map_err(|e| {
+                    format!("Redis 连接参数无效：{}", one_line(&e.to_string(), 300))
+                })?;
                 let mut conn = timeout(t, client.get_multiplexed_async_connection())
                     .await
                     .map_err(|_| format!("连接 Redis 超时（{connect_secs} 秒）"))?
@@ -357,9 +364,7 @@ impl Probe {
                 timeout(limit, client.simple_query("SELECT 1"))
                     .await
                     .map_err(|_| "SQL Server 探测超时".to_string())?
-                    .map_err(|e| {
-                        format!("SQL Server 探测失败：{}", one_line(&e.to_string(), 300))
-                    })?
+                    .map_err(|e| format!("SQL Server 探测失败：{}", one_line(&e.to_string(), 300)))?
                     .into_first_result()
                     .await
                     .map_err(|e| {
@@ -531,6 +536,7 @@ impl DbSourceManager {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn audit(
         &self,
         row: &DataSourceRow,
@@ -545,7 +551,12 @@ impl DbSourceManager {
             .level(level)
             .status(status)
             .source_ip(source_ip.map(str::to_string))
-            .datasource(&row.id, &row.name, &row.environment_id, &row.environment_name)
+            .datasource(
+                &row.id,
+                &row.name,
+                &row.environment_id,
+                &row.environment_name,
+            )
             .detail(detail);
         if let Err(e) = self.db.insert_audit(&ev) {
             tracing::error!("failed to write DB audit event: {e}");
@@ -803,12 +814,18 @@ impl DbSourceManager {
         conn.notify.notify_one();
         self.ensure_supervisor(&conn).await;
 
-        let rt = self.wait_settled(&conn, Duration::from_secs(timeout_secs + 3)).await;
+        let rt = self
+            .wait_settled(&conn, Duration::from_secs(timeout_secs + 3))
+            .await;
         if rt.state == "online" {
             let latency = rt.last_latency_ms.unwrap_or(0);
             self.audit(
                 &row,
-                if force_reconnect { "reconnect" } else { "connect" },
+                if force_reconnect {
+                    "reconnect"
+                } else {
+                    "connect"
+                },
                 "info",
                 "success",
                 actor,
@@ -827,7 +844,11 @@ impl DbSourceManager {
             .unwrap_or_else(|| "连接超时，尚未收到数据库响应".into());
         self.audit(
             &row,
-            if force_reconnect { "reconnect" } else { "connect" },
+            if force_reconnect {
+                "reconnect"
+            } else {
+                "connect"
+            },
             "warn",
             "error",
             actor,
@@ -857,7 +878,11 @@ impl DbSourceManager {
         conn.notify.notify_one();
         let _ = self.wait_settled(&conn, Duration::from_secs(2)).await;
         conn.set_rt(|r| {
-            r.state = if row.enabled { "disconnected" } else { "disabled" };
+            r.state = if row.enabled {
+                "disconnected"
+            } else {
+                "disabled"
+            };
             r.connected_at = None;
             r.last_keepalive_at = None;
             r.last_latency_ms = None;
@@ -1007,7 +1032,11 @@ impl DbSourceManager {
                 conn.desired.store(false, Ordering::SeqCst);
             }
             if !conn.desired.load(Ordering::SeqCst) {
-                let want = if row.enabled { "disconnected" } else { "disabled" };
+                let want = if row.enabled {
+                    "disconnected"
+                } else {
+                    "disabled"
+                };
                 if probe.take().is_some() {
                     conn.set_rt(|r| {
                         r.state = want;
@@ -1066,14 +1095,12 @@ impl DbSourceManager {
                 });
                 let started = Instant::now();
                 let attempt = match self.decrypt_password(&row) {
-                    Ok(password) => {
-                        timeout(
-                            Duration::from_secs(row.connect_timeout_secs.clamp(1, 60) as u64 + 2),
-                            Probe::connect(&row, password.as_deref(), &self.data_dir),
-                        )
-                        .await
-                        .unwrap_or_else(|_| Err("连接数据库超时".to_string()))
-                    }
+                    Ok(password) => timeout(
+                        Duration::from_secs(row.connect_timeout_secs.clamp(1, 60) as u64 + 2),
+                        Probe::connect(&row, password.as_deref(), &self.data_dir),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err("连接数据库超时".to_string())),
                     Err(e) => Err(e),
                 };
                 match attempt {
@@ -1081,7 +1108,11 @@ impl DbSourceManager {
                         if conn.manual_disconnect.load(Ordering::SeqCst) {
                             drop(p);
                             conn.desired.store(false, Ordering::SeqCst);
-                            let want = if row.enabled { "disconnected" } else { "disabled" };
+                            let want = if row.enabled {
+                                "disconnected"
+                            } else {
+                                "disabled"
+                            };
                             conn.set_rt(|r| {
                                 r.state = want;
                                 r.connected_at = None;
@@ -1128,7 +1159,11 @@ impl DbSourceManager {
                         probe = None;
                         if conn.manual_disconnect.load(Ordering::SeqCst) {
                             conn.desired.store(false, Ordering::SeqCst);
-                            let want = if row.enabled { "disconnected" } else { "disabled" };
+                            let want = if row.enabled {
+                                "disconnected"
+                            } else {
+                                "disabled"
+                            };
                             conn.set_rt(|r| {
                                 r.state = want;
                                 r.connected_at = None;
@@ -1220,7 +1255,8 @@ impl DbSourceManager {
                 continue;
             }
             let Some(p) = probe.as_mut() else { continue };
-            let ping_timeout = Duration::from_secs((row.keepalive_interval_secs as u64).clamp(3, 15));
+            let ping_timeout =
+                Duration::from_secs((row.keepalive_interval_secs as u64).clamp(3, 15));
             let res = timeout(ping_timeout, p.ping(Duration::from_secs(10))).await;
             let ok = match &res {
                 Ok(Ok(latency)) => Some(*latency),

@@ -12,12 +12,12 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use std::time::Duration;
-//! use app_updater::{FileStore, PreviewChannel, Updater, UpdaterConfig};
+//! use app_updater::{FileStore, PreviewChannel, Updater, UpdaterConfig, PREVIEW_MANIFEST_ASSET, PREVIEW_TAG};
 //!
 //! # async fn demo() -> Result<(), app_updater::UpdateError> {
 //! let config = UpdaterConfig::new("my-desktop-app", "1.2.3", "owner/repo")
 //!     .binary_name("my-desktop-app")
-//!     .preview_channel(PreviewChannel::default())
+//!     .preview_channel(PreviewChannel::new(PREVIEW_TAG, PREVIEW_MANIFEST_ASSET, "Preview builds"))
 //!     .check_interval(Duration::from_secs(8 * 3600))
 //!     .fallback_dir(std::env::temp_dir().join("my-app/updates"))
 //!     .on_event(Arc::new(|event| {
@@ -48,18 +48,16 @@ pub use config::{
 };
 pub use github::{normalize_repo, platform_target};
 pub use install::{
-    default_restart_process, extract_binary, ExecutableInstaller, InstallContext, InstallRequest,
-    InstallResult, Installer, RESTART_DELAY_ENV,
+    ExecutableInstaller, InstallContext, InstallRequest, InstallResult, Installer,
+    RESTART_DELAY_ENV, default_restart_process, extract_binary,
 };
-pub use state::{
-    InstallJob, LatestInfo, UpdateError, UpdateEvent, UpdateState, UpdateStatus,
-};
+pub use state::{InstallJob, LatestInfo, UpdateError, UpdateEvent, UpdateState, UpdateStatus};
 pub use store::{FileStore, MemoryStore, StateStore};
 pub use updater::Updater;
 
-pub use state::{is_newer, same_commit, PREVIEW_MANIFEST_ASSET, PREVIEW_TAG};
-/// Default keys used inside [`StateStore`].
-pub use state::{SETTING_AUTO_CHECK, SETTING_PREVIEW, SETTING_STATE};
+/// Default keys used inside [`StateStore`] when the host does not supply [`StorageKeys`].
+pub use state::{DEFAULT_KEY_AUTO_CHECK, DEFAULT_KEY_PREVIEW, DEFAULT_KEY_STATE};
+pub use state::{PREVIEW_MANIFEST_ASSET, PREVIEW_TAG, is_newer, same_commit};
 
 #[cfg(test)]
 mod tests {

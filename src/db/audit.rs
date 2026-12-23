@@ -1,6 +1,19 @@
 //! Audit log storage, queries and execution statistics.
 
-use super::*;
+use crate::audit::truncate_chars;
+use crate::audit::AuditEvent;
+use crate::audit::AuditFilter;
+use crate::audit::AuditLog;
+use crate::audit::AuditPage;
+use crate::audit::MAX_AUDIT_COMMAND_CHARS;
+use rusqlite::params;
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::OptionalExtension;
+use rusqlite::Row;
+use serde_json::Value;
+
+use super::{now_iso, Db, ExecStats};
 
 impl Db {
     // ------------------------------------------------------------------
@@ -53,7 +66,10 @@ impl Db {
     fn audit_where(filter: &AuditFilter) -> (String, Vec<SqlValue>) {
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<SqlValue> = Vec::new();
-        let push_eq = |clauses: &mut Vec<String>, values: &mut Vec<SqlValue>, col: &str, val: &Option<String>| {
+        let push_eq = |clauses: &mut Vec<String>,
+                       values: &mut Vec<SqlValue>,
+                       col: &str,
+                       val: &Option<String>| {
             if let Some(v) = val.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 clauses.push(format!("{col} = ?"));
                 values.push(SqlValue::Text(v.to_string()));
@@ -62,10 +78,23 @@ impl Db {
         push_eq(&mut clauses, &mut values, "category", &filter.category);
         push_eq(&mut clauses, &mut values, "status", &filter.status);
         push_eq(&mut clauses, &mut values, "level", &filter.level);
-        push_eq(&mut clauses, &mut values, "environment_id", &filter.environment_id);
+        push_eq(
+            &mut clauses,
+            &mut values,
+            "environment_id",
+            &filter.environment_id,
+        );
         push_eq(&mut clauses, &mut values, "host_id", &filter.host_id);
-        if let Some(q) = filter.q.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        if let Some(q) = filter
+            .q
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
             let pattern = format!("%{escaped}%");
             clauses.push(
                 "(action LIKE ? ESCAPE '\\' OR command LIKE ? ESCAPE '\\' OR actor LIKE ? ESCAPE '\\' \
@@ -78,7 +107,12 @@ impl Db {
                 values.push(SqlValue::Text(pattern.clone()));
             }
         }
-        if let Some(since) = filter.since.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(since) = filter
+            .since
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             clauses.push("ts >= ?".into());
             values.push(SqlValue::Text(since.to_string()));
         }
@@ -121,7 +155,8 @@ impl Db {
         let conn = self.conn.lock();
 
         let count_sql = format!("SELECT COUNT(*) FROM audit_logs{where_sql}");
-        let total: i64 = conn.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?;
+        let total: i64 =
+            conn.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?;
 
         let data_sql = format!(
             "SELECT id, ts, level, category, action, actor, source_ip, environment_id, environment_name, \
@@ -143,7 +178,11 @@ impl Db {
     }
 
     /// Query for export (no pagination cap from the request, hard-capped at 20k rows).
-    pub fn export_audit(&self, filter: &AuditFilter, max_rows: i64) -> rusqlite::Result<Vec<AuditLog>> {
+    pub fn export_audit(
+        &self,
+        filter: &AuditFilter,
+        max_rows: i64,
+    ) -> rusqlite::Result<Vec<AuditLog>> {
         let (where_sql, mut values) = Self::audit_where(filter);
         values.push(SqlValue::Integer(max_rows.clamp(1, 20_000)));
         let sql = format!(

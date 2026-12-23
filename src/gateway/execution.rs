@@ -1,6 +1,15 @@
 //! Audited command execution service.
 
-use super::*;
+use crate::audit::preview;
+use crate::audit::AuditEvent;
+use crate::db::HostRow;
+use crate::models::ExecOutcome;
+use crate::models::ExecRequest;
+use crate::ssh::SshError;
+use serde_json::json;
+use serde_json::Value;
+
+use super::AppState;
 
 // ---------------------------------------------------------------------------
 // Audited command execution
@@ -17,10 +26,7 @@ pub async fn execute_and_audit(
     extra: Value,
 ) -> Result<ExecOutcome, SshError> {
     let started = std::time::Instant::now();
-    let result = state
-        .manager()
-        .execute(host, req, actor, source_ip)
-        .await;
+    let result = state.manager().execute(host, req, actor, source_ip).await;
     let mut detail = json!({
         "timeout_secs": req.timeout_secs,
         "max_output_bytes": req.max_output_bytes,
@@ -55,7 +61,12 @@ pub async fn execute_and_audit(
                 .level(level)
                 .status(status)
                 .source_ip(source_ip.map(str::to_string))
-                .host(&host.id, &host.name, &host.environment_id, &host.environment_name)
+                .host(
+                    &host.id,
+                    &host.name,
+                    &host.environment_id,
+                    &host.environment_name,
+                )
                 .command(&req.command)
                 .duration_ms(outcome.duration_ms)
                 .exit_code(outcome.exit_code)
@@ -73,7 +84,12 @@ pub async fn execute_and_audit(
                 .level("warn")
                 .status("error")
                 .source_ip(source_ip.map(str::to_string))
-                .host(&host.id, &host.name, &host.environment_id, &host.environment_name)
+                .host(
+                    &host.id,
+                    &host.name,
+                    &host.environment_id,
+                    &host.environment_name,
+                )
                 .command(&req.command)
                 .duration_ms(started.elapsed().as_millis() as u64)
                 .detail(detail);

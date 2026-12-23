@@ -1,6 +1,30 @@
 //! SSH host CRUD, connection control and quick command endpoints.
 
-use super::*;
+use crate::audit::AuditEvent;
+use crate::db::new_id;
+use crate::db::now_iso;
+use crate::db::HostRow;
+use crate::gateway::create_approval;
+use crate::gateway::execute_and_audit;
+use crate::gateway::host_view;
+use crate::gateway::list_host_views;
+use crate::gateway::AppState;
+use crate::models::ExecRequest;
+use crate::models::HostInput;
+use crate::models::HostKeyPolicy;
+use crate::models::MAX_OUTPUT_BYTES_LIMIT;
+use crate::models::MIN_OUTPUT_BYTES_LIMIT;
+use crate::policy;
+use crate::ssh::SshErrorKind;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Hosts
@@ -16,7 +40,10 @@ fn validate_private_key(key: &str, passphrase: Option<&str>) -> Result<(), Strin
     }
 }
 
-pub(super) async fn list_hosts(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+pub(super) async fn list_hosts(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
     let hosts = list_host_views(&state).map_err(ApiError::internal)?;
     Ok(Json(json!({"hosts": hosts})))
 }
@@ -45,7 +72,10 @@ pub(super) async fn create_host(
         .get_environment(&v.environment_id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::bad_request("所属环境不存在"))?;
-    let existing_hosts = state.db().list_hosts().map_err(|e| ApiError::internal(e.to_string()))?;
+    let existing_hosts = state
+        .db()
+        .list_hosts()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if existing_hosts
         .iter()
         .any(|h| h.environment_id == env.id && h.name.eq_ignore_ascii_case(&v.name))
@@ -167,11 +197,19 @@ pub(super) async fn create_host(
     detail["message"] = json!("已创建主机配置，凭据已加密保存");
     let ev = AuditEvent::new("config", "host.created", "admin")
         .source_ip(auth.source_ip.clone())
-        .host(&saved.id, &saved.name, &saved.environment_id, &saved.environment_name)
+        .host(
+            &saved.id,
+            &saved.name,
+            &saved.environment_id,
+            &saved.environment_name,
+        )
         .detail(detail);
     let _ = state.db().insert_audit(&ev);
 
-    Ok((StatusCode::CREATED, Json(json!({"host": host_view(&state, &saved)}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"host": host_view(&state, &saved)})),
+    ))
 }
 
 pub(super) async fn update_host(
@@ -191,7 +229,10 @@ pub(super) async fn update_host(
         .get_environment(&v.environment_id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::bad_request("所属环境不存在"))?;
-    let all_hosts = state.db().list_hosts().map_err(|e| ApiError::internal(e.to_string()))?;
+    let all_hosts = state
+        .db()
+        .list_hosts()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if all_hosts
         .iter()
         .any(|h| h.id != id && h.environment_id == env.id && h.name.eq_ignore_ascii_case(&v.name))
@@ -303,7 +344,8 @@ pub(super) async fn update_host(
                     .as_ref()
                     .and_then(|enc| state.crypto().decrypt(enc).ok()),
             };
-            validate_private_key(&key_plain, pass_plain.as_deref()).map_err(ApiError::bad_request)?;
+            validate_private_key(&key_plain, pass_plain.as_deref())
+                .map_err(ApiError::bad_request)?;
             (None, key_enc, pass_enc)
         }
     };
@@ -392,7 +434,12 @@ pub(super) async fn update_host(
     });
     let ev = AuditEvent::new("config", "host.updated", "admin")
         .source_ip(auth.source_ip.clone())
-        .host(&saved.id, &saved.name, &saved.environment_id, &saved.environment_name)
+        .host(
+            &saved.id,
+            &saved.name,
+            &saved.environment_id,
+            &saved.environment_name,
+        )
         .detail(detail);
     let _ = state.db().insert_audit(&ev);
 
@@ -420,7 +467,12 @@ pub(super) async fn delete_host(
     state.manager().on_host_deleted(&id).await;
     let ev = AuditEvent::new("config", "host.deleted", "admin")
         .source_ip(auth.source_ip.clone())
-        .host(&existing.id, &existing.name, &existing.environment_id, &existing.environment_name)
+        .host(
+            &existing.id,
+            &existing.name,
+            &existing.environment_id,
+            &existing.environment_name,
+        )
         .detail(json!({
             "id": existing.id,
             "name": existing.name,
@@ -503,13 +555,10 @@ pub(super) async fn test_host(
         .await
     {
         Ok(result) => {
-            let fresh = state
-                .db()
-                .get_host_row(&id)
-                .ok()
-                .flatten()
-                .unwrap_or(row);
-            Ok(Json(json!({"result": result, "host": host_view(&state, &fresh)})))
+            let fresh = state.db().get_host_row(&id).ok().flatten().unwrap_or(row);
+            Ok(Json(
+                json!({"result": result, "host": host_view(&state, &fresh)}),
+            ))
         }
         Err(e) => Err(host_action_error(&state, &id, &e)),
     }
@@ -572,7 +621,12 @@ pub(super) async fn quick_exec(
                 .level("warn")
                 .status("denied")
                 .source_ip(auth.source_ip.clone())
-                .host(&host.id, &host.name, &host.environment_id, &host.environment_name)
+                .host(
+                    &host.id,
+                    &host.name,
+                    &host.environment_id,
+                    &host.environment_name,
+                )
                 .command(&command)
                 .detail(json!({
                     "outcome": "blocked",

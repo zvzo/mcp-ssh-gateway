@@ -1,6 +1,21 @@
 //! LAN MCP access and IP allow/deny list endpoints.
 
-use super::*;
+use crate::db::SETTING_LAN_ACCESS_ENABLED;
+use crate::db::SETTING_LAN_BLACKLIST;
+use crate::db::SETTING_LAN_IP_MODE;
+use crate::db::SETTING_LAN_WHITELIST;
+use crate::gateway::AppState;
+use crate::netaccess;
+use crate::netaccess::LanIpMode;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+use std::net::SocketAddr;
+
+use super::{audit_event, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // LAN MCP access & IP controls
@@ -139,8 +154,11 @@ pub(super) async fn update_lan_access(
                 .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
         }
         if input.enabled.is_some() {
-            db.set_setting(SETTING_LAN_ACCESS_ENABLED, if enabled { "true" } else { "false" })
-                .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
+            db.set_setting(
+                SETTING_LAN_ACCESS_ENABLED,
+                if enabled { "true" } else { "false" },
+            )
+            .map_err(|e| ApiError::internal(format!("保存设置失败：{e}")))?;
         }
         Ok(())
     };

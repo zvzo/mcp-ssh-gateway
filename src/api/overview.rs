@@ -1,12 +1,28 @@
 //! Dashboard overview aggregation.
 
-use super::*;
+use crate::db::format_iso;
+use crate::gateway::expire_due_approvals_once;
+use crate::gateway::list_datasource_views;
+use crate::gateway::list_host_views;
+use crate::gateway::AppState;
+use crate::models::HostView;
+use axum::extract::State;
+use axum::Json;
+use chrono::Local;
+use chrono::Utc;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
 
-pub(super) async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+pub(super) async fn overview(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
     let _ = expire_due_approvals_once(&state);
     let envs = state
         .db()
@@ -17,7 +33,10 @@ pub(super) async fn overview(State(state): State<AppState>, _auth: AdminAuth) ->
     let envs_with_hosts: Vec<Value> = envs
         .iter()
         .map(|env| {
-            let env_hosts: Vec<&HostView> = hosts.iter().filter(|h| h.environment_id == env.id).collect();
+            let env_hosts: Vec<&HostView> = hosts
+                .iter()
+                .filter(|h| h.environment_id == env.id)
+                .collect();
             json!({
                 "id": env.id,
                 "name": env.name,
@@ -31,7 +50,8 @@ pub(super) async fn overview(State(state): State<AppState>, _auth: AdminAuth) ->
         })
         .collect();
 
-    let count_state = |pred: &dyn Fn(&str) -> bool| hosts.iter().filter(|h| pred(&h.runtime.state)).count();
+    let count_state =
+        |pred: &dyn Fn(&str) -> bool| hosts.iter().filter(|h| pred(&h.runtime.state)).count();
     let online = count_state(&|s| s == "online" || s == "degraded");
     let degraded = count_state(&|s| s == "degraded");
     let offline = count_state(&|s| s == "offline" || s == "reconnecting");
@@ -40,7 +60,10 @@ pub(super) async fn overview(State(state): State<AppState>, _auth: AdminAuth) ->
     let disconnected = count_state(&|s| s == "disconnected");
 
     let count_ds = |pred: &dyn Fn(&str) -> bool| {
-        datasources.iter().filter(|d| pred(&d.runtime.state)).count()
+        datasources
+            .iter()
+            .filter(|d| pred(&d.runtime.state))
+            .count()
     };
     let ds_online = count_ds(&|s| s == "online" || s == "degraded");
     let ds_degraded = count_ds(&|s| s == "degraded");
@@ -62,7 +85,10 @@ pub(super) async fn overview(State(state): State<AppState>, _auth: AdminAuth) ->
                 .and_utc()
         });
     let midnight_iso = format_iso(midnight);
-    let exec_stats = state.db().exec_stats_since(&midnight_iso).unwrap_or_default();
+    let exec_stats = state
+        .db()
+        .exec_stats_since(&midnight_iso)
+        .unwrap_or_default();
     let execs_today = exec_stats.success + exec_stats.failed;
     let events_today = state.db().count_audit_since(&midnight_iso).unwrap_or(0);
     let pending_approvals = state.db().pending_approval_count();

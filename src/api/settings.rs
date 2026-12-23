@@ -1,8 +1,18 @@
 //! System settings and admin overview settings endpoints.
 
-use super::*;
+use crate::db::format_iso;
+use crate::db::SETTING_APPROVAL_TIMEOUT_SECS;
+use crate::db::SETTING_AUDIT_RETENTION_DAYS;
+use crate::gateway::AppState;
+use crate::gateway::TokenMode;
+use axum::extract::State;
+use axum::Json;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
 
-use crate::update;
+use super::{audit_event, token_mode_str, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -17,7 +27,7 @@ fn settings_json(state: &AppState) -> Value {
         "base_url": runtime.base_url(),
         "mcp_url": runtime.mcp_url(),
         "ui_enabled": runtime.ui_enabled,
-        "version": update::current_version(),
+        "version": crate::APP_VERSION,
         "data_dir": runtime.data_dir.to_string_lossy(),
         "bind": runtime.bind,
         "started_at": format_iso(state.inner.started_at),
@@ -30,7 +40,10 @@ fn settings_json(state: &AppState) -> Value {
     })
 }
 
-pub(super) async fn get_settings(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+pub(super) async fn get_settings(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
     Ok(Json(settings_json(&state)))
 }
 

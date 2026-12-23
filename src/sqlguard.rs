@@ -514,8 +514,7 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>, String> {
         if c.is_ascii_digit() {
             let start = i;
             i += 1;
-            while i < n
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
             {
                 i += 1;
             }
@@ -531,7 +530,10 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>, String> {
         } else {
             String::new()
         };
-        if matches!(two.as_str(), "::" | "!=" | "<>" | "<=" | ">=" | "||" | "->" | ":=") {
+        if matches!(
+            two.as_str(),
+            "::" | "!=" | "<>" | "<=" | ">=" | "||" | "->" | ":="
+        ) {
             out.push(Tok {
                 kind: TokKind::Sym,
                 text: two,
@@ -598,12 +600,60 @@ fn keyword_reason(tok: &Tok) -> String {
 /// Keywords that must never appear inside a read-only query (outside string
 /// literals and quoted identifiers).
 const READONLY_FORBIDDEN: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "CREATE", "ALTER", "DROP",
-    "TRUNCATE", "RENAME", "GRANT", "REVOKE", "CALL", "EXEC", "EXECUTE", "DO", "COPY", "ATTACH",
-    "DETACH", "VACUUM", "REINDEX", "ANALYZE", "PRAGMA", "SET", "RESET", "LOCK", "UNLOCK", "BEGIN",
-    "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "LISTEN", "NOTIFY", "LOAD", "HANDLER",
-    "SHUTDOWN", "KILL", "FLUSH", "OPTIMIZE", "REPAIR", "INTO", "WAITFOR", "DBCC", "BACKUP",
-    "RESTORE", "BULK", "OPENROWSET", "OPENQUERY", "OPENDATASOURCE", "OUTFILE", "DUMPFILE",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "UPSERT",
+    "REPLACE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "CALL",
+    "EXEC",
+    "EXECUTE",
+    "DO",
+    "COPY",
+    "ATTACH",
+    "DETACH",
+    "VACUUM",
+    "REINDEX",
+    "ANALYZE",
+    "PRAGMA",
+    "SET",
+    "RESET",
+    "LOCK",
+    "UNLOCK",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "LISTEN",
+    "NOTIFY",
+    "LOAD",
+    "HANDLER",
+    "SHUTDOWN",
+    "KILL",
+    "FLUSH",
+    "OPTIMIZE",
+    "REPAIR",
+    "INTO",
+    "WAITFOR",
+    "DBCC",
+    "BACKUP",
+    "RESTORE",
+    "BULK",
+    "OPENROWSET",
+    "OPENQUERY",
+    "OPENDATASOURCE",
+    "OUTFILE",
+    "DUMPFILE",
     "INFILE",
 ];
 
@@ -676,7 +726,7 @@ fn contains_dml(toks: &[Tok]) -> Option<String> {
 
 /// Locate the WHERE clause of an UPDATE/DELETE at paren depth 0 and return the
 /// tokens of its condition (until ORDER/LIMIT/RETURNING at depth 0).
-fn where_condition<'a>(toks: &'a [Tok]) -> Option<Vec<&'a Tok>> {
+fn where_condition(toks: &[Tok]) -> Option<Vec<&Tok>> {
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
     for (i, t) in toks.iter().enumerate() {
@@ -695,19 +745,19 @@ fn where_condition<'a>(toks: &'a [Tok]) -> Option<Vec<&'a Tok>> {
             start = Some(i + 1);
             continue;
         }
-        if start.is_some()
-            && matches!(
+        if let Some(start_idx) = start {
+            if matches!(
                 t.text.as_str(),
                 "ORDER" | "LIMIT" | "RETURNING" | "OFFSET" | "FETCH" | "OPTION" | "FOR"
-            )
-        {
-            return Some(toks[start.unwrap()..i].iter().collect());
+            ) {
+                return Some(toks[start_idx..i].iter().collect());
+            }
         }
     }
     start.map(|s| toks[s..].iter().collect())
 }
 
-fn strip_outer_parens<'a>(mut toks: Vec<&'a Tok>) -> Vec<&'a Tok> {
+fn strip_outer_parens(mut toks: Vec<&Tok>) -> Vec<&Tok> {
     loop {
         if toks.len() >= 2 && toks[0].is_sym("(") && toks[toks.len() - 1].is_sym(")") {
             // Only strip when the opening paren matches the final closing one.
@@ -806,11 +856,7 @@ fn condition_always_true(cond: &[&Tok]) -> bool {
         .any(|part| is_trivially_true(part))
 }
 
-fn approval_reason_for_dml(
-    kind: SqlKind,
-    toks: &[Tok],
-    sql: &str,
-) -> Option<Vec<RuleMatch>> {
+fn approval_reason_for_dml(kind: SqlKind, toks: &[Tok], sql: &str) -> Option<Vec<RuleMatch>> {
     match kind {
         SqlKind::Update | SqlKind::Delete => {
             let id = format!("sql.{}.missing_where", kind.label().to_ascii_lowercase());
@@ -889,8 +935,11 @@ fn assess_inner(sql: &str) -> Result<SqlAssessment, String> {
         }
         "WITH" => {
             // Locate the main statement at depth 0 (after CTE definitions).
-            let main = first_top_level(&toks[1..], &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"])
-                .map(|(i, k)| (i + 1, k));
+            let main = first_top_level(
+                &toks[1..],
+                &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"],
+            )
+            .map(|(i, k)| (i + 1, k));
             match main {
                 Some((_, SqlKind::Select)) => {
                     // Data-modifying CTEs (WITH x AS (DELETE ...)) are not supported.
@@ -912,7 +961,12 @@ fn assess_inner(sql: &str) -> Result<SqlAssessment, String> {
                         reasons: Vec::new(),
                     });
                 }
-                Some((_, kind)) if matches!(kind, SqlKind::Insert | SqlKind::Update | SqlKind::Delete | SqlKind::Merge) => {
+                Some((_, kind))
+                    if matches!(
+                        kind,
+                        SqlKind::Insert | SqlKind::Update | SqlKind::Delete | SqlKind::Merge
+                    ) =>
+                {
                     // `WITH ... UPDATE/DELETE` — treat as the underlying DML.
                     if kind.is_read_only() {
                         unreachable!();
@@ -950,9 +1004,7 @@ fn assess_inner(sql: &str) -> Result<SqlAssessment, String> {
                     });
                 }
                 _ => {
-                    return Err(
-                        "WITH 语句必须包含 SELECT/INSERT/UPDATE/DELETE 主语句".into()
-                    );
+                    return Err("WITH 语句必须包含 SELECT/INSERT/UPDATE/DELETE 主语句".into());
                 }
             }
         }
@@ -965,38 +1017,14 @@ fn assess_inner(sql: &str) -> Result<SqlAssessment, String> {
         "UPDATE" => (SqlKind::Update, Vec::new()),
         "DELETE" => (SqlKind::Delete, Vec::new()),
         "MERGE" => (SqlKind::Merge, Vec::new()),
-        "CREATE" => (
-            SqlKind::Create,
-            vec![reason("sql.create", &snippet)],
-        ),
-        "ALTER" | "RENAME" => (
-            SqlKind::Alter,
-            vec![reason("sql.alter", &snippet)],
-        ),
-        "DROP" => (
-            SqlKind::Drop,
-            vec![reason("sql.drop", &snippet)],
-        ),
-        "TRUNCATE" => (
-            SqlKind::Truncate,
-            vec![reason("sql.truncate", &snippet)],
-        ),
-        "GRANT" => (
-            SqlKind::Grant,
-            vec![reason("sql.grant", &snippet)],
-        ),
-        "REVOKE" => (
-            SqlKind::Revoke,
-            vec![reason("sql.revoke", &snippet)],
-        ),
-        "CALL" | "EXEC" | "EXECUTE" | "DO" => (
-            SqlKind::Call,
-            vec![reason("sql.call", &snippet)],
-        ),
-        "COPY" => (
-            SqlKind::Copy,
-            vec![reason("sql.copy", &snippet)],
-        ),
+        "CREATE" => (SqlKind::Create, vec![reason("sql.create", &snippet)]),
+        "ALTER" | "RENAME" => (SqlKind::Alter, vec![reason("sql.alter", &snippet)]),
+        "DROP" => (SqlKind::Drop, vec![reason("sql.drop", &snippet)]),
+        "TRUNCATE" => (SqlKind::Truncate, vec![reason("sql.truncate", &snippet)]),
+        "GRANT" => (SqlKind::Grant, vec![reason("sql.grant", &snippet)]),
+        "REVOKE" => (SqlKind::Revoke, vec![reason("sql.revoke", &snippet)]),
+        "CALL" | "EXEC" | "EXECUTE" | "DO" => (SqlKind::Call, vec![reason("sql.call", &snippet)]),
+        "COPY" => (SqlKind::Copy, vec![reason("sql.copy", &snippet)]),
         "VACUUM" | "REINDEX" | "ANALYZE" | "PRAGMA" | "SET" | "RESET" | "ATTACH" | "DETACH"
         | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "USE" | "LOCK"
         | "UNLOCK" | "SHOW" => {
@@ -1092,9 +1120,11 @@ mod tests {
         assert!(!a.requires_approval);
 
         // `UPDATE` as a quoted column name is fine in read-only queries.
-        assert!(assess("SELECT `update` FROM `delete` WHERE id = 1")
-            .unwrap()
-            .is_read_only);
+        assert!(
+            assess("SELECT `update` FROM `delete` WHERE id = 1")
+                .unwrap()
+                .is_read_only
+        );
     }
 
     #[test]
@@ -1211,7 +1241,13 @@ mod tests {
         assert_eq!(a.reasons[0].rule_id, "sql.truncate");
         let listed = list_rules(&db);
         assert!(!listed.iter().find(|r| r.id == "sql.drop").unwrap().enabled);
-        assert!(listed.iter().find(|r| r.id == "sql.truncate").unwrap().enabled);
+        assert!(
+            listed
+                .iter()
+                .find(|r| r.id == "sql.truncate")
+                .unwrap()
+                .enabled
+        );
 
         // Re-enabling restores approval, and the disabled list ends up empty.
         set_rule_enabled(&db, "sql.drop", true).unwrap();

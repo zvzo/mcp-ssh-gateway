@@ -1,6 +1,21 @@
 //! MCP token identity, scopes and token management on `AppState`.
 
-use super::*;
+use crate::crypto::constant_time_eq;
+use crate::crypto::generate_token;
+use crate::crypto::token_hash;
+use crate::crypto::token_hint;
+use crate::db::format_iso;
+use crate::db::new_id;
+use crate::models::token_expiry_from_days;
+use crate::models::validate_token_name;
+use crate::models::validate_token_note;
+use crate::models::McpTokenRow;
+use crate::models::McpTokenView;
+use crate::models::MAX_MCP_TOKENS;
+use chrono::DateTime;
+use chrono::Utc;
+
+use super::{AppState, TokenMode};
 
 /// How often `last_used_at` / `last_used_ip` of an MCP token are persisted.
 const TOKEN_TOUCH_INTERVAL_SECS: i64 = 60;
@@ -121,7 +136,10 @@ impl AppState {
         };
         let ip_changed = row.last_used_ip.as_deref() != source_ip;
         if stale || ip_changed {
-            if let Err(e) = self.db().touch_mcp_token(&row.id, source_ip, &format_iso(now)) {
+            if let Err(e) = self
+                .db()
+                .touch_mcp_token(&row.id, source_ip, &format_iso(now))
+            {
                 tracing::warn!("failed to update MCP token usage metadata: {e}");
             }
         }
@@ -174,8 +192,8 @@ impl AppState {
         self.ensure_tokens_editable()?;
         let name = validate_token_name(name).map_err(TokenError::BadRequest)?;
         let note = validate_token_note(note).map_err(TokenError::BadRequest)?;
-        let scopes = crate::models::normalize_token_scopes(scopes)
-            .map_err(TokenError::BadRequest)?;
+        let scopes =
+            crate::models::normalize_token_scopes(scopes).map_err(TokenError::BadRequest)?;
         let now = Utc::now();
         let expires_at =
             token_expiry_from_days(expires_in_days, now).map_err(TokenError::BadRequest)?;

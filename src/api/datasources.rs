@@ -1,6 +1,26 @@
 //! Database datasource configuration, connectivity and keepalive endpoints.
 
-use super::*;
+use crate::audit::AuditEvent;
+use crate::db::new_id;
+use crate::db::now_iso;
+use crate::dbconn::DbError;
+use crate::dbconn::DbErrorKind;
+use crate::gateway::datasource_view;
+use crate::gateway::list_datasource_views;
+use crate::gateway::AppState;
+use crate::models::DataSourceInput;
+use crate::models::DataSourceRow;
+use crate::models::Environment;
+use crate::models::ValidatedDataSourceInput;
+use crate::models::MAX_DATA_SOURCES;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Database datasources (phase 1: config, connection test and keepalive control)
@@ -28,7 +48,12 @@ fn datasource_config_audit(
         .level(level)
         .status("success")
         .source_ip(source_ip.map(str::to_string))
-        .datasource(&row.id, &row.name, &row.environment_id, &row.environment_name)
+        .datasource(
+            &row.id,
+            &row.name,
+            &row.environment_id,
+            &row.environment_name,
+        )
         .detail(detail);
     if let Err(e) = state.db().insert_audit(&ev) {
         tracing::error!("failed to write datasource audit log: {e}");
@@ -327,12 +352,7 @@ pub(super) async fn test_datasource(
         .await
     {
         Ok(result) => {
-            let fresh = state
-                .db()
-                .get_datasource(&id)
-                .ok()
-                .flatten()
-                .unwrap_or(row);
+            let fresh = state.db().get_datasource(&id).ok().flatten().unwrap_or(row);
             Ok(Json(json!({
                 "result": result,
                 "datasource": datasource_view(&state, &fresh),

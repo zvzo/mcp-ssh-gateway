@@ -4,23 +4,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Default key: whether the background checker is enabled (`"true"` / `"false"`).
-pub const SETTING_AUTO_CHECK: &str = "update_auto_check";
-/// Default key: whether `main` preview builds (rolling prerelease) are
-/// considered when checking for updates.
-pub const SETTING_PREVIEW: &str = "update_preview";
+///
+/// The default is namespaced under `app_updater_`; hosts that keep state in a
+/// shared settings table should override it via [`StorageKeys`](crate::StorageKeys).
+pub const DEFAULT_KEY_AUTO_CHECK: &str = "app_updater_auto_check";
+/// Default key: whether the rolling preview channel is considered.
+pub const DEFAULT_KEY_PREVIEW: &str = "app_updater_preview";
 /// Default key: JSON snapshot of the last known release and install state.
-pub const SETTING_STATE: &str = "update_state";
+pub const DEFAULT_KEY_STATE: &str = "app_updater_state";
 
-/// Tag of the rolling prerelease updated by every push to the main branch.
+/// Default tag of the rolling prerelease updated by every push to the main
+/// branch; hosts may pick another tag via [`PreviewChannel`](crate::PreviewChannel).
 pub const PREVIEW_TAG: &str = "preview";
-/// File name of the preview build manifest uploaded alongside the archives.
+/// Default file name of the preview build manifest uploaded alongside the archives.
 pub const PREVIEW_MANIFEST_ASSET: &str = "preview.json";
 
-/// Errors returned by update operations. Hosts typically map
-/// [`BadRequest`](UpdateError::BadRequest) to HTTP 400,
-/// [`Upstream`](UpdateError::Upstream) to 502 and
-/// [`Internal`](UpdateError::Internal) to 500.
+/// Errors returned by update operations.
+///
+/// The enum is non-exhaustive: hosts should map [`BadRequest`](UpdateError::BadRequest)
+/// to HTTP 400, [`Upstream`](UpdateError::Upstream) to 502,
+/// [`Internal`](UpdateError::Internal) to 500 and keep a fallback for future variants.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum UpdateError {
     /// Invalid state for the requested action.
     #[error("{0}")]
@@ -54,6 +59,7 @@ impl UpdateError {
 /// Event emitted for every notable update action. Hosts can forward it to an
 /// audit log, UI notification or metrics pipeline.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct UpdateEvent {
     /// Stable action name, e.g. `update.checked`, `update.available`,
     /// `update.install_failed`, `update.installed`, `update.restart_scheduled`.
@@ -69,6 +75,7 @@ pub struct UpdateEvent {
 /// Persisted update state (serialized as JSON in the [`StateStore`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct UpdateState {
     /// Time of the last check attempt (success or failure).
     pub last_check_at: Option<String>,
@@ -106,6 +113,7 @@ pub struct UpdateState {
 
 /// Latest release metadata exposed in [`UpdateStatus`].
 #[derive(Debug, Clone, Default, Serialize)]
+#[non_exhaustive]
 pub struct LatestInfo {
     pub version: Option<String>,
     pub tag: Option<String>,
@@ -123,6 +131,7 @@ pub struct LatestInfo {
 
 /// Progress snapshot of an in-flight (or recently finished) upgrade task.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct InstallJob {
     pub running: bool,
     /// `idle` | `starting` | `downloading` | `verifying` | `extracting` | `installing` | `done` | `failed`
@@ -159,9 +168,9 @@ impl Default for InstallJob {
     }
 }
 
-/// Full status returned by [`Updater::status`]. Field names match the JSON
-/// shape previously exposed by the gateway API.
+/// Full status returned by [`Updater::status`] and [`Updater::status_json`].
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct UpdateStatus {
     pub current_version: String,
     pub current_commit: Option<String>,
@@ -180,6 +189,8 @@ pub struct UpdateStatus {
     pub latest: LatestInfo,
     pub restart_required: bool,
     pub restart_deferred: bool,
+    /// Legacy alias of `restart_required`, kept for hosts that already
+    /// serialize this field. Prefer `restart_required` in new code.
     pub pending_restart: bool,
     pub installed_version: Option<String>,
     pub installed_at: Option<String>,

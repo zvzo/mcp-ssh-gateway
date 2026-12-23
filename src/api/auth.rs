@@ -1,6 +1,22 @@
 //! Authentication, admin session endpoints and password management.
 
-use super::*;
+use crate::gateway::AppState;
+use crate::gateway::SESSION_TTL_SECONDS;
+use crate::http::ClientIp;
+use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::header::SET_COOKIE;
+use axum::http::HeaderMap;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{audit_event, clear_cookie, session_cookie, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Auth endpoints
@@ -69,7 +85,11 @@ pub(super) async fn login(
             .map_err(|_| ApiError::internal("构造会话 Cookie 失败"))?,
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok((headers, Json(json!({"ok": true, "expires_in": SESSION_TTL_SECONDS}))).into_response())
+    Ok((
+        headers,
+        Json(json!({"ok": true, "expires_in": SESSION_TTL_SECONDS})),
+    )
+        .into_response())
 }
 
 pub(super) async fn logout(State(state): State<AppState>, auth: AdminAuth) -> ApiResult<Response> {
@@ -87,7 +107,8 @@ pub(super) async fn logout(State(state): State<AppState>, auth: AdminAuth) -> Ap
     let mut headers = HeaderMap::new();
     headers.insert(
         SET_COOKIE,
-        HeaderValue::from_str(&clear_cookie(&state)).map_err(|_| ApiError::internal("构造 Cookie 失败"))?,
+        HeaderValue::from_str(&clear_cookie(&state))
+            .map_err(|_| ApiError::internal("构造 Cookie 失败"))?,
     );
     Ok((headers, Json(json!({"ok": true}))).into_response())
 }

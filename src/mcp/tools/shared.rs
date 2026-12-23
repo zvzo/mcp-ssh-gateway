@@ -1,6 +1,14 @@
 //! Tools shared by both SSH and database endpoints.
 
-use super::*;
+use crate::audit::truncate_chars;
+use crate::gateway::refresh_approval;
+use crate::gateway::AppState;
+use crate::models::ApprovalStatus;
+use crate::models::ApprovalView;
+use crate::models::ExecOutcome;
+use serde_json::json;
+use serde_json::Value;
+
 use super::super::protocol::{required_string, tool_err, tool_ok, RpcError, INTERNAL_ERROR};
 
 pub(super) fn format_exec_text(outcome: &ExecOutcome) -> String {
@@ -11,7 +19,11 @@ pub(super) fn format_exec_text(outcome: &ExecOutcome) -> String {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "null".into()),
         outcome.duration_ms,
-        if outcome.timed_out { " timed_out=true" } else { "" },
+        if outcome.timed_out {
+            " timed_out=true"
+        } else {
+            ""
+        },
         outcome
             .signal
             .as_ref()
@@ -39,7 +51,9 @@ pub(super) fn format_exec_text(outcome: &ExecOutcome) -> String {
         }
     }
     if outcome.timed_out {
-        s.push_str("[command timed out; remote process was interrupted with SIGINT where supported]\n");
+        s.push_str(
+            "[command timed out; remote process was interrupted with SIGINT where supported]\n",
+        );
     }
     s
 }
@@ -143,7 +157,11 @@ pub(super) fn tool_get_approval(state: &AppState, args: &Value) -> Result<Value,
     let header = format!(
         "审批单 {}（{}）状态：{}（{}）\n{}\n",
         view.id,
-        if is_db { "数据库写入" } else { "SSH 命令" },
+        if is_db {
+            "数据库写入"
+        } else {
+            "SSH 命令"
+        },
         view.status.as_str(),
         crate::gateway::status_label(view.status),
         target_line

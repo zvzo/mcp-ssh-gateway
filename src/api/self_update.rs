@@ -1,8 +1,16 @@
 //! Self-update status, check, install and restart endpoints.
 
-use super::*;
+use crate::gateway::AppState;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
 
-use crate::update::{self, UpdateError};
+use super::{AdminAuth, ApiError, ApiResult};
+
+use crate::gateway::updater::{self as update, UpdateError};
 
 // ---------------------------------------------------------------------------
 // Update check & self-upgrade (GitHub Releases)
@@ -20,6 +28,8 @@ fn update_error(err: UpdateError) -> ApiError {
             tracing::error!("update internal failure: {detail}");
             ApiError::internal(user_msg)
         }
+        // UpdateError is non_exhaustive; surface future variants as 500.
+        _ => ApiError::internal(user_msg),
     }
 }
 
@@ -59,7 +69,9 @@ pub(super) async fn update_progress(
     State(state): State<AppState>,
     _auth: AdminAuth,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(serde_json::to_value(update::current_job(&state)).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(update::current_job(&state)).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 /// Defer the installed update to the next natural service start.

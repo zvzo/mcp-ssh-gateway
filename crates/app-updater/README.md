@@ -27,7 +27,8 @@
 - **核心与宿主解耦**：crate 不依赖具体数据库、Web 框架或 UI；`Updater` 的克隆共享同一状态、互斥锁和安装任务进度。
 - **存储可插拔**：实现 `StateStore::get / set` 即可接入现有配置表；桌面端可直接使用 `FileStore`（JSON 文件、原子写入）或 `MemoryStore`。
 - **安装可插拔**：内置 `ExecutableInstaller` 会替换当前可执行文件（无权限时回退到 `fallback_dir`）；桌面端可实现 `Installer` 处理 app bundle、安装包或仅暂存文件。
-- **重启可插拔**：`on_before_restart` 用于优雅关闭（服务关连接、桌面保存窗口状态），`on_restart` 自定义拉起方式；未提供时默认 Unix `exec` 自身、Windows 启动新进程后退出（通过 `APP_UPDATER_RESTART_DELAY_MS` 等待旧进程释放资源，宿主应在启动早期读取该环境变量并延时）。
+- **重启可插拔**：`on_before_restart` 用于优雅关闭（服务关连接、桌面保存窗口状态），受 `restart_shutdown_timeout`（默认 10 秒）约束，超时会记录日志并继续重启；`on_restart` 自定义拉起方式；未提供时默认 Unix `exec` 自身、Windows 启动新进程后退出（通过 `APP_UPDATER_RESTART_DELAY_MS` 等待旧进程释放资源，宿主应在启动早期读取该环境变量并延时）。
+- **并发语义**：检查与安装共用同一把互斥锁；已有检查或安装进行时，新的检查/安装调用立即返回 `BadRequest`（“已有更新操作正在进行中”），不会排队等待长时间下载；后台检查跳过该轮并在下一个 worker tick 重试。
 - **事件可观测**：`on_event` 会收到 `update.checked / update.available / update.check_failed / update.installed / update.install_failed / update.restart_deferred / update.restart_scheduled / update.settings_updated`，可写入审计日志、发通知或打点。
 - **发布约定**：资产命名 `{asset_prefix}-{target}.tar.gz|.zip` 及同名 `.sha256`；存在 SHA-256 才允许一键安装。可选预览通道读取固定 tag 的滚动预发布版本及清单文件（含 `version / commit / built_at / notes`），提交与运行版本相同的预览构建会被忽略。
 
@@ -43,7 +44,7 @@ use app_updater::{FileStore, PreviewChannel, Updater, UpdaterConfig};
 let config = UpdaterConfig::new("my-desktop-app", "1.2.3", "owner/repo")
     .binary_name("my-desktop-app")
     .fallback_dir(app_data_dir.join("updates"))
-    .preview_channel(PreviewChannel::default())
+    .preview_channel(PreviewChannel::new("preview", "preview.json", "Preview builds"))
     .check_interval(Duration::from_secs(8 * 3600))
     .on_event(Arc::new(|event| {
         // 写入本地日志 / 通知中心
@@ -95,7 +96,7 @@ let config = UpdaterConfig::new("my-service", env!("APP_VERSION"), "owner/repo")
 let updater = Updater::new(config, Arc::new(DbStore { db }));
 ```
 
-网关项目本身即采用这种方式：`src/update.rs` 只负责把应用配置、`DbStore`、审计事件和优雅关闭钩子接上 `app_updater`。
+网关项目本身即采用这种方式：`src/gateway/updater.rs` 只负责把应用配置、`DbStore`、审计事件和优雅关闭钩子接上 `app_updater`。
 
 ### 自定义安装器（可选）
 
@@ -128,7 +129,15 @@ impl Installer for BundleInstaller {
 | `force_web_only` | 只使用不消耗 API 配额的网页查询接口 |
 | `installer` | 自定义 `Installer`，默认 `ExecutableInstaller` |
 | `on_event` / `on_before_restart` / `on_restart` | 事件与生命周期钩子 |
-| `keys` | `StateStore` 中使用的键名，默认 `update_auto_check` / `update_preview` / `update_state` |
+| `restart_shutdown_timeout` | `on_before_restart` 的超时上限，默认 10 秒（经验值，按宿主关闭耗时调整） |
+| `keys` | `StateStore` 中使用的键名（`StorageKeys::new(auto_check, preview, state)`），默认 `app_updater_auto_check` / `app_updater_preview` / `app_updater_state`；沿用既有配置表的宿主应显式传入自己的键名 |
+
+## 公共 API 约定
+
+- 公开结构体与错误枚举均标注 `#[non_exhaustive]`，后续新增字段/变体不会破坏宿主；配置统一通过 `UpdaterConfig::new(...).builder()` 构造。
+- 预览通道名称、设置键名由宿主显式提供，库只产出结构化状态与事件字段；错误与状态文案为中文，需要本地化的宿主可基于 `status` / `UpdateEvent` 的结构化字段自行渲染。
+- 所有 `apply` 类阻塞工作（SHA-256、解压、可执行文件替换）在 `spawn_blocking` 中执行，不占用 async worker 线程；`Updater` 需要在 Tokio runtime 内调用。
+- 依赖声明了 `rust-version = "1.88"`（edition 2024）。
 
 ## 测试
 

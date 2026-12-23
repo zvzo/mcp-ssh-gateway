@@ -98,7 +98,9 @@ impl DbAccessMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "readonly" | "read_only" => Ok(DbAccessMode::Readonly),
             "readwrite" | "read_write" => Ok(DbAccessMode::Readwrite),
-            other => Err(format!("不支持的访问模式：{other}（可选 readonly / readwrite）")),
+            other => Err(format!(
+                "不支持的访问模式：{other}（可选 readonly / readwrite）"
+            )),
         }
     }
 }
@@ -170,7 +172,11 @@ pub struct ValidatedDataSourceInput {
     pub description: Option<String>,
 }
 
-fn clean_string_list(values: &[String], label: &str, max_items: usize) -> Result<Vec<String>, String> {
+fn clean_string_list(
+    values: &[String],
+    label: &str,
+    max_items: usize,
+) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for raw in values {
         let item = raw.trim();
@@ -204,7 +210,12 @@ impl DataSourceInput {
 
         let mut host = self.host.clone().unwrap_or_default().trim().to_string();
         let mut username = self.username.clone().unwrap_or_default().trim().to_string();
-        let mut sqlite_path = self.sqlite_path.clone().unwrap_or_default().trim().to_string();
+        let mut sqlite_path = self
+            .sqlite_path
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let mut port = self.port.unwrap_or(0);
 
         match db_type {
@@ -227,7 +238,9 @@ impl DataSourceInput {
                     return Err("数据库主机地址不能为空".into());
                 }
                 if host.len() > 253
-                    || host.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/')
+                    || host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || c == '/')
                 {
                     return Err("数据库主机地址格式不合法".into());
                 }
@@ -250,7 +263,12 @@ impl DataSourceInput {
             }
         }
 
-        let database_name = self.database_name.clone().unwrap_or_default().trim().to_string();
+        let database_name = self
+            .database_name
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if database_name.chars().count() > 128 {
             return Err("默认数据库名不能超过 128 个字符".into());
         }
@@ -276,7 +294,9 @@ impl DataSourceInput {
         if !(1..=10_000).contains(&max_rows) {
             return Err("最大返回行数必须在 1-10000 之间".into());
         }
-        let timeout_seconds = self.timeout_seconds.unwrap_or(DEFAULT_DB_QUERY_TIMEOUT_SECS);
+        let timeout_seconds = self
+            .timeout_seconds
+            .unwrap_or(DEFAULT_DB_QUERY_TIMEOUT_SECS);
         if !(1..=300).contains(&timeout_seconds) {
             return Err("查询超时必须在 1-300 秒之间".into());
         }
@@ -299,8 +319,11 @@ impl DataSourceInput {
             return Err("保活最大连续失败次数必须在 1-10 之间".into());
         }
 
-        let allowed_databases =
-            clean_string_list(self.allowed_databases.as_deref().unwrap_or(&[]), "允许访问的数据库", 64)?;
+        let allowed_databases = clean_string_list(
+            self.allowed_databases.as_deref().unwrap_or(&[]),
+            "允许访问的数据库",
+            64,
+        )?;
         let masked_columns =
             clean_string_list(self.masked_columns.as_deref().unwrap_or(&[]), "脱敏列", 200)?;
 
@@ -407,20 +430,16 @@ impl DataSourceRow {
                     }
                 }
                 if !self.database_allowed("main") {
-                    return Err(
-                        "SQLite 数据源未在 allowed_databases 中允许 main 数据库".into()
-                    );
+                    return Err("SQLite 数据源未在 allowed_databases 中允许 main 数据库".into());
                 }
                 Ok(None)
             }
             DbType::Postgres => {
                 let eff = req
-                    .or_else(|| {
-                        if self.database_name.is_empty() {
-                            None
-                        } else {
-                            Some(self.database_name.as_str())
-                        }
+                    .or(if self.database_name.is_empty() {
+                        None
+                    } else {
+                        Some(self.database_name.as_str())
                     })
                     .unwrap_or("postgres");
                 if !self.database_allowed(eff) {
@@ -431,12 +450,10 @@ impl DataSourceRow {
                 Ok(Some(eff.to_string()))
             }
             _ => {
-                let eff = req.or_else(|| {
-                    if self.database_name.is_empty() {
-                        None
-                    } else {
-                        Some(self.database_name.as_str())
-                    }
+                let eff = req.or(if self.database_name.is_empty() {
+                    None
+                } else {
+                    Some(self.database_name.as_str())
                 });
                 match eff {
                     Some(db) => {
@@ -644,4 +661,3 @@ pub struct DbTableDescription {
     #[serde(default)]
     pub indexes: Vec<String>,
 }
-

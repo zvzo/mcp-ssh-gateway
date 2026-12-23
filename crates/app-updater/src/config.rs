@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::install::Installer;
-use crate::state::{UpdateEvent, PREVIEW_MANIFEST_ASSET, PREVIEW_TAG, SETTING_AUTO_CHECK, SETTING_PREVIEW, SETTING_STATE};
+use crate::state::{DEFAULT_KEY_AUTO_CHECK, DEFAULT_KEY_PREVIEW, DEFAULT_KEY_STATE, UpdateEvent};
 
 /// Callback invoked for every update event (audit log, UI toasts, metrics…).
 pub type EventHook = Arc<dyn Fn(&UpdateEvent) + Send + Sync>;
@@ -23,21 +23,40 @@ pub type ShutdownHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>>
 /// relaunch their bundle / app instance.
 pub type RestartHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-/// Keys used in the host [`StateStore`](crate::StateStore). Defaults match the
-/// keys used by the gateway so existing installations keep their settings.
+/// Keys used in the host [`StateStore`](crate::StateStore).
+///
+/// Defaults are namespaced under `app_updater_`. Hosts that already persist
+/// update preferences under other names (or share a settings table with the
+/// rest of the application) should pass their own keys via
+/// [`UpdaterConfig::keys`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StorageKeys {
     pub auto_check: String,
     pub preview: String,
     pub state: String,
 }
 
+impl StorageKeys {
+    pub fn new(
+        auto_check: impl Into<String>,
+        preview: impl Into<String>,
+        state: impl Into<String>,
+    ) -> Self {
+        Self {
+            auto_check: auto_check.into(),
+            preview: preview.into(),
+            state: state.into(),
+        }
+    }
+}
+
 impl Default for StorageKeys {
     fn default() -> Self {
         Self {
-            auto_check: SETTING_AUTO_CHECK.into(),
-            preview: SETTING_PREVIEW.into(),
-            state: SETTING_STATE.into(),
+            auto_check: DEFAULT_KEY_AUTO_CHECK.into(),
+            preview: DEFAULT_KEY_PREVIEW.into(),
+            state: DEFAULT_KEY_STATE.into(),
         }
     }
 }
@@ -45,22 +64,27 @@ impl Default for StorageKeys {
 /// Configuration of an optional rolling preview channel (e.g. latest `main`
 /// build published as a prerelease with a stable tag and manifest file).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PreviewChannel {
     /// Git tag of the rolling prerelease (never changes).
     pub tag: String,
     /// JSON manifest uploaded with the build, containing `version`, `commit`,
     /// `built_at` and `notes`.
     pub manifest_asset: String,
-    /// Display name used for the preview release.
+    /// Display name used for the preview release; hosts provide their own label.
     pub name: String,
 }
 
-impl Default for PreviewChannel {
-    fn default() -> Self {
+impl PreviewChannel {
+    pub fn new(
+        tag: impl Into<String>,
+        manifest_asset: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
         Self {
-            tag: PREVIEW_TAG.into(),
-            manifest_asset: PREVIEW_MANIFEST_ASSET.into(),
-            name: "预览版（main 最新构建）".into(),
+            tag: tag.into(),
+            manifest_asset: manifest_asset.into(),
+            name: name.into(),
         }
     }
 }
@@ -111,6 +135,10 @@ pub struct UpdaterConfig {
     pub force_web_only: bool,
     /// Delay between the HTTP response and the actual process restart.
     pub restart_flush_delay: Duration,
+    /// Upper bound for the `on_before_restart` hook. If graceful shutdown takes
+    /// longer, the timeout is logged and the restart proceeds anyway.
+    /// Default: 10 seconds (empirical starting point, tune per host).
+    pub restart_shutdown_timeout: Duration,
     /// Custom installer. `None` uses the built-in executable replacer.
     pub installer: Option<Arc<dyn Installer>>,
     pub on_event: Option<EventHook>,
@@ -163,6 +191,7 @@ impl UpdaterConfig {
             github_token: None,
             force_web_only: false,
             restart_flush_delay: Duration::from_millis(600),
+            restart_shutdown_timeout: Duration::from_secs(10),
             installer: None,
             on_event: None,
             on_before_restart: None,
@@ -231,6 +260,11 @@ impl UpdaterConfig {
 
     pub fn force_web_only(mut self, force: bool) -> Self {
         self.force_web_only = force;
+        self
+    }
+
+    pub fn restart_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.restart_shutdown_timeout = timeout;
         self
     }
 

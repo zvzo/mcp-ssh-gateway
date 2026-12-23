@@ -1,6 +1,18 @@
 //! Database tools (metadata inspection, read-only queries and audited writes).
 
-use super::*;
+use crate::audit::truncate_chars;
+use crate::dbconn::DbErrorKind;
+use crate::gateway::create_db_approval;
+use crate::gateway::datasource_view;
+use crate::gateway::AppState;
+use crate::models::DataSourceRow;
+use crate::models::DbAccessMode;
+use crate::models::DbQueryResult;
+use crate::models::DbTableInfo;
+use crate::sqlguard;
+use serde_json::json;
+use serde_json::Value;
+
 use super::super::protocol::{
     optional_string, optional_u64, required_string, tool_err, tool_ok, RpcError, INTERNAL_ERROR,
 };
@@ -28,9 +40,7 @@ pub(crate) fn find_datasource_row(
         .filter(|r| {
             r.name.eq_ignore_ascii_case(name_part)
                 && match env_part {
-                    Some(e) => {
-                        r.environment_name.eq_ignore_ascii_case(e) || r.environment_id == e
-                    }
+                    Some(e) => r.environment_name.eq_ignore_ascii_case(e) || r.environment_id == e,
                     None => true,
                 }
         })
@@ -86,7 +96,10 @@ fn db_error_kind_label(kind: &DbErrorKind) -> &'static str {
 
 pub(super) fn tool_list_datasources(state: &AppState, args: &Value) -> Result<Value, RpcError> {
     let env_filter = optional_string(args, "environment")?;
-    let env_q = env_filter.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let env_q = env_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let rows = state
         .db()
         .list_datasources()
@@ -164,10 +177,7 @@ pub(super) fn tool_list_datasources(state: &AppState, args: &Value) -> Result<Va
     Ok(tool_ok(text, json!({"datasources": items})))
 }
 
-fn resolve_ds_or_err(
-    state: &AppState,
-    args: &Value,
-) -> Result<DataSourceRow, (Value, bool)> {
+fn resolve_ds_or_err(state: &AppState, args: &Value) -> Result<DataSourceRow, (Value, bool)> {
     let ident = match required_string(args, "datasource") {
         Ok(v) => v,
         Err(e) => return Err(ds_tool_err(e.message, json!({}))),
@@ -588,28 +598,34 @@ pub(super) async fn tool_execute_write(
     }
     let effective_db = match row.resolve_database(database.as_deref()) {
         Ok(v) => v,
-        Err(e) => return Ok(ds_tool_err(e, json!({"datasource": ds_brief(&row), "sql": sql}))),
+        Err(e) => {
+            return Ok(ds_tool_err(
+                e,
+                json!({"datasource": ds_brief(&row), "sql": sql}),
+            ))
+        }
     };
 
     // Dangerous write — never execute here; create an approval request.
     if assessment.requires_approval {
         let matches = assessment.reasons.clone();
-        return Ok(match create_db_approval(
-            state,
-            &row,
-            effective_db.as_deref(),
-            &sql,
-            actor,
-            source_ip,
-            justification.as_deref(),
-            &matches,
-        ) {
-            Ok(view) => {
-                let rule_names: Vec<String> = matches
-                    .iter()
-                    .map(|m| format!("{}（{}）", m.rule_name, m.rule_id))
-                    .collect();
-                let text = format!(
+        return Ok(
+            match create_db_approval(
+                state,
+                &row,
+                effective_db.as_deref(),
+                &sql,
+                actor,
+                source_ip,
+                justification.as_deref(),
+                &matches,
+            ) {
+                Ok(view) => {
+                    let rule_names: Vec<String> = matches
+                        .iter()
+                        .map(|m| format!("{}（{}）", m.rule_name, m.rule_id))
+                        .collect();
+                    let text = format!(
                     "未执行：SQL 命中危险操作规则，已拦截并创建人工审批单。\n\
                      approval_id: {}\n\
                      目标数据源: {}/{}{}\n\
@@ -632,44 +648,45 @@ pub(super) async fn tool_execute_write(
                     view.timeout_secs,
                     view.id
                 );
-                (
-                    tool_ok(
-                        text,
+                    (
+                        tool_ok(
+                            text,
+                            json!({
+                                "status": "approval_required",
+                                "executed": false,
+                                "approval_required": true,
+                                "approval_id": view.id,
+                                "expires_at": view.expires_at,
+                                "timeout_secs": view.timeout_secs,
+                                "kind": "db",
+                                "datasource": ds_brief(&row),
+                                "database": effective_db,
+                                "sql": sql,
+                                "justification": view.justification,
+                                "matches": matches,
+                                "message": "SQL 命中危险操作规则，未执行；等待人工在管理界面批准后由网关执行，超时未处理自动拒绝。",
+                            }),
+                        ),
+                        true,
+                    )
+                }
+                Err(e) => (
+                    tool_err(
+                        format!("创建审批单失败，SQL 未执行：{e}"),
                         json!({
-                            "status": "approval_required",
+                            "status": "error",
                             "executed": false,
-                            "approval_required": true,
-                            "approval_id": view.id,
-                            "expires_at": view.expires_at,
-                            "timeout_secs": view.timeout_secs,
-                            "kind": "db",
+                            "error": e,
                             "datasource": ds_brief(&row),
                             "database": effective_db,
                             "sql": sql,
-                            "justification": view.justification,
                             "matches": matches,
-                            "message": "SQL 命中危险操作规则，未执行；等待人工在管理界面批准后由网关执行，超时未处理自动拒绝。",
                         }),
                     ),
-                    true,
-                )
-            }
-            Err(e) => (
-                tool_err(
-                    format!("创建审批单失败，SQL 未执行：{e}"),
-                    json!({
-                        "status": "error",
-                        "executed": false,
-                        "error": e,
-                        "datasource": ds_brief(&row),
-                        "database": effective_db,
-                        "sql": sql,
-                        "matches": matches,
-                    }),
+                    false,
                 ),
-                false,
-            ),
-        });
+            },
+        );
     }
 
     let extra = json!({
@@ -679,14 +696,7 @@ pub(super) async fn tool_execute_write(
     });
     match state
         .db_sources()
-        .execute_write_audited(
-            &row,
-            effective_db.as_deref(),
-            &sql,
-            actor,
-            source_ip,
-            extra,
-        )
+        .execute_write_audited(&row, effective_db.as_deref(), &sql, actor, source_ip, extra)
         .await
     {
         Ok(res) => {

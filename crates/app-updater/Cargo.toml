@@ -1,26 +1,28 @@
 [package]
 name = "app-updater"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.88"
 description = "Reusable GitHub Releases based self-update engine for Rust services and desktop apps"
 license = "MIT"
+repository = "https://github.com/zvzo/mcp-ssh-gateway"
 
 [dependencies]
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { workspace = true }
 flate2 = "1"
-futures-util = "0.3"
-hex = "0.4"
-parking_lot = "0.12"
+futures-util = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 semver = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tar = "0.4"
-thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
-tracing = "0.1"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing = { workspace = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }

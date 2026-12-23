@@ -1,10 +1,25 @@
 [workspace]
 members = ["crates/app-updater"]
+resolver = "2"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tracing = "0.1"
 
 [package]
 name = "ssh-mcp-gateway"
 version = "0.0.12"
 edition = "2021"
+rust-version = "1.94.1"
 description = "A secure, auditable SSH gateway for MCP clients with multi-environment host pools and keepalive"
 license = "MIT"
 repository = "https://github.com/zvzo/mcp-ssh-gateway"
@@ -26,39 +41,34 @@ argon2 = "0.5"
 axum = { version = "0.8", features = ["http2"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
-hex = "0.4"
+futures-util = { workspace = true }
+hex = { workspace = true }
 if-addrs = "0.16"
-parking_lot = "0.12"
+parking_lot = { workspace = true }
 rand = "0.8"
-flate2 = "1"
-futures-util = "0.3"
 mongodb = { version = "3", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 russh = "0.66"
-semver = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "chrono", "uuid", "json"] }
 subtle = "2"
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-tracing = "0.1"
+tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
-tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [profile.release]
 opt-level = 2

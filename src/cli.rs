@@ -172,7 +172,10 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     };
 
     let listener = TcpListener::bind(&runtime.bind).await.map_err(|e| {
-        anyhow::anyhow!("无法监听 {}：{e}（可通过 --bind 指定其他地址）", runtime.bind)
+        anyhow::anyhow!(
+            "无法监听 {}：{e}（可通过 --bind 指定其他地址）",
+            runtime.bind
+        )
     })?;
     let local_addr: SocketAddr = listener.local_addr()?;
 
@@ -228,8 +231,8 @@ pub async fn run() {
     // On Windows the restarted process is launched before the old one exits;
     // wait briefly so the listening port (and database files) are released.
     let restart_delay = [
-        ssh_mcp_gateway::update::RESTART_DELAY_ENV,
-        ssh_mcp_gateway::update::LEGACY_RESTART_DELAY_ENV,
+        ssh_mcp_gateway::gateway::updater::RESTART_DELAY_ENV,
+        ssh_mcp_gateway::gateway::updater::LEGACY_RESTART_DELAY_ENV,
     ]
     .into_iter()
     .find_map(|key| std::env::var(key).ok().map(|v| (key, v)));

@@ -1,6 +1,26 @@
 //! Audit log query, export and retention endpoints.
 
-use super::*;
+use crate::audit::csv_escape;
+use crate::audit::AuditFilter;
+use crate::audit::AuditLog;
+use crate::gateway::prune_audit_once;
+use crate::gateway::AppState;
+use axum::extract::Path;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::header::CONTENT_DISPOSITION;
+use axum::http::HeaderMap;
+use axum::http::HeaderValue;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::Json;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{audit_event, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Audit logs
@@ -23,7 +43,9 @@ pub(super) async fn get_audit(
     _auth: AdminAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<AuditLog>> {
-    let id_num: i64 = id.parse().map_err(|_| ApiError::bad_request("无效的审计日志 ID"))?;
+    let id_num: i64 = id
+        .parse()
+        .map_err(|_| ApiError::bad_request("无效的审计日志 ID"))?;
     let log = state
         .db()
         .get_audit(id_num)

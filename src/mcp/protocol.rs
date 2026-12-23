@@ -1,6 +1,15 @@
 //! JSON-RPC protocol primitives, argument validation and request dispatch.
 
-use super::*;
+use crate::gateway::AppState;
+use crate::gateway::McpAuth;
+use serde_json::json;
+use serde_json::Value;
+use std::time::Instant;
+
+use super::{
+    instructions, McpEndpoint, LATEST_PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 use super::audit::audit_tool_call;
 use super::tools::{dispatch_tool, tool_access_denied, tools_json_filtered};
@@ -125,7 +134,7 @@ pub async fn dispatch_request(
                     "version": SERVER_VERSION,
                     "title": "SSH MCP Gateway"
                 },
-                "instructions": INSTRUCTIONS
+                "instructions": instructions()
             }))
         }
         "ping" => Ok(json!({})),

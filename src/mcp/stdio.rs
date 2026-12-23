@@ -1,6 +1,8 @@
 //! stdio <-> Streamable HTTP bridge (`ssh-mcp-gateway mcp`).
 
-use super::*;
+use crate::audit::truncate_chars;
+use serde_json::Value;
+use std::time::Duration;
 
 use super::protocol::{rpc_error_body, PARSE_ERROR};
 
@@ -87,7 +89,8 @@ pub async fn run_stdio_proxy(endpoint: &str, token: &str) -> anyhow::Result<()> 
             Ok(v) => v,
             Err(e) => {
                 let err = rpc_error_body(Value::Null, PARSE_ERROR, format!("Parse error: {e}"));
-                out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes()).await?;
+                out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes())
+                    .await?;
                 out.flush().await?;
                 continue;
             }
@@ -100,7 +103,8 @@ pub async fn run_stdio_proxy(endpoint: &str, token: &str) -> anyhow::Result<()> 
                     continue;
                 }
                 if (200..300).contains(&status) {
-                    out.write_all(format!("{}\n", resp_body.trim()).as_bytes()).await?;
+                    out.write_all(format!("{}\n", resp_body.trim()).as_bytes())
+                        .await?;
                 } else {
                     let err = rpc_error_body(
                         id,
@@ -110,16 +114,14 @@ pub async fn run_stdio_proxy(endpoint: &str, token: &str) -> anyhow::Result<()> 
                             truncate_chars(resp_body.trim(), 1000)
                         ),
                     );
-                    out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes()).await?;
+                    out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes())
+                        .await?;
                 }
             }
             Err(e) => {
-                let err = rpc_error_body(
-                    id,
-                    -32000,
-                    format!("无法连接网关 {endpoint}：{e}"),
-                );
-                out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes()).await?;
+                let err = rpc_error_body(id, -32000, format!("无法连接网关 {endpoint}：{e}"));
+                out.write_all(format!("{}\n", serde_json::to_string(&err)?).as_bytes())
+                    .await?;
             }
         }
         out.flush().await?;
@@ -147,7 +149,7 @@ async fn http_post_json(
         ep.path,
         ep.authority,
         token,
-        body.as_bytes().len(),
+        body.len(),
         body
     );
     stream.write_all(request.as_bytes()).await?;
@@ -193,16 +195,12 @@ async fn http_post_json(
         body_raw.to_vec()
     };
     Ok((status, String::from_utf8_lossy(&body_out).into_owned()))
-
 }
 
 fn decode_chunked(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut out = Vec::new();
-    loop {
-        let Some(rel_end) = find_crlf(bytes, pos) else {
-            break;
-        };
+    while let Some(rel_end) = find_crlf(bytes, pos) {
         let size_line = std::str::from_utf8(&bytes[pos..rel_end]).unwrap_or("");
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)

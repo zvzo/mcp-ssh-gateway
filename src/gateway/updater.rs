@@ -5,23 +5,31 @@
 //! restart orchestration) live in `crates/app-updater` and are application
 //! agnostic. This module only wires the gateway's identity, SQLite settings
 //! storage, audit log and graceful shutdown into that engine.
+//!
+//! It lives under `gateway` (rather than a top-level `update` module) so the
+//! dependency direction stays one-way: `gateway` owns its adapter and the
+//! `app_updater` engine, and the engine never refers back to gateway types.
 
 use std::sync::{Arc, Weak};
 
 use serde_json::Value;
 
 use app_updater::{
-    normalize_repo, PreviewChannel, StateStore, UpdaterConfig, UpdateEvent,
+    normalize_repo, PreviewChannel, StateStore, StorageKeys, UpdateEvent, UpdaterConfig,
 };
+pub use app_updater::{InstallJob, UpdateError};
 
 use crate::audit::AuditEvent;
 use crate::db::Db;
-use crate::gateway::{AppInner, AppState};
 
-pub use app_updater::{
-    platform_target, InstallJob, Updater, UpdateError, PREVIEW_MANIFEST_ASSET, PREVIEW_TAG,
-    SETTING_AUTO_CHECK, SETTING_PREVIEW, SETTING_STATE,
-};
+use super::{AppInner, AppState, RuntimeConfig};
+
+/// Preview channel display label shown in the gateway UI.
+const PREVIEW_CHANNEL_NAME: &str = "预览版（main 最新构建）";
+/// SQLite setting keys used by existing gateway installations.
+const SETTING_AUTO_CHECK: &str = "update_auto_check";
+const SETTING_PREVIEW: &str = "update_preview";
+const SETTING_STATE: &str = "update_state";
 
 /// Background check interval (startup check + every 8 hours).
 pub const CHECK_INTERVAL_SECS: i64 = 8 * 3600;
@@ -48,7 +56,7 @@ pub fn current_commit() -> Option<&'static str> {
 /// Version of the running binary: Cargo package version or the preview build
 /// override embedded via `SSH_MCP_VERSION` (see `build.rs`).
 pub fn current_version() -> &'static str {
-    env!("SSH_MCP_VERSION")
+    crate::APP_VERSION
 }
 
 /// `owner/repo` used for GitHub Releases lookups.
@@ -89,11 +97,24 @@ fn github_token() -> Option<String> {
 }
 
 /// Build the updater engine configured for this gateway instance.
-pub fn build_updater(state: &AppState) -> Updater {
-    let db = state.db().clone();
+///
+/// Called from `Gateway::init` while the `AppInner` is being constructed via
+/// `Arc::new_cyclic`; the shutdown hook upgrades the `Weak` back to a full
+/// `AppState` only when a restart actually happens, so there is no reference
+/// cycle between the updater and `AppInner`.
+pub(super) fn build_updater(
+    db: &Db,
+    runtime: &RuntimeConfig,
+    weak_state: Weak<AppInner>,
+) -> app_updater::Updater {
+    let db = db.clone();
     let audit_db = db.clone();
     let on_event = Arc::new(move |event: &UpdateEvent| {
-        let level = if event.status == "success" { "info" } else { "warn" };
+        let level = if event.status == "success" {
+            "info"
+        } else {
+            "warn"
+        };
         let record = AuditEvent::new("system", &event.action, &event.actor)
             .level(level)
             .status(&event.status)
@@ -104,9 +125,6 @@ pub fn build_updater(state: &AppState) -> Updater {
         }
     });
 
-    // Keep a weak handle so the updater stored inside `AppInner` does not
-    // create a reference cycle with the shutdown hook.
-    let weak_state: Weak<AppInner> = Arc::downgrade(&state.inner);
     let on_before_restart = Arc::new(move || {
         let weak = Weak::clone(&weak_state);
         let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
@@ -121,20 +139,27 @@ pub fn build_updater(state: &AppState) -> Updater {
     let config = UpdaterConfig::new(APP_NAME, current_version(), repo_slug())
         .binary_name(APP_NAME)
         .current_commit(current_commit().map(str::to_string))
-        .target(platform_target())
-        .preview_channel(PreviewChannel {
-            tag: PREVIEW_TAG.into(),
-            manifest_asset: PREVIEW_MANIFEST_ASSET.into(),
-            name: "预览版（main 最新构建）".into(),
-        })
+        .target(app_updater::platform_target())
+        .preview_channel(PreviewChannel::new(
+            app_updater::PREVIEW_TAG,
+            app_updater::PREVIEW_MANIFEST_ASSET,
+            PREVIEW_CHANNEL_NAME,
+        ))
+        // Existing installations store their preferences under these keys;
+        // pass them explicitly instead of relying on the crate defaults.
+        .keys(StorageKeys::new(
+            SETTING_AUTO_CHECK,
+            SETTING_PREVIEW,
+            SETTING_STATE,
+        ))
         .check_interval(std::time::Duration::from_secs(CHECK_INTERVAL_SECS as u64))
-        .fallback_dir(state.runtime().data_dir.join("updates"))
+        .fallback_dir(runtime.data_dir.join("updates"))
         .github_token(github_token())
         .force_web_only(env_flag(UPDATE_FORCE_WEB_ENV))
         .on_event(on_event)
         .on_before_restart(on_before_restart);
 
-    Updater::new(config, Arc::new(DbStore { db }))
+    app_updater::Updater::new(config, Arc::new(DbStore { db }))
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +224,9 @@ pub fn set_preview(
     actor: &str,
     source_ip: Option<&str>,
 ) -> Result<(), UpdateError> {
-    state.updater().set_preview_channel(enabled, actor, source_ip)
+    state
+        .updater()
+        .set_preview_channel(enabled, actor, source_ip)
 }
 
 /// Clear the "restart required" flag once the newly installed binary runs.

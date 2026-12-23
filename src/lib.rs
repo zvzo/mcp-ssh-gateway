@@ -8,9 +8,10 @@
 //! 1. **Domain & persistence**: `models`, `crypto`, `audit`, `db`, `policy`,
 //!    `sqlguard`. Pure data types, validation, rule evaluation and storage;
 //!    no HTTP or presentation dependencies.
-//! 2. **Runtime services**: `ssh`, `dbconn`, `gateway`, `update`. Connection
-//!    pools, approval workflow, shared `AppState`, and self-update adapter.
-//!    They do not know about the embedded web UI or HTTP routes.
+//! 2. **Runtime services**: `ssh`, `dbconn`, `gateway`. Connection pools,
+//!    approval workflow, shared `AppState`, and the self-update adapter
+//!    (`gateway::updater`). They do not know about the embedded web UI or
+//!    HTTP routes.
 //! 3. **Interfaces**: `http` (shared middleware/extractors), `api` (REST
 //!    contract consumed by the web UI or any native client), `mcp` (MCP
 //!    protocol, tools and transports), `ui` (embedded static assets), `lan`
@@ -40,7 +41,6 @@ pub mod sqlguard;
 pub mod dbconn;
 pub mod gateway;
 pub mod ssh;
-pub mod update;
 
 // Interfaces & entry points
 pub mod api;

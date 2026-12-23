@@ -21,6 +21,7 @@ pub struct InstallResult {
 }
 
 /// Information supplied to an [`Installer`] when applying an update.
+#[non_exhaustive]
 pub struct InstallContext {
     pub app_name: String,
     pub binary_name: String,
@@ -29,6 +30,7 @@ pub struct InstallContext {
 }
 
 /// The downloaded and verified release payload handed to an [`Installer`].
+#[non_exhaustive]
 pub struct InstallRequest<'a> {
     pub version: &'a str,
     pub asset_name: &'a str,
@@ -135,17 +137,14 @@ pub fn extract_binary(
             .entries()
             .map_err(|e| UpdateError::Upstream(format!("解析 tar.gz 发布包失败：{e}")))?;
         for entry in entries {
-            let mut entry = entry
-                .map_err(|e| UpdateError::Upstream(format!("读取 tar 条目失败：{e}")))?;
+            let mut entry =
+                entry.map_err(|e| UpdateError::Upstream(format!("读取 tar 条目失败：{e}")))?;
             let is_file = entry.header().entry_type().is_file();
             let path = entry
                 .path()
                 .map_err(|e| UpdateError::Upstream(format!("读取 tar 条目路径失败：{e}")))?
                 .into_owned();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_file && name == want {
                 let mut buf = Vec::new();
                 entry
@@ -298,7 +297,10 @@ mod tests {
     #[test]
     fn checksum_parsing() {
         let h = "a".repeat(64);
-        assert_eq!(parse_checksum(&format!("{h}  file.tar.gz\n")), Some(h.clone()));
+        assert_eq!(
+            parse_checksum(&format!("{h}  file.tar.gz\n")),
+            Some(h.clone())
+        );
         assert_eq!(parse_checksum(&format!("{}\n", h.to_uppercase())), Some(h));
         assert_eq!(parse_checksum("deadbeef"), None);
         assert_eq!(parse_checksum(""), None);
@@ -349,8 +351,13 @@ mod tests {
             zw.finish().unwrap();
         }
         let archive = buf.into_inner();
-        let out = extract_binary("ssh-mcp-gateway.zip", &archive, "ssh-mcp-gateway", 1024 * 1024)
-            .unwrap();
+        let out = extract_binary(
+            "ssh-mcp-gateway.zip",
+            &archive,
+            "ssh-mcp-gateway",
+            1024 * 1024,
+        )
+        .unwrap();
         assert_eq!(out, b"zip-binary");
     }
 }

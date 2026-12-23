@@ -297,6 +297,7 @@ impl SshManager {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn audit(
         &self,
         host: &HostRow,
@@ -311,7 +312,12 @@ impl SshManager {
             .level(level)
             .status(status)
             .source_ip(source_ip.map(str::to_string))
-            .host(&host.id, &host.name, &host.environment_id, &host.environment_name)
+            .host(
+                &host.id,
+                &host.name,
+                &host.environment_id,
+                &host.environment_name,
+            )
             .detail(detail);
         if let Err(e) = self.db.insert_audit(&ev) {
             tracing::error!("failed to write SSH audit event: {e}");
@@ -528,7 +534,10 @@ impl SshManager {
     ) -> Result<HostRow, SshError> {
         let host = self.load_host(host_id)?;
         if !host.enabled {
-            return Err(SshError::new(SshErrorKind::Disabled, "主机已停用，无法建立连接"));
+            return Err(SshError::new(
+                SshErrorKind::Disabled,
+                "主机已停用，无法建立连接",
+            ));
         }
         let conn = self.entry(&host.id, host.max_sessions);
         conn.manual_disconnect.store(false, Ordering::SeqCst);
@@ -541,7 +550,10 @@ impl SshManager {
             }
         });
         conn.notify.notify_one();
-        match self.ensure_connected(&host.id, "manual", actor, source_ip).await {
+        match self
+            .ensure_connected(&host.id, "manual", actor, source_ip)
+            .await
+        {
             Ok((_, row)) => {
                 conn.notify.notify_one();
                 Ok(row)
@@ -579,7 +591,11 @@ impl SshManager {
             .invalidate_handle(&conn, None, "已手动断开连接", actor, source_ip)
             .await;
         conn.update(|r| {
-            r.state = if host.enabled { "disconnected" } else { "disabled" };
+            r.state = if host.enabled {
+                "disconnected"
+            } else {
+                "disabled"
+            };
             r.keepalive_failures = 0;
             r.last_error = None;
         });
@@ -595,7 +611,10 @@ impl SshManager {
     ) -> Result<HostRow, SshError> {
         let host = self.load_host(host_id)?;
         if !host.enabled {
-            return Err(SshError::new(SshErrorKind::Disabled, "主机已停用，无法重连"));
+            return Err(SshError::new(
+                SshErrorKind::Disabled,
+                "主机已停用，无法重连",
+            ));
         }
         let conn = self.entry(&host.id, host.max_sessions);
         // Bump generation so any in-flight connect with old settings is discarded.
@@ -612,7 +631,10 @@ impl SshManager {
             r.reconnect_attempts = 0;
         });
         conn.ever_connected.store(false, Ordering::SeqCst);
-        match self.ensure_connected(&host.id, "reconnect", actor, source_ip).await {
+        match self
+            .ensure_connected(&host.id, "reconnect", actor, source_ip)
+            .await
+        {
             Ok((_, row)) => {
                 conn.notify.notify_one();
                 Ok(row)
@@ -645,9 +667,9 @@ impl SshManager {
         }
         let started = Instant::now();
         let conn = self.entry(&host.id, host.max_sessions);
-        let handle = conn.live_handle().ok_or_else(|| {
-            SshError::connection("主机当前未连接，无法在现有连接上执行测试命令")
-        })?;
+        let handle = conn
+            .live_handle()
+            .ok_or_else(|| SshError::connection("主机当前未连接，无法在现有连接上执行测试命令"))?;
 
         let sem = conn.semaphore();
         let permit = match timeout(Duration::from_secs(5), sem.acquire_owned()).await {
@@ -847,12 +869,7 @@ impl SshManager {
                         backoff = Duration::from_secs(1);
                         continue;
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind,
-                            SshErrorKind::Disabled | SshErrorKind::NotFound
-                        ) =>
-                    {
+                    Err(e) if matches!(e.kind, SshErrorKind::Disabled | SshErrorKind::NotFound) => {
                         // Host was disabled/deleted underneath us: go idle until a
                         // future config update wakes us (deletion also aborts us).
                         conn.desired.store(false, Ordering::SeqCst);
@@ -940,7 +957,8 @@ impl SshManager {
                 continue;
             }
 
-            let ping_timeout = Duration::from_secs((host.keepalive_interval_secs as u64).clamp(3, 15));
+            let ping_timeout =
+                Duration::from_secs((host.keepalive_interval_secs as u64).clamp(3, 15));
             let res = timeout(ping_timeout, current.send_ping()).await;
             let ok = matches!(&res, Ok(Ok(()))) && !current.is_closed();
             if ok {
@@ -1170,7 +1188,11 @@ impl SshManager {
                     if conn.manual_disconnect.load(Ordering::SeqCst) {
                         {
                             let mut guard = conn.handle.write();
-                            if guard.as_ref().map(|h| Arc::ptr_eq(h, &handle)).unwrap_or(false) {
+                            if guard
+                                .as_ref()
+                                .map(|h| Arc::ptr_eq(h, &handle))
+                                .unwrap_or(false)
+                            {
                                 guard.take();
                             }
                         }
@@ -1234,7 +1256,11 @@ impl SshManager {
                         r.state = state;
                         r.connected_at = None;
                         r.keepalive_failures = 0;
-                        r.last_error = if manual { None } else { Some(e.message.clone()) };
+                        r.last_error = if manual {
+                            None
+                        } else {
+                            Some(e.message.clone())
+                        };
                         if manual {
                             r.reconnect_attempts = 0;
                         }
@@ -1310,10 +1336,7 @@ impl SshManager {
                 })?;
                 let passphrase = match &host.passphrase_enc {
                     Some(enc) => Some(self.crypto.decrypt(enc).map_err(|_| {
-                        SshError::new(
-                            SshErrorKind::Config,
-                            "无法解密私钥口令，请重新填写私钥口令",
-                        )
+                        SshError::new(SshErrorKind::Config, "无法解密私钥口令，请重新填写私钥口令")
                     })?),
                     None => None,
                 };
@@ -1363,12 +1386,8 @@ impl SshManager {
                         .await
                         .map_err(|e| SshError::connection(format!("密码认证通信失败：{e}")))?;
                     if !res.success() {
-                        let _ = handle
-                            .disconnect(Disconnect::ByApplication, "", "en")
-                            .await;
-                        return Err(SshError::connection(
-                            "密码认证被拒绝，请检查用户名和密码",
-                        ));
+                        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+                        return Err(SshError::connection("密码认证被拒绝，请检查用户名和密码"));
                     }
                 }
                 PreparedAuth::PrivateKey { key, passphrase } => {
@@ -1392,9 +1411,7 @@ impl SshManager {
                         .await
                         .map_err(|e| SshError::connection(format!("公钥认证通信失败：{e}")))?;
                     if !res.success() {
-                        let _ = handle
-                            .disconnect(Disconnect::ByApplication, "", "en")
-                            .await;
+                        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
                         return Err(SshError::connection(
                             "公钥认证被拒绝，请检查用户名、私钥及目标账号的 authorized_keys",
                         ));
@@ -1456,7 +1473,11 @@ impl SshManager {
         conn.update(|r| {
             r.keepalive_failures = 0;
             r.connected_at = None;
-            r.state = if reconnecting { "reconnecting" } else { "disconnected" };
+            r.state = if reconnecting {
+                "reconnecting"
+            } else {
+                "disconnected"
+            };
             r.last_error = Some(reason.to_string());
         });
         if let Ok(Some(host)) = self.db.get_host_row(&conn.host_id) {
@@ -1648,7 +1669,7 @@ async fn run_channel(
         };
         match msg {
             ChannelMsg::Data { ref data } => stdout.push(data),
-            ChannelMsg::ExtendedData { ref data, ext } if ext == 1 => stderr.push(data),
+            ChannelMsg::ExtendedData { ref data, ext: 1 } => stderr.push(data),
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = Some(exit_status as i64);
             }
@@ -1761,12 +1782,20 @@ mod tests {
         let err = manager.test_host(&host, "admin", None).await.unwrap_err();
         assert_eq!(err.kind, SshErrorKind::Connection);
         assert!(err.message.contains("未连接"));
-        assert!(manager.connections.read().get(&host.id).map(|c| c.live_handle().is_none()).unwrap_or(true));
+        assert!(manager
+            .connections
+            .read()
+            .get(&host.id)
+            .map(|c| c.live_handle().is_none())
+            .unwrap_or(true));
 
         // Disabled host: rejected up front.
         let mut disabled = sample_host();
         disabled.enabled = false;
-        let err = manager.test_host(&disabled, "admin", None).await.unwrap_err();
+        let err = manager
+            .test_host(&disabled, "admin", None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, SshErrorKind::Disabled);
     }
 
@@ -1784,7 +1813,10 @@ mod tests {
         let manager = SshManager::new(db.clone(), crypto);
         let conn = manager.entry(&host.id, host.max_sessions);
 
-        manager.disconnect_host(&host.id, "admin", None).await.unwrap();
+        manager
+            .disconnect_host(&host.id, "admin", None)
+            .await
+            .unwrap();
         assert!(conn.manual_disconnect.load(Ordering::SeqCst));
         assert_eq!(manager.runtime(&host).state, "disconnected");
 
@@ -1802,7 +1834,10 @@ mod tests {
             timeout_secs: 5,
             max_output_bytes: 1024,
         };
-        let err = manager.execute(&edited, &req, "mcp", None).await.unwrap_err();
+        let err = manager
+            .execute(&edited, &req, "mcp", None)
+            .await
+            .unwrap_err();
         assert!(err.message.contains("手动断开"));
         assert!(conn.live_handle().is_none());
         manager.shutdown().await;

@@ -46,14 +46,11 @@ impl FileStore {
     }
 
     fn write_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建更新状态目录失败：{e}"))?;
-            }
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建更新状态目录失败：{e}"))?;
         }
-        let raw = serde_json::to_string_pretty(map)
-            .map_err(|e| format!("序列化更新状态失败：{e}"))?;
+        let raw =
+            serde_json::to_string_pretty(map).map_err(|e| format!("序列化更新状态失败：{e}"))?;
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, raw).map_err(|e| format!("写入更新状态文件失败：{e}"))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("替换更新状态文件失败：{e}"))
@@ -106,13 +103,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileStore::new(dir.path().join("nested/update.json"));
         assert_eq!(store.get("missing").unwrap(), None);
-        store.set("update_state", r#"{"restart_required":true}"#).unwrap();
+        store
+            .set("app_updater_state", r#"{"restart_required":true}"#)
+            .unwrap();
         assert_eq!(
-            store.get("update_state").unwrap().as_deref(),
+            store.get("app_updater_state").unwrap().as_deref(),
             Some(r#"{"restart_required":true}"#)
         );
-        store.set("update_auto_check", "false").unwrap();
-        assert_eq!(store.get("update_auto_check").unwrap().as_deref(), Some("false"));
+        store.set("app_updater_auto_check", "false").unwrap();
+        assert_eq!(
+            store.get("app_updater_auto_check").unwrap().as_deref(),
+            Some("false")
+        );
     }
 
     #[test]

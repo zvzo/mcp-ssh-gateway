@@ -1,10 +1,13 @@
 //! MCP tool-call audit helpers: argument sanitization, summaries and records.
 
-use super::*;
+use crate::audit::truncate_chars;
+use crate::audit::AuditEvent;
+use crate::gateway::AppState;
+use serde_json::json;
+use serde_json::Value;
 
 use super::protocol::RpcError;
 use super::tools::{find_datasource_row, tool_group, ToolGroup};
-
 
 pub(crate) fn sanitize_arguments(args: &Value) -> Value {
     let mut out = args.clone();
@@ -144,7 +147,11 @@ pub(crate) fn audit_tool_call(
                     ("pending", "warn", "approval_required")
                 }
                 _ if is_err => {
-                    detail["outcome"] = json!(if inner.is_empty() { "tool_error" } else { inner });
+                    detail["outcome"] = json!(if inner.is_empty() {
+                        "tool_error"
+                    } else {
+                        inner
+                    });
                     detail["error"] = res
                         .pointer("/structuredContent/error")
                         .cloned()
@@ -194,7 +201,12 @@ pub(crate) fn audit_tool_call(
     if let Some(host_arg) = host_arg {
         match state.db().find_host(host_arg, env_arg) {
             Ok(row) => {
-                ev = ev.host(&row.id, &row.name, &row.environment_id, &row.environment_name);
+                ev = ev.host(
+                    &row.id,
+                    &row.name,
+                    &row.environment_id,
+                    &row.environment_name,
+                );
             }
             Err(_) => {
                 ev.host_name = Some(host_arg.to_string());
@@ -224,7 +236,12 @@ pub(crate) fn audit_tool_call(
         {
             match find_datasource_row(state, ds_arg, env_arg) {
                 Ok(row) => {
-                    ev = ev.datasource(&row.id, &row.name, &row.environment_id, &row.environment_name);
+                    ev = ev.datasource(
+                        &row.id,
+                        &row.name,
+                        &row.environment_id,
+                        &row.environment_name,
+                    );
                 }
                 Err(_) => {
                     ev.datasource_name = Some(ds_arg.to_string());

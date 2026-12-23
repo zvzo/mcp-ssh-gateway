@@ -1,6 +1,11 @@
 //! Database datasource persistence.
 
-use super::*;
+use crate::models::DataSourceRow;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use rusqlite::Row;
+
+use super::Db;
 
 impl Db {
     // ------------------------------------------------------------------

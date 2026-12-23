@@ -1,6 +1,22 @@
 //! Approval list, detail and decision endpoints.
 
-use super::*;
+use crate::gateway::approve_approval;
+use crate::gateway::list_approvals;
+use crate::gateway::refresh_approval;
+use crate::gateway::reject_approval;
+use crate::gateway::AppState;
+use crate::gateway::ApprovalActionError;
+use crate::models::ApprovalView;
+use axum::extract::Path;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Approvals

@@ -1,6 +1,11 @@
 //! MCP access token persistence.
 
-use super::*;
+use crate::models::McpTokenRow;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use rusqlite::Row;
+
+use super::Db;
 
 impl Db {
     // ------------------------------------------------------------------
@@ -51,7 +56,10 @@ FROM mcp_tokens
             .optional()
     }
 
-    pub fn find_mcp_token_by_hash(&self, token_hash: &str) -> rusqlite::Result<Option<McpTokenRow>> {
+    pub fn find_mcp_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> rusqlite::Result<Option<McpTokenRow>> {
         let sql = format!("{} WHERE token_hash = ?1", Self::MCP_TOKEN_SELECT);
         self.conn
             .lock()

@@ -1,6 +1,31 @@
 //! Human approval workflow: request -> decision -> execute or auto-reject.
 
-use super::*;
+// `ApprovalActionError` carries `ApprovalView` so callers can render the
+// rejected/expired approval without an extra query; boxing it would change the
+// public error shape used by the REST layer.
+#![allow(clippy::result_large_err)]
+
+use super::execute_and_audit;
+use crate::audit::truncate_chars;
+use crate::audit::AuditEvent;
+use crate::db::format_iso;
+use crate::db::new_id;
+use crate::db::now_iso;
+use crate::db::HostRow;
+use crate::models::ApprovalPage;
+use crate::models::ApprovalRow;
+use crate::models::ApprovalStatus;
+use crate::models::ApprovalView;
+use crate::models::DataSourceRow;
+use crate::models::ExecRequest;
+use crate::models::RuleMatch;
+use crate::ssh::SshError;
+use crate::ssh::SshErrorKind;
+use chrono::Utc;
+use serde_json::json;
+use serde_json::Value;
+
+use super::AppState;
 
 // ---------------------------------------------------------------------------
 // Approval workflow
@@ -18,10 +43,9 @@ impl ApprovalActionError {
     pub fn message(&self) -> String {
         match self {
             ApprovalActionError::NotFound => "审批单不存在".into(),
-            ApprovalActionError::Expired(v) => format!(
-                "审批单已超时（{}），系统已自动拒绝，无法再执行",
-                v.id
-            ),
+            ApprovalActionError::Expired(v) => {
+                format!("审批单已超时（{}），系统已自动拒绝，无法再执行", v.id)
+            }
             ApprovalActionError::Conflict(v) => format!(
                 "审批单当前状态为 {}，无法执行该操作",
                 status_label(v.status)
@@ -42,11 +66,11 @@ pub fn status_label(status: ApprovalStatus) -> &'static str {
     }
 }
 
-fn approval_audit_base<'a>(
+fn approval_audit_base(
     action: &str,
     actor: &str,
     view: &ApprovalView,
-    source_ip: Option<&'a str>,
+    source_ip: Option<&str>,
 ) -> AuditEvent {
     let mut ev = AuditEvent::new("approval", action, actor)
         .source_ip(source_ip.map(str::to_string))
@@ -518,7 +542,9 @@ pub async fn approve_approval(
             let _ = db.insert_audit(&ev);
         }
         Err(e) => {
-            if let Err(err) = db.finalize_approval(id, ApprovalStatus::Failed, None, Some(&e.message)) {
+            if let Err(err) =
+                db.finalize_approval(id, ApprovalStatus::Failed, None, Some(&e.message))
+            {
                 tracing::error!("failed to finalize failed approval {id}: {err}");
             }
             let mut detail = approval_audit_detail(id, &row.requester);

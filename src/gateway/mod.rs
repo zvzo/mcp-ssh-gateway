@@ -6,34 +6,18 @@
 //! needed outside this module are re-exported below. This layer has no HTTP
 //! framework, UI or route dependencies.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-
-use chrono::{DateTime, Utc};
-use parking_lot::{Mutex, RwLock};
-use serde_json::{json, Value};
-use tokio::task::JoinHandle;
-
-use crate::audit::{preview, truncate_chars, AuditEvent};
+use crate::crypto::Crypto;
+use crate::db::Db;
 use crate::dbconn::DbSourceManager;
-use crate::crypto::{
-    constant_time_eq, generate_token, hash_password, restrict_dir_permissions,
-    restrict_file_permissions, token_hash, token_hint, verify_password, Crypto,
-};
-use crate::db::{
-    format_iso, new_id, now_iso, Db, HostRow, DEFAULT_APPROVAL_TIMEOUT_SECS,
-    DEFAULT_AUDIT_RETENTION_DAYS, SETTING_ADMIN_PASSWORD_HASH, SETTING_APPROVAL_TIMEOUT_SECS,
-    SETTING_AUDIT_RETENTION_DAYS, SETTING_MCP_TOKEN_ENC,
-};
-use crate::models::{
-    token_expiry_from_days, validate_token_name, validate_token_note, ApprovalPage, ApprovalRow,
-    ApprovalStatus, ApprovalView, DataSourceRow, ExecOutcome, ExecRequest, McpTokenRow,
-    McpTokenView, RuleMatch,
-    DEFAULT_TOKEN_NAME, MAX_MCP_TOKENS,
-};
-use crate::ssh::{SshError, SshErrorKind, SshManager};
+use crate::ssh::SshManager;
+use chrono::DateTime;
+use chrono::Utc;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub const CREDENTIALS_FILE: &str = "credentials.txt";
 pub const SESSION_TTL_SECONDS: i64 = 12 * 3600;
@@ -102,8 +86,8 @@ pub struct AppInner {
     /// the primary `--bind` address is loopback-only.
     pub lan_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     pub lan_status: Mutex<LanListenerStatus>,
-    /// Self-update engine, wired once the full `AppState` exists.
-    pub updater: OnceLock<crate::update::Updater>,
+    /// Self-update engine (see [`updater`] for the gateway adapter).
+    pub updater: app_updater::Updater,
 }
 
 /// Runtime state of the LAN MCP listener (secondary listener or main bind).
@@ -137,11 +121,8 @@ impl AppState {
     }
 
     /// Self-update engine shared by the API handlers, UI and background worker.
-    pub fn updater(&self) -> &crate::update::Updater {
-        self.inner
-            .updater
-            .get()
-            .expect("updater must be initialized before use")
+    pub fn updater(&self) -> &app_updater::Updater {
+        &self.inner.updater
     }
 
     pub fn lan_listener_status(&self) -> LanListenerStatus {
@@ -181,6 +162,8 @@ mod execution;
 mod session;
 mod tokens;
 mod views;
+// Public so the binary (CLI restart-delay handling) can read its constants.
+pub mod updater;
 
 pub use approval::{
     approve_approval, create_approval, create_db_approval, expire_due_approvals_once,

@@ -1,12 +1,27 @@
 //! Dangerous-command rule management and testing endpoints.
 
-use super::*;
+use crate::gateway::AppState;
+use crate::models::CustomRuleInput;
+use crate::policy;
+use crate::sqlguard;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{audit_event, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------------------
 
-pub(super) async fn list_rules(State(state): State<AppState>, _auth: AdminAuth) -> ApiResult<Json<Value>> {
+pub(super) async fn list_rules(
+    State(state): State<AppState>,
+    _auth: AdminAuth,
+) -> ApiResult<Json<Value>> {
     let catalog = policy::list_catalog(state.db()).map_err(ApiError::internal)?;
     let sql = sqlguard::list_rules(state.db());
     let sql_enabled = sql.iter().filter(|r| r.enabled).count();
@@ -54,8 +69,8 @@ pub(super) async fn toggle_sql_rule(
     Path(id): Path<String>,
     Json(input): Json<ToggleBuiltinInput>,
 ) -> ApiResult<Json<Value>> {
-    let rule = sqlguard::set_rule_enabled(state.db(), &id, input.enabled)
-        .map_err(ApiError::not_found)?;
+    let rule =
+        sqlguard::set_rule_enabled(state.db(), &id, input.enabled).map_err(ApiError::not_found)?;
     audit_event(
         &state,
         "config",
@@ -110,7 +125,8 @@ pub(super) async fn update_custom_rule(
     {
         return Err(ApiError::not_found("自定义规则不存在"));
     }
-    let rule = policy::validate_custom_rule(&input, Some(id.clone())).map_err(ApiError::bad_request)?;
+    let rule =
+        policy::validate_custom_rule(&input, Some(id.clone())).map_err(ApiError::bad_request)?;
     let changed = state
         .db()
         .update_custom_rule(&rule)

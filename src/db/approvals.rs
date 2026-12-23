@@ -1,6 +1,14 @@
 //! Approval workflow persistence.
 
-use super::*;
+use crate::models::ApprovalPage;
+use crate::models::ApprovalRow;
+use crate::models::ApprovalStatus;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use rusqlite::Row;
+use serde_json::Value;
+
+use super::Db;
 
 impl Db {
     // ------------------------------------------------------------------
@@ -117,7 +125,10 @@ FROM approvals
             } else {
                 "ORDER BY created_at DESC"
             };
-            let sql = format!("{} WHERE status = ?1 {order} LIMIT ?2 OFFSET ?3", Self::APPROVAL_SELECT);
+            let sql = format!(
+                "{} WHERE status = ?1 {order} LIMIT ?2 OFFSET ?3",
+                Self::APPROVAL_SELECT
+            );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map(params![status, limit, offset], Self::map_approval_row)?

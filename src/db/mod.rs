@@ -1,21 +1,21 @@
 //! SQLite persistence: environments, hosts, settings, audit logs, rules and approvals.
 
-use std::path::{Path, PathBuf};
+use crate::crypto::restrict_file_permissions;
+use crate::crypto::CryptoError;
+use crate::models::AuthType;
+use crate::models::HostKeyPolicy;
+use crate::models::HostRuntime;
+use crate::models::HostView;
+use chrono::DateTime;
+use chrono::SecondsFormat;
+use chrono::Utc;
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use rusqlite::Row;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-use chrono::{DateTime, SecondsFormat, Utc};
-use parking_lot::Mutex;
-use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
-use serde_json::Value;
-
-use crate::audit::{truncate_chars, AuditEvent, AuditFilter, AuditLog, AuditPage, MAX_AUDIT_COMMAND_CHARS};
-use crate::crypto::{restrict_file_permissions, CryptoError};
-use crate::models::{
-    ApprovalPage, ApprovalRow, ApprovalStatus, AuthType, DataSourceRow, Environment,
-    HostKeyPolicy, HostRuntime, HostView, McpTokenRow, RuleAction, RuleSeverity, RuleView,
-};
 
 pub const SETTING_ADMIN_PASSWORD_HASH: &str = "admin_password_hash";
 pub const SETTING_MCP_TOKEN_ENC: &str = "mcp_token_enc";
@@ -382,7 +382,12 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         Ok(())
     }
 
-    fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> rusqlite::Result<()> {
+    fn ensure_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        ddl: &str,
+    ) -> rusqlite::Result<()> {
         let exists = {
             let sql = format!("PRAGMA table_info({table})");
             let mut stmt = conn.prepare(&sql)?;
@@ -408,7 +413,6 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
 pub fn crypto_err_to_string(e: CryptoError) -> String {
     e.to_string()
 }
-
 
 mod approvals;
 mod audit;

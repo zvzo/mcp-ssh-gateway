@@ -7,44 +7,27 @@
 //! modules, so swapping the client (web UI -> native app) requires no core
 //! changes.
 
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, SET_COOKIE};
+use crate::audit::AuditEvent;
+use crate::gateway::AppState;
+use crate::gateway::TokenMode;
+use crate::gateway::SESSION_TTL_SECONDS;
+use axum::extract::ConnectInfo;
+use axum::extract::FromRequestParts;
+use axum::http::header::CACHE_CONTROL;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
+use axum::routing::post;
+use axum::routing::put;
 use axum::Json;
-use chrono::{Local, Utc};
-use serde::Deserialize;
-use serde_json::{json, Value};
-
-use crate::audit::{csv_escape, AuditEvent, AuditFilter, AuditLog};
-use crate::db::{
-    format_iso, new_id, now_iso, HostRow, SETTING_APPROVAL_TIMEOUT_SECS,
-    SETTING_AUDIT_RETENTION_DAYS, SETTING_LAN_ACCESS_ENABLED, SETTING_LAN_BLACKLIST,
-    SETTING_LAN_IP_MODE, SETTING_LAN_WHITELIST,
-};
-use crate::dbconn::{DbError, DbErrorKind};
-use crate::gateway::{
-    approve_approval, create_approval, datasource_view, execute_and_audit,
-    expire_due_approvals_once, host_view, list_approvals, list_datasource_views, list_host_views,
-    prune_audit_once, refresh_approval, reject_approval, AppState, ApprovalActionError, TokenError,
-    TokenMode, TokenUpdate, SESSION_TTL_SECONDS,
-};
-use crate::models::{
-    validate_environment_description, validate_environment_name, ApprovalView, CustomRuleInput,
-    DataSourceInput, DataSourceRow, Environment, ExecRequest, HostInput, HostKeyPolicy, HostView,
-    ValidatedDataSourceInput, MAX_DATA_SOURCES, MAX_MCP_TOKENS, MAX_OUTPUT_BYTES_LIMIT,
-    MIN_OUTPUT_BYTES_LIMIT,
-};
-use crate::http::ClientIp;
-use crate::netaccess::{self, LanIpMode};
-use crate::policy;
-use crate::sqlguard;
-use crate::ssh::SshErrorKind;
-use axum::routing::{get, post, put};
 use axum::Router;
+use serde_json::json;
+use serde_json::Value;
+use std::net::SocketAddr;
 
 pub const SESSION_COOKIE: &str = "smg_session";
 
@@ -168,10 +151,17 @@ fn session_cookie(state: &AppState, session_id: &str) -> String {
 fn clear_cookie(state: &AppState) -> String {
     format!(
         "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-        if state.runtime().cookie_secure { "; Secure" } else { "" }
+        if state.runtime().cookie_secure {
+            "; Secure"
+        } else {
+            ""
+        }
     )
 }
 
+// Audit records carry category/action/level/status/actor/source/detail; a
+// struct would only add noise at every call site.
+#[allow(clippy::too_many_arguments)]
 fn audit_event(
     state: &AppState,
     category: &str,
@@ -208,9 +198,9 @@ mod hosts;
 mod lan_access;
 mod overview;
 mod rules;
+mod self_update;
 mod settings;
 mod tokens;
-mod self_update;
 
 #[cfg(test)]
 mod tests;
@@ -236,10 +226,15 @@ pub fn router() -> Router<AppState> {
             put(environments::update_environment).delete(environments::delete_environment),
         )
         // Hosts
-        .route("/api/hosts", get(hosts::list_hosts).post(hosts::create_host))
+        .route(
+            "/api/hosts",
+            get(hosts::list_hosts).post(hosts::create_host),
+        )
         .route(
             "/api/hosts/{id}",
-            get(hosts::get_host).put(hosts::update_host).delete(hosts::delete_host),
+            get(hosts::get_host)
+                .put(hosts::update_host)
+                .delete(hosts::delete_host),
         )
         .route("/api/hosts/{id}/connect", post(hosts::connect_host))
         .route("/api/hosts/{id}/disconnect", post(hosts::disconnect_host))
@@ -257,11 +252,26 @@ pub fn router() -> Router<AppState> {
                 .put(datasources::update_datasource)
                 .delete(datasources::delete_datasource),
         )
-        .route("/api/datasources/test-connection", post(datasources::test_datasource_draft))
-        .route("/api/datasources/{id}/test", post(datasources::test_datasource))
-        .route("/api/datasources/{id}/connect", post(datasources::connect_datasource))
-        .route("/api/datasources/{id}/disconnect", post(datasources::disconnect_datasource))
-        .route("/api/datasources/{id}/reconnect", post(datasources::reconnect_datasource))
+        .route(
+            "/api/datasources/test-connection",
+            post(datasources::test_datasource_draft),
+        )
+        .route(
+            "/api/datasources/{id}/test",
+            post(datasources::test_datasource),
+        )
+        .route(
+            "/api/datasources/{id}/connect",
+            post(datasources::connect_datasource),
+        )
+        .route(
+            "/api/datasources/{id}/disconnect",
+            post(datasources::disconnect_datasource),
+        )
+        .route(
+            "/api/datasources/{id}/reconnect",
+            post(datasources::reconnect_datasource),
+        )
         // Rules
         .route("/api/rules", get(rules::list_rules))
         .route("/api/rules/builtin/{id}", put(rules::toggle_builtin_rule))
@@ -276,8 +286,14 @@ pub fn router() -> Router<AppState> {
         // Approvals
         .route("/api/approvals", get(approvals::list_approvals_api))
         .route("/api/approvals/{id}", get(approvals::get_approval_api))
-        .route("/api/approvals/{id}/approve", post(approvals::approve_approval_api))
-        .route("/api/approvals/{id}/reject", post(approvals::reject_approval_api))
+        .route(
+            "/api/approvals/{id}/approve",
+            post(approvals::approve_approval_api),
+        )
+        .route(
+            "/api/approvals/{id}/reject",
+            post(approvals::reject_approval_api),
+        )
         // Audit
         .route("/api/audit", get(audit::list_audit))
         .route("/api/audit/export", get(audit::export_audit))
@@ -293,7 +309,10 @@ pub fn router() -> Router<AppState> {
             get(lan_access::get_lan_access).put(lan_access::update_lan_access),
         )
         // MCP access tokens (one named token per AI client)
-        .route("/api/tokens", get(tokens::list_tokens).post(tokens::create_token))
+        .route(
+            "/api/tokens",
+            get(tokens::list_tokens).post(tokens::create_token),
+        )
         .route(
             "/api/tokens/{id}",
             put(tokens::update_token).delete(tokens::delete_token),
@@ -304,8 +323,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/update/check", post(self_update::check_update))
         .route("/api/update/install", post(self_update::install_update))
         .route("/api/update/progress", get(self_update::update_progress))
-        .route("/api/update/defer-restart", post(self_update::defer_restart))
+        .route(
+            "/api/update/defer-restart",
+            post(self_update::defer_restart),
+        )
         .route("/api/update/restart", post(self_update::restart_restart))
-        .route("/api/update/settings", put(self_update::update_update_settings));
+        .route(
+            "/api/update/settings",
+            put(self_update::update_update_settings),
+        );
     router
 }

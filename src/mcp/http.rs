@@ -1,6 +1,27 @@
 //! Stateless Streamable HTTP transport for MCP (`/mcp`, `/mcp/ssh`, `/mcp/db`).
 
-use super::*;
+use crate::audit::AuditEvent;
+use crate::gateway::AppState;
+use crate::gateway::McpAuth;
+use crate::http::ClientIp;
+use crate::netaccess;
+use crate::netaccess::IpDenyReason;
+use crate::netaccess::LanIpMode;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::header::AUTHORIZATION;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::header::WWW_AUTHENTICATE;
+use axum::http::HeaderMap;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use serde_json::json;
+use serde_json::Value;
+use std::net::IpAddr;
+
+use super::McpEndpoint;
 
 use super::protocol::{
     dispatch_request, rpc_error_body, INVALID_REQUEST, PARSE_ERROR, UNAUTHORIZED,
@@ -44,7 +65,6 @@ fn json_response(status: StatusCode, headers: HeaderMap, value: &Value) -> Respo
     );
     (status, headers, body).into_response()
 }
-
 
 fn audit_mcp_unauthorized(state: &AppState, source_ip: Option<&str>, path: &str, reason: &str) {
     let ev = AuditEvent::new("security", "mcp.unauthorized", "anonymous")
@@ -168,7 +188,11 @@ fn unauthorized_response(
     json_response(
         StatusCode::UNAUTHORIZED,
         headers,
-        &rpc_error_body(Value::Null, UNAUTHORIZED, "Unauthorized: invalid or missing MCP bearer token"),
+        &rpc_error_body(
+            Value::Null,
+            UNAUTHORIZED,
+            "Unauthorized: invalid or missing MCP bearer token",
+        ),
     )
 }
 
@@ -186,11 +210,7 @@ fn forbidden_response(
         &rpc_error_body(
             Value::Null,
             -32003,
-            format!(
-                "Forbidden: {}（端点 {}）",
-                reason,
-                endpoint.label()
-            ),
+            format!("Forbidden: {}（端点 {}）", reason, endpoint.label()),
         ),
     )
 }
@@ -239,11 +259,18 @@ async fn mcp_post_endpoint(
     }
 
     let Some(token) = bearer_token(&headers) else {
-        return unauthorized_response(&state, source_ip.as_deref(), endpoint.label(), "missing bearer token");
+        return unauthorized_response(
+            &state,
+            source_ip.as_deref(),
+            endpoint.label(),
+            "missing bearer token",
+        );
     };
     let auth = match state.authenticate_mcp_token(token, source_ip.as_deref()) {
         Ok(auth) => auth,
-        Err(reason) => return unauthorized_response(&state, source_ip.as_deref(), endpoint.label(), reason),
+        Err(reason) => {
+            return unauthorized_response(&state, source_ip.as_deref(), endpoint.label(), reason)
+        }
     };
     if !endpoint_authorized(endpoint, &auth) {
         return forbidden_response(
@@ -262,7 +289,11 @@ async fn mcp_post_endpoint(
             return json_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 HeaderMap::new(),
-                &rpc_error_body(Value::Null, INVALID_REQUEST, "Content-Type must be application/json"),
+                &rpc_error_body(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "Content-Type must be application/json",
+                ),
             );
         }
     }
@@ -294,7 +325,11 @@ async fn mcp_post_endpoint(
         return json_response(
             StatusCode::BAD_REQUEST,
             HeaderMap::new(),
-            &rpc_error_body(Value::Null, INVALID_REQUEST, "Invalid Request: expected a JSON object"),
+            &rpc_error_body(
+                Value::Null,
+                INVALID_REQUEST,
+                "Invalid Request: expected a JSON object",
+            ),
         );
     };
 
@@ -304,14 +339,22 @@ async fn mcp_post_endpoint(
         return json_response(
             StatusCode::OK,
             HeaderMap::new(),
-            &rpc_error_body(id_for_error, INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\""),
+            &rpc_error_body(
+                id_for_error,
+                INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            ),
         );
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return json_response(
             StatusCode::OK,
             HeaderMap::new(),
-            &rpc_error_body(id_for_error, INVALID_REQUEST, "Invalid Request: method must be a string"),
+            &rpc_error_body(
+                id_for_error,
+                INVALID_REQUEST,
+                "Invalid Request: method must be a string",
+            ),
         );
     };
 
@@ -324,15 +367,27 @@ async fn mcp_post_endpoint(
         return json_response(
             StatusCode::OK,
             HeaderMap::new(),
-            &rpc_error_body(Value::Null, INVALID_REQUEST, "Invalid Request: id must be a string, number or null"),
+            &rpc_error_body(
+                Value::Null,
+                INVALID_REQUEST,
+                "Invalid Request: id must be a string, number or null",
+            ),
         );
     }
 
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     // Attribute the call to the token's client (e.g. `mcp:Cursor`) so audit
     // records and approval requests show which AI client performed the action.
-    let response =
-        match dispatch_request(&state, &auth, endpoint, source_ip.as_deref(), method, &params).await {
+    let response = match dispatch_request(
+        &state,
+        &auth,
+        endpoint,
+        source_ip.as_deref(),
+        method,
+        &params,
+    )
+    .await
+    {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(e) => rpc_error_body(id, e.code, e.message),
     };
@@ -349,7 +404,12 @@ fn require_bearer(
         return Err(resp);
     }
     let Some(token) = bearer_token(headers) else {
-        return Err(unauthorized_response(state, source_ip, endpoint.label(), "missing bearer token"));
+        return Err(unauthorized_response(
+            state,
+            source_ip,
+            endpoint.label(),
+            "missing bearer token",
+        ));
     };
     let auth = state
         .authenticate_mcp_token(token, source_ip)

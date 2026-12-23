@@ -1,10 +1,29 @@
 //! SSH and shared gateway tools.
 
-use super::*;
-use super::shared::format_exec_text;
+use crate::audit::truncate_chars;
+use crate::audit::AuditEvent;
+use crate::audit::AuditFilter;
+use crate::db::HostRow;
+use crate::gateway::create_approval;
+use crate::gateway::execute_and_audit;
+use crate::gateway::host_view;
+use crate::gateway::list_host_views;
+use crate::gateway::AppState;
+use crate::models::ExecRequest;
+use crate::models::HostView;
+use crate::models::RuleAction;
+use crate::models::RuleMatch;
+use crate::models::MAX_OUTPUT_BYTES_LIMIT;
+use crate::models::MIN_OUTPUT_BYTES_LIMIT;
+use crate::policy;
+use crate::ssh::SshErrorKind;
+use serde_json::json;
+use serde_json::Value;
+
 use super::super::protocol::{
     optional_string, optional_u64, required_string, tool_err, tool_ok, RpcError, INTERNAL_ERROR,
 };
+use super::shared::format_exec_text;
 
 fn host_brief(host: &HostRow) -> Value {
     json!({
@@ -16,12 +35,13 @@ fn host_brief(host: &HostRow) -> Value {
     })
 }
 
-
 fn lookup_error_text(err: crate::db::HostLookupError) -> String {
     match err {
         crate::db::HostLookupError::NotFound(id) => format!("未找到主机：{id}"),
         crate::db::HostLookupError::Ambiguous(name, candidates) => {
-            format!("主机名 {name} 在多个环境中存在，请通过 environment 参数指定（候选：{candidates}）")
+            format!(
+                "主机名 {name} 在多个环境中存在，请通过 environment 参数指定（候选：{candidates}）"
+            )
         }
     }
 }
@@ -105,11 +125,12 @@ pub(super) fn tool_list_hosts(state: &AppState, args: &Value) -> Result<Value, R
     };
     let mut lines = Vec::new();
     for h in &filtered {
+        let target = format!("{}@{}:{}", h.username, h.host, h.port);
         lines.push(format!(
             "- [{}/{}] {} (id={}) state={}{} last_keepalive={}{}",
             h.environment_name,
             h.name,
-            format!("{}@{}:{}", h.username, h.host, h.port),
+            target,
             h.id,
             h.runtime.state,
             if h.enabled { "" } else { " (disabled)" },
@@ -135,11 +156,12 @@ pub(super) fn tool_host_status(state: &AppState, args: &Value) -> Result<Value, 
     match state.db().find_host(&host_ident, env.as_deref()) {
         Ok(row) => {
             let view = host_view(state, &row);
+            let target = format!("{}@{}:{}", view.username, view.host, view.port);
             let text = format!(
                 "[{}/{}] {} state={} connected_at={} last_keepalive_at={} keepalive_failures={} reconnect_attempts={} active_sessions={}{}",
                 view.environment_name,
                 view.name,
-                format!("{}@{}:{}", view.username, view.host, view.port),
+                target,
                 view.runtime.state,
                 view.runtime.connected_at.as_deref().unwrap_or("-"),
                 view.runtime.last_keepalive_at.as_deref().unwrap_or("-"),
@@ -202,7 +224,10 @@ pub(super) async fn tool_ssh_exec(
         }
     };
     if !host.enabled {
-        let msg = format!("主机 {}/{} 已停用，无法执行命令", host.environment_name, host.name);
+        let msg = format!(
+            "主机 {}/{} 已停用，无法执行命令",
+            host.environment_name, host.name
+        );
         return Ok((
             tool_err(
                 &msg,
@@ -331,7 +356,12 @@ fn handle_dangerous_match(
             .level("warn")
             .status("denied")
             .source_ip(source_ip.map(str::to_string))
-            .host(&host.id, &host.name, &host.environment_id, &host.environment_name)
+            .host(
+                &host.id,
+                &host.name,
+                &host.environment_id,
+                &host.environment_name,
+            )
             .command(command)
             .detail(detail);
         let _ = state.db().insert_audit(&ev);
@@ -422,7 +452,6 @@ fn handle_dangerous_match(
     }
 }
 
-
 pub(super) async fn tool_reconnect_host(
     state: &AppState,
     actor: &str,
@@ -435,23 +464,21 @@ pub(super) async fn tool_reconnect_host(
         Ok(h) => h,
         Err(e) => {
             let msg = lookup_error_text(e);
-            return Ok(tool_err(
-                &msg,
-                json!({"status": "error", "error": msg}),
-            ));
+            return Ok(tool_err(&msg, json!({"status": "error", "error": msg})));
         }
     };
-    match state.manager().reconnect_host(&host.id, actor, source_ip).await {
+    match state
+        .manager()
+        .reconnect_host(&host.id, actor, source_ip)
+        .await
+    {
         Ok(row) => {
             let view = host_view(state, &row);
             let text = format!(
                 "主机 {}/{} 重连成功，当前状态：{}。",
                 view.environment_name, view.name, view.runtime.state
             );
-            Ok(tool_ok(
-                text,
-                json!({"status": "connected", "host": view}),
-            ))
+            Ok(tool_ok(text, json!({"status": "connected", "host": view})))
         }
         Err(e) => {
             let msg = format!(

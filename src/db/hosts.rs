@@ -1,6 +1,11 @@
 //! Environment and SSH host persistence.
 
-use super::*;
+use crate::models::Environment;
+use rusqlite::params;
+use rusqlite::OptionalExtension;
+use rusqlite::Row;
+
+use super::{map_host_row, new_id, now_iso, Db, HostLookupError, HostRow, HOST_SELECT};
 
 impl Db {
     // ------------------------------------------------------------------
@@ -152,9 +157,7 @@ FROM environments e
             let mut matches: Vec<HostRow> = hosts
                 .into_iter()
                 .filter(|h| h.environment_id == env.id)
-                .filter(|h| {
-                    h.id == target_ident || h.name.eq_ignore_ascii_case(&target_ident)
-                })
+                .filter(|h| h.id == target_ident || h.name.eq_ignore_ascii_case(&target_ident))
                 .collect();
             // Prefer exact ID matches if both an ID and a name somehow match.
             if let Some(pos) = matches.iter().position(|h| h.id == target_ident) {
@@ -167,10 +170,7 @@ FROM environments e
                     env.name, target_ident
                 ))),
                 1 => Ok(matches.remove(0)),
-                _ => Err(HostLookupError::Ambiguous(
-                    target_ident,
-                    env.name.clone(),
-                )),
+                _ => Err(HostLookupError::Ambiguous(target_ident, env.name.clone())),
             };
         }
 

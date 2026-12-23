@@ -3,10 +3,14 @@
 //! `ToolSpec`, adding its schema in `schema.rs` and routing it in
 //! `dispatch_tool`.
 
-use super::*;
-
 use super::protocol::RpcError;
-use crate::models::{SCOPE_DB_READ, SCOPE_DB_WRITE, SCOPE_SSH};
+use super::McpEndpoint;
+use crate::gateway::AppState;
+use crate::gateway::McpAuth;
+use crate::models::SCOPE_DB_READ;
+use crate::models::SCOPE_DB_WRITE;
+use crate::models::SCOPE_SSH;
+use serde_json::Value;
 
 mod db;
 mod schema;
@@ -33,19 +37,71 @@ pub(crate) struct ToolSpec {
 }
 
 pub(crate) const TOOL_SPECS: &[ToolSpec] = &[
-    ToolSpec { name: "list_environments", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "list_hosts", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "host_status", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "ssh_exec", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "reconnect_host", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "list_audit_logs", group: ToolGroup::Ssh, scope: Some(SCOPE_SSH) },
-    ToolSpec { name: "list_datasources", group: ToolGroup::Db, scope: Some(SCOPE_DB_READ) },
-    ToolSpec { name: "list_databases", group: ToolGroup::Db, scope: Some(SCOPE_DB_READ) },
-    ToolSpec { name: "list_tables", group: ToolGroup::Db, scope: Some(SCOPE_DB_READ) },
-    ToolSpec { name: "describe_table", group: ToolGroup::Db, scope: Some(SCOPE_DB_READ) },
-    ToolSpec { name: "query_readonly", group: ToolGroup::Db, scope: Some(SCOPE_DB_READ) },
-    ToolSpec { name: "execute_write", group: ToolGroup::Db, scope: Some(SCOPE_DB_WRITE) },
-    ToolSpec { name: "get_approval", group: ToolGroup::Shared, scope: None },
+    ToolSpec {
+        name: "list_environments",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "list_hosts",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "host_status",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "ssh_exec",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "reconnect_host",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "list_audit_logs",
+        group: ToolGroup::Ssh,
+        scope: Some(SCOPE_SSH),
+    },
+    ToolSpec {
+        name: "list_datasources",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_READ),
+    },
+    ToolSpec {
+        name: "list_databases",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_READ),
+    },
+    ToolSpec {
+        name: "list_tables",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_READ),
+    },
+    ToolSpec {
+        name: "describe_table",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_READ),
+    },
+    ToolSpec {
+        name: "query_readonly",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_READ),
+    },
+    ToolSpec {
+        name: "execute_write",
+        group: ToolGroup::Db,
+        scope: Some(SCOPE_DB_WRITE),
+    },
+    ToolSpec {
+        name: "get_approval",
+        group: ToolGroup::Shared,
+        scope: None,
+    },
 ];
 
 pub(crate) fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -57,13 +113,13 @@ pub(crate) fn tool_group(name: &str) -> Option<ToolGroup> {
 }
 
 fn endpoint_allows(endpoint: McpEndpoint, group: ToolGroup) -> bool {
-    match (endpoint, group) {
-        (McpEndpoint::All, _) => true,
-        (_, ToolGroup::Shared) => true,
-        (McpEndpoint::Ssh, ToolGroup::Ssh) => true,
-        (McpEndpoint::Db, ToolGroup::Db) => true,
-        _ => false,
-    }
+    matches!(
+        (endpoint, group),
+        (McpEndpoint::All, _)
+            | (_, ToolGroup::Shared)
+            | (McpEndpoint::Ssh, ToolGroup::Ssh)
+            | (McpEndpoint::Db, ToolGroup::Db)
+    )
 }
 
 /// Check whether a token may use an endpoint at all.
@@ -77,7 +133,11 @@ pub(crate) fn endpoint_authorized(endpoint: McpEndpoint, auth: &McpAuth) -> bool
 
 /// Return a human readable denial reason when the token/endpoint may not call
 /// `name`, otherwise `None`.
-pub(crate) fn tool_access_denied(endpoint: McpEndpoint, auth: &McpAuth, name: &str) -> Option<String> {
+pub(crate) fn tool_access_denied(
+    endpoint: McpEndpoint,
+    auth: &McpAuth,
+    name: &str,
+) -> Option<String> {
     let Some(spec) = tool_spec(name) else {
         return None; // unknown tools are reported by dispatch_tool
     };

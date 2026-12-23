@@ -1,6 +1,38 @@
 //! Gateway bootstrap: storage init, default credentials and background workers.
 
-use super::*;
+use crate::audit::AuditEvent;
+use crate::crypto::generate_token;
+use crate::crypto::hash_password;
+use crate::crypto::restrict_dir_permissions;
+use crate::crypto::restrict_file_permissions;
+use crate::crypto::token_hash;
+use crate::crypto::token_hint;
+use crate::crypto::Crypto;
+use crate::db::format_iso;
+use crate::db::new_id;
+use crate::db::Db;
+use crate::db::DEFAULT_APPROVAL_TIMEOUT_SECS;
+use crate::db::DEFAULT_AUDIT_RETENTION_DAYS;
+use crate::db::SETTING_ADMIN_PASSWORD_HASH;
+use crate::db::SETTING_APPROVAL_TIMEOUT_SECS;
+use crate::db::SETTING_AUDIT_RETENTION_DAYS;
+use crate::db::SETTING_MCP_TOKEN_ENC;
+use crate::dbconn::DbSourceManager;
+use crate::models::McpTokenRow;
+use crate::models::DEFAULT_TOKEN_NAME;
+use crate::ssh::SshManager;
+use chrono::Utc;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{
+    AppInner, AppState, BootstrapReport, InitOptions, LanListenerStatus, TokenMode,
+    CREDENTIALS_FILE,
+};
 
 use super::approval::expire_due_approvals_once;
 use super::session::{validate_admin_password, write_credentials_file};
@@ -98,28 +130,30 @@ impl Gateway {
 
         let manager = SshManager::new(db.clone(), crypto.clone());
         let db_sources = DbSourceManager::new(db.clone(), crypto.clone(), data_dir.clone());
-        let inner = AppInner {
-            db,
-            crypto,
-            manager: Arc::clone(&manager),
-            db_sources: Arc::clone(&db_sources),
-            runtime: opts.runtime,
-            mcp_token_mode: token_mode,
-            mcp_token_override: override_token,
-            sessions: RwLock::new(HashMap::new()),
-            started_at: Utc::now(),
-            login_failures: Mutex::new(HashMap::new()),
-            tasks: Mutex::new(Vec::new()),
-            lan_task: tokio::sync::Mutex::new(None),
-            lan_status: Mutex::new(LanListenerStatus::default()),
-            updater: OnceLock::new(),
-        };
+        // `new_cyclic` gives the updater a `Weak<AppInner>` for its restart
+        // hook before the `Arc` is complete, so `AppInner` stores the updater
+        // directly: no `OnceLock`, no "initialized later" invariant to uphold.
         let state = AppState {
-            inner: Arc::new(inner),
+            inner: Arc::new_cyclic(|weak| {
+                let updater = super::updater::build_updater(&db, &opts.runtime, weak.clone());
+                AppInner {
+                    db,
+                    crypto,
+                    manager: Arc::clone(&manager),
+                    db_sources: Arc::clone(&db_sources),
+                    runtime: opts.runtime,
+                    mcp_token_mode: token_mode,
+                    mcp_token_override: override_token,
+                    sessions: RwLock::new(HashMap::new()),
+                    started_at: Utc::now(),
+                    login_failures: Mutex::new(HashMap::new()),
+                    tasks: Mutex::new(Vec::new()),
+                    lan_task: tokio::sync::Mutex::new(None),
+                    lan_status: Mutex::new(LanListenerStatus::default()),
+                    updater,
+                }
+            }),
         };
-        // The updater needs the shared state for its restart hook, so it is
-        // attached after `AppState` has been assembled.
-        let _ = state.inner.updater.set(crate::update::build_updater(&state));
 
         manager.init().await;
         db_sources.init().await;
@@ -220,8 +254,8 @@ fn spawn_background_workers(state: &AppState) {
     state.spawn_task(retention);
 
     // Update checker: once after startup (first launch) and then at most once per 8h.
-    crate::update::reconcile_startup(state);
-    crate::update::spawn_update_worker(state);
+    super::updater::reconcile_startup(state);
+    super::updater::spawn_update_worker(state);
 }
 
 /// Remove audit records older than `days` (0 disables pruning) and log the prune itself.

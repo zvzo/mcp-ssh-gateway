@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::config::UpdaterConfig;
@@ -12,15 +12,17 @@ use crate::github::{
     fetch_candidate_release, http_client, release_version, select_asset, truncate_chars,
 };
 use crate::install::{
-    extract_binary, parse_checksum, sha256_hex, ExecutableInstaller, InstallContext,
-    InstallRequest, Installer,
+    ExecutableInstaller, InstallContext, InstallRequest, Installer, extract_binary, parse_checksum,
+    sha256_hex,
 };
 use crate::state::{
-    is_newer, InstallJob, LatestInfo, UpdateError, UpdateEvent, UpdateState, UpdateStatus,
+    InstallJob, LatestInfo, UpdateError, UpdateEvent, UpdateState, UpdateStatus, is_newer,
 };
 use crate::store::StateStore;
 
-static BUILTIN_INSTALLER: ExecutableInstaller = ExecutableInstaller;
+fn busy_error() -> UpdateError {
+    UpdateError::BadRequest("已有更新操作正在进行中，请稍后重试".into())
+}
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -125,9 +127,10 @@ impl Updater {
     /// Whether automatic background checks are enabled (default: true).
     pub fn auto_check_enabled(&self) -> bool {
         match self.store_get(&self.config().keys.auto_check) {
-            Ok(Some(v)) => {
-                !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no")
-            }
+            Ok(Some(v)) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "off" | "no"
+            ),
             _ => true,
         }
     }
@@ -179,9 +182,7 @@ impl Updater {
         source_ip: Option<&str>,
     ) -> Result<(), UpdateError> {
         if enabled && self.config().preview.is_none() {
-            return Err(UpdateError::BadRequest(
-                "当前应用未配置预览版通道".into(),
-            ));
+            return Err(UpdateError::BadRequest("当前应用未配置预览版通道".into()));
         }
         self.store_set(
             &self.config().keys.preview,
@@ -246,13 +247,13 @@ impl Updater {
     // Status / progress
     // ------------------------------------------------------------------
 
-    fn has_update_in(&self, st: &UpdateState) -> bool {
+    fn has_update_in(&self, st: &UpdateState, preview_enabled: bool) -> bool {
         if st.restart_required {
             return false;
         }
         // A preview candidate cached while the channel was enabled must not be
         // offered after the channel has been switched off.
-        if st.latest_is_preview && !self.preview_enabled() {
+        if st.latest_is_preview && !preview_enabled {
             return false;
         }
         st.latest_version
@@ -265,15 +266,17 @@ impl Updater {
     pub fn status(&self) -> UpdateStatus {
         let st = self.load_state();
         let cfg = self.config();
-        let has_update = self.has_update_in(&st);
+        let auto_check = self.auto_check_enabled();
+        let preview_enabled = self.preview_enabled();
+        let has_update = self.has_update_in(&st, preview_enabled);
         let can_self_install = has_update && st.asset_url.is_some() && st.checksum_available;
         UpdateStatus {
             current_version: cfg.current_version.clone(),
             current_commit: cfg.current_commit.clone(),
             repo: cfg.repo.clone(),
             platform: cfg.target.clone(),
-            auto_check: self.auto_check_enabled(),
-            preview_channel: self.preview_enabled(),
+            auto_check,
+            preview_channel: preview_enabled,
             check_interval_hours: (cfg.check_interval.as_secs() / 3600) as i64,
             last_check_at: st.last_check_at,
             last_success_at: st.last_success_at,
@@ -400,11 +403,13 @@ impl Updater {
         actor: &str,
         source_ip: Option<&str>,
     ) -> Result<UpdateStatus, UpdateError> {
-        let _guard = self.inner.lock.lock().await;
+        // Never queue behind an install/check in flight: the caller gets an
+        // immediate "busy" answer instead of waiting for a 10-minute download.
+        let _guard = self.inner.lock.try_lock().map_err(|_| busy_error())?;
         match self.check_locked("manual").await {
             Ok(st) => {
                 let current = self.config().current_version.clone();
-                let has_update = self.has_update_in(&st);
+                let has_update = self.has_update_in(&st, self.preview_enabled());
                 let latest = st.latest_version.clone().unwrap_or_default();
                 let is_preview = st.latest_is_preview;
                 let kind = if is_preview { "预览版" } else { "版本" };
@@ -481,7 +486,11 @@ impl Updater {
         if !self.is_due(&self.load_state()) {
             return;
         }
-        let _guard = self.inner.lock.lock().await;
+        // Skip this tick when an install or another check is running; the
+        // worker wakes up again on the next tick anyway.
+        let Ok(_guard) = self.inner.lock.try_lock() else {
+            return;
+        };
         // Re-read under the lock: another check may have just finished.
         let snapshot = self.load_state();
         if !self.is_due(&snapshot) {
@@ -494,7 +503,7 @@ impl Updater {
         };
         match self.check_locked(trigger).await {
             Ok(new_state) => {
-                if self.has_update_in(&new_state) {
+                if self.has_update_in(&new_state, self.preview_enabled()) {
                     let latest = new_state.latest_version.clone().unwrap_or_default();
                     if new_state.notified_version.as_deref() != Some(latest.as_str()) {
                         let mut updated = new_state;
@@ -503,7 +512,11 @@ impl Updater {
                             tracing::warn!("failed to persist update notification: {e}");
                         }
                         let current = self.config().current_version.clone();
-                        let kind = if updated.latest_is_preview { "预览版" } else { "版本" };
+                        let kind = if updated.latest_is_preview {
+                            "预览版"
+                        } else {
+                            "版本"
+                        };
                         tracing::info!("new {kind} v{latest} available (running v{current})");
                         self.emit(
                             "update.available",
@@ -560,7 +573,14 @@ impl Updater {
             ));
         }
         // Hold the lock across the spawned task so checks cannot interleave.
-        let guard = self.inner.lock.clone().lock_owned().await;
+        // try_lock: a concurrent check/install returns "busy" immediately
+        // instead of waiting for the other operation to finish.
+        let guard = self
+            .inner
+            .lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| busy_error())?;
         let st = self.load_state();
         let current = self.config().current_version.clone();
         if st.restart_required {
@@ -726,7 +746,9 @@ impl Updater {
         let max_bytes = cfg.max_archive_bytes;
         let total = dl_resp.content_length().unwrap_or(0);
         if total > max_bytes {
-            return Err(UpdateError::Upstream("发布包体积超过限制，已取消下载".into()));
+            return Err(UpdateError::Upstream(
+                "发布包体积超过限制，已取消下载".into(),
+            ));
         }
         self.mutate_job(|job| {
             if total > 0 {
@@ -742,7 +764,9 @@ impl Updater {
             archive.extend_from_slice(&chunk);
             let downloaded = archive.len() as u64;
             if downloaded > max_bytes {
-                return Err(UpdateError::Upstream("发布包体积超过限制，已取消下载".into()));
+                return Err(UpdateError::Upstream(
+                    "发布包体积超过限制，已取消下载".into(),
+                ));
             }
             self.mutate_job(|job| {
                 job.downloaded = downloaded;
@@ -750,7 +774,9 @@ impl Updater {
             });
         }
         if archive.is_empty() {
-            return Err(UpdateError::Upstream("下载到的发布包为空，已取消升级".into()));
+            return Err(UpdateError::Upstream(
+                "下载到的发布包为空，已取消升级".into(),
+            ));
         }
         self.mutate_job(|job| {
             job.phase = "verifying".into();
@@ -761,8 +787,18 @@ impl Updater {
             job.percent = Some(100.0);
         });
 
+        // Hashing, decompression and filesystem replacement are CPU/IO bound;
+        // keep them off the async worker threads. The archive is shared via
+        // `Arc` so the 300 MB buffer is never cloned.
+        let archive = Arc::new(archive);
+
         // 3. Verify SHA-256 before touching the executable.
-        let actual = sha256_hex(&archive);
+        let actual = {
+            let archive = Arc::clone(&archive);
+            tokio::task::spawn_blocking(move || sha256_hex(archive.as_slice()))
+                .await
+                .map_err(|e| UpdateError::Internal(format!("校验任务失败：{e}")))?
+        };
         if actual != expected {
             return Err(UpdateError::Upstream(format!(
                 "发布包 SHA-256 校验失败（期望 {expected}，实际 {actual}），已取消升级"
@@ -774,7 +810,16 @@ impl Updater {
             job.phase = "extracting".into();
             job.message = "正在解压发布包…".into();
         });
-        let binary = extract_binary(asset_name, &archive, &cfg.binary_name, max_bytes)?;
+        let binary = {
+            let archive = Arc::clone(&archive);
+            let asset_name = asset_name.to_string();
+            let binary_name = cfg.binary_name.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_binary(&asset_name, archive.as_slice(), &binary_name, max_bytes)
+            })
+            .await
+            .map_err(|e| UpdateError::Internal(format!("解压任务失败：{e}")))?
+        }?;
 
         // 5. Apply the binary through the configured installer.
         self.mutate_job(|job| {
@@ -786,20 +831,30 @@ impl Updater {
             binary_name: cfg.binary_name.clone(),
             fallback_dir: cfg.fallback_dir.clone(),
         };
-        let installer: &dyn Installer = cfg
+        let installer: Arc<dyn Installer> = cfg
             .installer
-            .as_deref()
-            .unwrap_or(&BUILTIN_INSTALLER);
-        let mut outcome = installer.install(
-            &ctx,
-            &InstallRequest {
-                version: latest_version,
-                asset_name,
-                archive: &archive,
-                binary: &binary,
-                sha256: &actual,
-            },
-        )?;
+            .clone()
+            .unwrap_or_else(|| Arc::new(ExecutableInstaller));
+        let mut outcome = {
+            let archive = Arc::clone(&archive);
+            let version = latest_version.to_string();
+            let asset_name = asset_name.to_string();
+            let sha256 = actual.clone();
+            tokio::task::spawn_blocking(move || {
+                installer.install(
+                    &ctx,
+                    &InstallRequest {
+                        version: &version,
+                        asset_name: &asset_name,
+                        archive: archive.as_slice(),
+                        binary: &binary,
+                        sha256: &sha256,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| UpdateError::Internal(format!("安装任务失败：{e}")))?
+        }?;
         if outcome.restart_required {
             outcome.message = format!(
                 "新版本 v{latest_version} 已安装，请重启 {} 后生效",
@@ -858,9 +913,7 @@ impl Updater {
     ) -> Result<UpdateStatus, UpdateError> {
         let mut st = self.load_state();
         if !st.restart_required {
-            return Err(UpdateError::BadRequest(
-                "当前没有待重启生效的更新".into(),
-            ));
+            return Err(UpdateError::BadRequest("当前没有待重启生效的更新".into()));
         }
         let version = st.installed_version.clone().unwrap_or_default();
         let app = &self.config().app_name;
@@ -898,9 +951,7 @@ impl Updater {
         }
         let st = self.load_state();
         if !st.restart_required {
-            return Err(UpdateError::BadRequest(
-                "当前没有待重启生效的更新".into(),
-            ));
+            return Err(UpdateError::BadRequest("当前没有待重启生效的更新".into()));
         }
         let version = st.installed_version.clone().unwrap_or_default();
         self.emit(
@@ -920,14 +971,15 @@ impl Updater {
         tokio::spawn(async move {
             // Give the HTTP response time to flush before tearing the process down.
             tokio::time::sleep(delay).await;
-            tracing::info!("restarting {} to apply update v{version_for_task}", app_name);
-            if let Some(fut) = this
-                .config()
-                .on_before_restart
-                .as_ref()
-                .map(|hook| hook())
-            {
-                fut.await;
+            tracing::info!(
+                "restarting {} to apply update v{version_for_task}",
+                app_name
+            );
+            if let Some(hook) = this.config().on_before_restart.as_ref() {
+                let timeout = this.config().restart_shutdown_timeout;
+                if tokio::time::timeout(timeout, hook()).await.is_err() {
+                    tracing::warn!("shutdown hook timed out after {timeout:?}; restarting anyway");
+                }
             }
             match &this.config().on_restart {
                 Some(hook) => {
@@ -954,14 +1006,18 @@ impl Updater {
 mod tests {
     use super::*;
     use crate::config::PreviewChannel;
-    use crate::state::SETTING_STATE;
+    use crate::state::DEFAULT_KEY_STATE;
     use crate::store::MemoryStore;
 
     fn setup_store(preview: bool) -> (Updater, Arc<MemoryStore>) {
         let store = Arc::new(MemoryStore::new());
         let mut config = UpdaterConfig::new("demo", "1.0.0", "owner/demo")
             .fallback_dir(std::env::temp_dir())
-            .preview_channel(PreviewChannel::default());
+            .preview_channel(PreviewChannel::new(
+                crate::state::PREVIEW_TAG,
+                crate::state::PREVIEW_MANIFEST_ASSET,
+                "preview",
+            ));
         if !preview {
             config.preview = None;
         }
@@ -981,7 +1037,7 @@ mod tests {
         };
         st.notified_version = Some("1.1.0-preview.1".into());
         store
-            .set(SETTING_STATE, &serde_json::to_string(&st).unwrap())
+            .set(DEFAULT_KEY_STATE, &serde_json::to_string(&st).unwrap())
             .unwrap();
     }
 
@@ -994,18 +1050,14 @@ mod tests {
         assert!(!updater.status().has_update);
         assert!(!updater.preview_enabled());
 
-        updater
-            .set_preview_channel(true, "admin", None)
-            .unwrap();
+        updater.set_preview_channel(true, "admin", None).unwrap();
         let status = updater.status();
         assert!(status.preview_channel);
         assert!(status.has_update);
         assert!(status.latest.is_preview);
 
         // Turning the channel off clears the cached preview candidate.
-        updater
-            .set_preview_channel(false, "admin", None)
-            .unwrap();
+        updater.set_preview_channel(false, "admin", None).unwrap();
         let status = updater.status();
         assert!(!status.has_update);
         assert!(status.latest.version.is_none());
@@ -1016,9 +1068,7 @@ mod tests {
     fn preview_channel_disabled_without_configuration() {
         let (updater, store) = setup_store(false);
         cache_preview_candidate(&store);
-        assert!(updater
-            .set_preview_channel(true, "admin", None)
-            .is_err());
+        assert!(updater.set_preview_channel(true, "admin", None).is_err());
         assert!(!updater.status().has_update);
     }
 }

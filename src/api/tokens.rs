@@ -1,6 +1,18 @@
 //! MCP access token management endpoints.
 
-use super::*;
+use crate::gateway::AppState;
+use crate::gateway::TokenError;
+use crate::gateway::TokenMode;
+use crate::gateway::TokenUpdate;
+use crate::models::MAX_MCP_TOKENS;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::{audit_event, token_mode_str, AdminAuth, ApiError, ApiResult};
 
 // ---------------------------------------------------------------------------
 // MCP access tokens (one named token per AI client)
@@ -109,10 +121,7 @@ pub(super) async fn update_token(
     {
         return Err(ApiError::bad_request("没有需要更新的令牌字段"));
     }
-    let before = state
-        .list_mcp_tokens()
-        .into_iter()
-        .find(|t| t.id == id);
+    let before = state.list_mcp_tokens().into_iter().find(|t| t.id == id);
     let view = state
         .update_mcp_token(
             &id,
@@ -218,5 +227,7 @@ pub(super) async fn delete_token(
             "message": format!("已删除 MCP 令牌「{}」，使用该令牌的客户端将立即失去访问权限", view.name),
         }),
     );
-    Ok(Json(json!({"deleted": view, "message": "令牌已删除，使用该令牌的客户端已无法访问"})))
+    Ok(Json(
+        json!({"deleted": view, "message": "令牌已删除，使用该令牌的客户端已无法访问"}),
+    ))
 }

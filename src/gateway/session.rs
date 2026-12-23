@@ -1,6 +1,15 @@
 //! Admin sessions, login throttling, password management and credential file.
 
-use super::*;
+use crate::crypto::generate_token;
+use crate::crypto::hash_password;
+use crate::crypto::restrict_file_permissions;
+use crate::crypto::verify_password;
+use crate::db::SETTING_ADMIN_PASSWORD_HASH;
+use chrono::Utc;
+use std::path::Path;
+use std::path::PathBuf;
+
+use super::{AppState, CREDENTIALS_FILE, SESSION_TTL_SECONDS};
 
 impl AppState {
     // ---- sessions ----
@@ -42,9 +51,7 @@ impl AppState {
         let now = Utc::now();
         let map = self.inner.login_failures.lock();
         match map.get(key) {
-            Some((count, first)) => {
-                (now - *first).num_seconds() < 600 && *count >= 8
-            }
+            Some((count, first)) => (now - *first).num_seconds() < 600 && *count >= 8,
             None => false,
         }
     }
@@ -127,9 +134,8 @@ pub(super) fn write_credentials_file(
     }
     match mcp_token {
         Some(token) => content.push_str(&format!("默认 MCP 令牌（本次生效）: {token}\n")),
-        None => content.push_str(
-            "MCP 令牌: （本次未变更；可在管理界面「MCP 接入」页面查看指纹或轮换）\n",
-        ),
+        None => content
+            .push_str("MCP 令牌: （本次未变更；可在管理界面「MCP 接入」页面查看指纹或轮换）\n"),
     }
     content.push_str("------------------------------------------------------------\n");
     content.push_str("提示: 管理界面的「MCP 接入」页面可管理多个 MCP 令牌（按 AI 客户端区分）与查看接入命令；「设置」中可修改密码。\n");
