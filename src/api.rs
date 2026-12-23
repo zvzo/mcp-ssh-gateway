@@ -392,7 +392,8 @@ pub async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiRes
                 .and_utc()
         });
     let midnight_iso = format_iso(midnight);
-    let execs_today = state.db().count_execs_since(&midnight_iso).unwrap_or(0);
+    let exec_stats = state.db().exec_stats_since(&midnight_iso).unwrap_or_default();
+    let execs_today = exec_stats.success + exec_stats.failed;
     let events_today = state.db().count_audit_since(&midnight_iso).unwrap_or(0);
     let pending_approvals = state.db().pending_approval_count();
 
@@ -412,6 +413,9 @@ pub async fn overview(State(state): State<AppState>, _auth: AdminAuth) -> ApiRes
             "datasources_offline": ds_offline,
             "datasources_disabled": ds_disabled,
             "execs_today": execs_today,
+            "execs_success_today": exec_stats.success,
+            "execs_failed_today": exec_stats.failed,
+            "execs_rejected_today": exec_stats.rejected,
             "events_today": events_today,
             "pending_approvals": pending_approvals,
         },

@@ -28,6 +28,14 @@ pub const SETTING_LAN_IP_MODE: &str = "lan_ip_mode";
 pub const SETTING_LAN_WHITELIST: &str = "lan_whitelist";
 pub const SETTING_LAN_BLACKLIST: &str = "lan_blacklist";
 
+/// Execution outcome counts for the overview's "today" card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecStats {
+    pub success: i64,
+    pub failed: i64,
+    pub rejected: i64,
+}
+
 pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
 
@@ -1262,13 +1270,33 @@ FROM db_datasources d JOIN environments e ON e.id = d.environment_id
     /// Count user-initiated executions since `since_iso`: SSH commands and
     /// database SQL (both read queries and write executions).
     pub fn count_execs_since(&self, since_iso: &str) -> rusqlite::Result<i64> {
+        let stats = self.exec_stats_since(since_iso)?;
+        Ok(stats.success + stats.failed)
+    }
+
+    /// Today's execution outcomes since `since_iso`: SSH commands and database
+    /// SQL split into success / failed, plus rejected attempts (approval
+    /// rejected, approval timed out, or blocked by a direct-block rule).
+    pub fn exec_stats_since(&self, since_iso: &str) -> rusqlite::Result<ExecStats> {
         self.conn.lock().query_row(
-            "SELECT COUNT(*) FROM audit_logs WHERE ts >= ?1 AND ( \
-                 (category = 'ssh' AND action = 'exec') \
-                 OR (category = 'db' AND action IN ('query', 'exec')) \
-             )",
+            "SELECT \
+                COALESCE(SUM(CASE WHEN ((category = 'ssh' AND action = 'exec') \
+                    OR (category = 'db' AND action IN ('query', 'exec'))) \
+                    AND status = 'success' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN ((category = 'ssh' AND action = 'exec') \
+                    OR (category = 'db' AND action IN ('query', 'exec'))) \
+                    AND status <> 'success' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN (category = 'approval' AND action IN ('rejected', 'expired')) \
+                    OR (category = 'policy' AND action = 'blocked') THEN 1 ELSE 0 END), 0) \
+             FROM audit_logs WHERE ts >= ?1",
             params![since_iso],
-            |r| r.get(0),
+            |r| {
+                Ok(ExecStats {
+                    success: r.get(0)?,
+                    failed: r.get(1)?,
+                    rejected: r.get(2)?,
+                })
+            },
         )
     }
 
@@ -1747,24 +1775,43 @@ mod tests {
     #[test]
     fn count_execs_includes_ssh_and_database_sql() {
         let db = Db::open_in_memory().unwrap();
-        for (category, action) in [
-            ("ssh", "exec"),
-            ("ssh", "connect"),
-            ("db", "query"),
-            ("db", "exec"),
-            ("auth", "login"),
-            ("approval", "requested"),
+        for (category, action, status) in [
+            ("ssh", "exec", "success"),
+            ("ssh", "connect", "success"),
+            ("ssh", "exec", "error"),
+            ("db", "query", "success"),
+            ("db", "exec", "success"),
+            ("db", "exec", "error"),
+            ("auth", "login", "success"),
+            ("approval", "requested", "pending"),
+            ("approval", "rejected", "denied"),
+            ("approval", "expired", "denied"),
+            ("approval", "approved", "success"),
+            ("policy", "blocked", "denied"),
         ] {
-            db.insert_audit(&AuditEvent::new(category, action, "mcp"))
-                .unwrap();
+            db.insert_audit(
+                &AuditEvent::new(category, action, "mcp").status(status),
+            )
+            .unwrap();
         }
+        let since = "2000-01-01T00:00:00.000Z";
+        assert_eq!(db.count_execs_since(since).unwrap(), 5);
+        let stats = db.exec_stats_since(since).unwrap();
         assert_eq!(
-            db.count_execs_since("2000-01-01T00:00:00.000Z").unwrap(),
-            3
+            stats,
+            ExecStats {
+                success: 3,
+                failed: 2,
+                rejected: 3,
+            }
         );
         assert_eq!(
             db.count_execs_since("2999-01-01T00:00:00.000Z").unwrap(),
             0
+        );
+        assert_eq!(
+            db.exec_stats_since("2999-01-01T00:00:00.000Z").unwrap(),
+            ExecStats::default()
         );
     }
 

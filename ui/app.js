@@ -209,6 +209,7 @@
     overview: null,
     overviewEnv: '',
     actionBusy: 0,
+    refreshBusy: 0,
     rules: null,
     settings: null,
     tokens: null,
@@ -731,7 +732,7 @@
   }
 
   function errorHtml(message) {
-    return '<div class="page-error"><div class="empty-ico">' + icon('alert', 26) + '</div><b>加载失败</b><p>' + esc(message) + '</p><button class="btn btn-primary" type="button" data-action="retry-route">' + icon('refresh', 15) + ' 重试</button></div>';
+    return '<div class="page-error"><div class="empty-ico">' + icon('alert', 26) + '</div><b>加载失败</b><p>' + esc(message) + '</p>' + retryBtn() + '</div>';
   }
 
   /* ======================================================================
@@ -884,6 +885,41 @@
     if (parsed.route === 'mcp') state.mcpTab = 'connect';
     window.scrollTo(0, 0);
     await refreshRoute(false);
+  }
+
+  function refreshBtn(action) {
+    const busy = state.refreshBusy > 0;
+    return '<button class="btn btn-ghost btn-sm' + (busy ? ' is-refreshing' : '') + '" type="button" data-action="' + action + '"' + (busy ? ' aria-busy="true"' : '') + '>' + icon('refresh', 15) + ' 刷新</button>';
+  }
+
+  function retryBtn() {
+    const busy = state.refreshBusy > 0;
+    return '<button class="btn btn-primary' + (busy ? ' is-refreshing' : '') + '" type="button" data-action="retry-route"' + (busy ? ' aria-busy="true"' : '') + '>' + icon('refresh', 15) + ' 重试</button>';
+  }
+
+  function syncRefreshSpin() {
+    const on = state.refreshBusy > 0;
+    document.querySelectorAll('[data-action="refresh-route"], [data-action="approval-refresh"], [data-action="audit-refresh"], [data-action="retry-route"]').forEach(function (b) {
+      b.classList.toggle('is-refreshing', on);
+      if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
+    });
+  }
+
+  async function runRefresh(el, task) {
+    if (state.refreshBusy > 0) return;
+    state.refreshBusy = 1;
+    if (el) el.classList.add('is-refreshing');
+    syncRefreshSpin();
+    const started = Date.now();
+    try {
+      await task();
+    } finally {
+      // Keep the icon spinning briefly so fast responses still give visible feedback.
+      const remain = 480 - (Date.now() - started);
+      if (remain > 0) await new Promise(function (resolve) { setTimeout(resolve, remain); });
+      state.refreshBusy = 0;
+      syncRefreshSpin();
+    }
   }
 
   async function refreshRoute(silent) {
@@ -1047,38 +1083,68 @@
     return 'idle';
   }
 
-  function overviewHostRow(h) {
+  function overviewFact(label, value, mono, wrap) {
+    const text = String(value === null || value === undefined || value === '' ? '—' : value);
+    return '<span class="ov-fact"><span class="ov-fact-k">' + esc(label) + '</span>' +
+      '<span class="ov-fact-v' + (mono ? ' mono' : '') + (wrap ? ' wrap' : '') + '" title="' + esc(text) + '">' + esc(text) + '</span></span>';
+  }
+
+  function overviewErrLine(rt) {
+    if (!rt.last_error) return '';
+    const flat = flatErrorText(rt.last_error);
+    return '<span class="ov-conn-err" title="' + esc(flat) + '">' + icon('alert', 11) + '<span>' + esc(flat) + '</span></span>';
+  }
+
+  function overviewHostCard(h) {
     const rt = h.runtime || {};
     const st = rt.state || 'disconnected';
-    const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
-    const errLine = rt.last_error ? '<span class="ov-conn-err">' + icon('alert', 11) + ' ' + esc(shortText(flatErrorText(rt.last_error), 70)) + '</span>' : '';
-    return '<button class="ov-conn-item" type="button" data-action="overview-open-host" data-id="' + esc(h.id) + '"' + title + '>' +
-      '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('server', 17) + '</span>' +
-      '<span class="ov-conn-main">' +
-        '<span class="ov-conn-title">' + esc(h.name) + '<span class="env-pill">' + esc(h.environment_name) + '</span></span>' +
-        '<span class="ov-conn-sub mono">' + esc(h.username + '@' + h.host + ':' + h.port) + '</span>' +
-        errLine +
+    const auth = h.auth_type === 'private_key' ? '私钥' : '密码';
+    const title = rt.last_error ? ' title="' + esc(flatErrorText(rt.last_error)) + '"' : '';
+    return '<button class="ov-conn-card-item" type="button" data-action="overview-open-host" data-id="' + esc(h.id) + '"' + title + '>' +
+      '<span class="ov-conn-head">' +
+        '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('server', 16) + '</span>' +
+        '<span class="ov-conn-name" title="' + esc(h.name) + '">' + esc(h.name) + '</span>' +
+        '<span class="ov-conn-state">' + hostStatusBadge(st) + '</span>' +
       '</span>' +
-      '<span class="ov-conn-state">' + hostStatusBadge(st) + '</span>' +
-      '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
+      '<span class="ov-conn-tags"><span class="env-pill">' + esc(h.environment_name) + '</span>' +
+        (h.description ? '<span class="ov-conn-desc" title="' + esc(h.description) + '">' + esc(shortText(h.description, 40)) + '</span>' : '') +
+      '</span>' +
+      '<span class="ov-facts">' +
+        overviewFact('主机', h.host, true, true) +
+        overviewFact('端口', h.port, true) +
+        overviewFact('用户', h.username, true) +
+        overviewFact('认证', auth, false) +
+      '</span>' +
+      overviewErrLine(rt) +
     '</button>';
   }
 
-  function overviewDsRow(d) {
+  function overviewDsCard(d) {
     const rt = d.runtime || {};
     const st = rt.state || 'disconnected';
-    const title = rt.last_error ? ' title="' + esc(rt.last_error) + '"' : '';
-    const sub = dbTypeLabel(d.db_type) + ' · ' + dsEndpoint(d);
-    const errLine = rt.last_error ? '<span class="ov-conn-err">' + icon('alert', 11) + ' ' + esc(shortText(flatErrorText(rt.last_error), 70)) + '</span>' : '';
-    return '<button class="ov-conn-item" type="button" data-action="overview-open-ds" data-id="' + esc(d.id) + '"' + title + '>' +
-      '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('database', 17) + '</span>' +
-      '<span class="ov-conn-main">' +
-        '<span class="ov-conn-title">' + esc(d.name) + '<span class="env-pill">' + esc(d.environment_name) + '</span></span>' +
-        '<span class="ov-conn-sub mono" title="' + esc(sub) + '">' + esc(sub) + '</span>' +
-        errLine +
+    const isSqlite = d.db_type === 'sqlite';
+    const modeKey = d.mode === 'readwrite' ? 'readwrite' : 'readonly';
+    const title = rt.last_error ? ' title="' + esc(flatErrorText(rt.last_error)) + '"' : '';
+    const facts = isSqlite
+      ? overviewFact('路径', d.sqlite_path || '—', true, true) +
+        overviewFact('类型', dbTypeLabel(d.db_type), false)
+      : overviewFact('主机', d.host, true, true) +
+        overviewFact('端口', d.port, true) +
+        overviewFact('类型', dbTypeLabel(d.db_type), false) +
+        overviewFact('数据库', d.database_name || '—', true) +
+        overviewFact('用户', d.username || '—', true);
+    return '<button class="ov-conn-card-item ov-ds-' + modeKey + '" type="button" data-action="overview-open-ds" data-id="' + esc(d.id) + '"' + title + '>' +
+      '<span class="ov-conn-head">' +
+        '<span class="ov-conn-ico ' + overviewStateTone(st) + '">' + icon('database', 16) + '</span>' +
+        '<span class="ov-conn-name" title="' + esc(d.name) + '">' + esc(d.name) + '</span>' +
+        '<span class="ov-conn-state">' + dbStateBadge(st) + '</span>' +
       '</span>' +
-      '<span class="ov-conn-state">' + dbStateBadge(st) + '</span>' +
-      '<span class="ov-conn-arrow">' + icon('chevron', 16) + '</span>' +
+      '<span class="ov-conn-tags"><span class="env-pill">' + esc(d.environment_name) + '</span>' +
+        dbModeBadge(modeKey) +
+        (d.description ? '<span class="ov-conn-desc" title="' + esc(d.description) + '">' + esc(shortText(d.description, 40)) + '</span>' : '') +
+      '</span>' +
+      '<span class="ov-facts">' + facts + '</span>' +
+      overviewErrLine(rt) +
     '</button>';
   }
 
@@ -1109,9 +1175,12 @@
     const dss = envFilter ? allDs.filter(function (d) { return d.environment_id === envFilter; }) : allDs;
     const pending = Number(s.pending_approvals || 0);
     const execs = Number(s.execs_today || 0);
+    const execOk = Number(s.execs_success_today || 0);
+    const execFail = Number(s.execs_failed_today || 0);
+    const execRejected = Number(s.execs_rejected_today || 0);
 
     const head = pageHead('总览', '按环境查看 SSH 主机与数据库连接状态；点击条目可跳转到对应列表并筛选为该主机 / 数据源。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
+      refreshBtn('refresh-route'));
 
     let html = head;
     html += '<div class="ov-summary-grid">' +
@@ -1129,7 +1198,11 @@
         '<span class="ov-summary-main">' +
           '<span class="ov-summary-label">今日执行</span>' +
           '<span class="ov-summary-value">' + execs + '</span>' +
-          '<span class="ov-summary-sub">今日已执行的命令与 SQL</span>' +
+          '<span class="ov-exec-stats">' +
+            '<span class="ov-exec-stat ok"><span class="dot"></span>成功 <b>' + execOk + '</b></span>' +
+            '<span class="ov-exec-stat bad"><span class="dot"></span>失败 <b>' + execFail + '</b></span>' +
+            '<span class="ov-exec-stat deny"><span class="dot"></span>已拒绝 <b>' + execRejected + '</b></span>' +
+          '</span>' +
         '</span>' +
         '<span class="ov-summary-go">审计日志 ' + icon('arrow', 14) + '</span>' +
       '</button>' +
@@ -1141,7 +1214,7 @@
         const dc = allDs.filter(function (d) { return d.environment_id === envId; }).length;
         return hc + dc;
       };
-      html += '<div class="ov-env-bar"><span class="ov-env-label">' + icon('filter', 14) + ' 环境</span>' +
+      html += '<div class="ov-env-bar">' +
         '<button class="ov-env-chip' + (!envFilter ? ' active' : '') + '" type="button" data-action="overview-env" data-env="">全部<span class="n">' + (allHosts.length + allDs.length) + '</span></button>' +
         envs.map(function (e) {
           return '<button class="ov-env-chip' + (envFilter === e.id ? ' active' : '') + '" type="button" data-action="overview-env" data-env="' + esc(e.id) + '">' + esc(e.name) + '<span class="n">' + countFor(e.id) + '</span></button>';
@@ -1150,15 +1223,15 @@
 
     const hostOnline = hosts.filter(function (h) { const st = (h.runtime || {}).state; return st === 'online' || st === 'degraded'; }).length;
     const dsNormal = dss.filter(function (d) { const st = (d.runtime || {}).state; return st === 'online' || st === 'degraded'; }).length;
-    const hostList = hosts.length ? hosts.map(overviewHostRow).join('') : overviewEmpty('host', !!envFilter, envFilter);
-    const dsList = dss.length ? dss.map(overviewDsRow).join('') : overviewEmpty('ds', !!envFilter, envFilter);
+    const hostCards = hosts.length ? hosts.map(overviewHostCard).join('') : overviewEmpty('host', !!envFilter, envFilter);
+    const dsCards = dss.length ? dss.map(overviewDsCard).join('') : overviewEmpty('ds', !!envFilter, envFilter);
     html += '<div class="ov-conn-grid">' +
       '<section class="card ov-conn-card"><div class="card-head"><div><h2>' + icon('server', 17) + ' SSH 主机</h2></div>' +
-        '<span class="ov-card-sum"><span class="status-dot online"></span>在线 <b>' + hostOnline + '</b> / ' + hosts.length + '</span></div>' +
-        '<div class="ov-conn-list">' + hostList + '</div></section>' +
+        '<span class="ov-card-sum">在线 <b>' + hostOnline + '</b> / ' + hosts.length + '</span></div>' +
+        '<div class="ov-conn-cards">' + hostCards + '</div></section>' +
       '<section class="card ov-conn-card"><div class="card-head"><div><h2>' + icon('database', 17) + ' 数据库连接</h2></div>' +
-        '<span class="ov-card-sum"><span class="status-dot online"></span>正常 <b>' + dsNormal + '</b> / ' + dss.length + '</span></div>' +
-        '<div class="ov-conn-list">' + dsList + '</div></section>' +
+        '<span class="ov-card-sum">正常 <b>' + dsNormal + '</b> / ' + dss.length + '</span></div>' +
+        '<div class="ov-conn-cards">' + dsCards + '</div></section>' +
     '</div>';
     return html;
   }
@@ -1244,7 +1317,7 @@
       return '<option value="' + esc(e.id) + '"' + (f.env === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
     }).join('');
     const head = pageHead('主机', '管理各环境中的 SSH 目标；每台主机由独立连接池维持保活心跳，连续失败后自动重连。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      refreshBtn('refresh-route') +
       '<button class="btn btn-primary" type="button" data-action="open-add-host">' + icon('plus', 15) + ' 新增主机</button>');
     const toolbar = '<div class="card filter-card"><div class="filter-toolbar">' +
       searchField({ id: 'host-search', value: f.q, placeholder: '搜索主机、地址、用户、环境…' }) +
@@ -1295,7 +1368,7 @@
 
   const DB_TYPE_OPTIONS = { postgres: 'PostgreSQL', mysql: 'MySQL / MariaDB', sqlite: 'SQLite', mssql: 'SQL Server', mongodb: 'MongoDB', redis: 'Redis' };
   const DB_DEFAULT_PORTS = { postgres: 5432, mysql: 3306, mssql: 1433, mongodb: 27017, redis: 6379 };
-  const DB_MODE_BADGES = { readonly: { label: '只读', cls: 'info' }, readwrite: { label: '读写', cls: 'purple' } };
+  const DB_MODE_BADGES = { readonly: { label: '只读', cls: 'info', icon: 'lock' }, readwrite: { label: '读写', cls: 'purple', icon: 'edit' } };
   const DB_STATE_FILTERS = { all: '全部状态', online: '在线（含异常）', degraded: '保活异常', offline: '离线 / 重连中', connecting: '连接中', disconnected: '未连接', disabled: '已停用' };
 
   function dbTypeLabel(t) { return DB_TYPE_OPTIONS[t] || t || '—'; }
@@ -1307,7 +1380,7 @@
 
   function dbModeBadge(mode) {
     const item = DB_MODE_BADGES[mode] || { label: mode || '—', cls: 'neutral' };
-    return '<span class="badge ' + item.cls + '">' + esc(item.label) + '</span>';
+    return '<span class="badge ' + item.cls + '">' + (item.icon ? icon(item.icon, 11) : '') + esc(item.label) + '</span>';
   }
 
   function dsEndpoint(d) {
@@ -1372,7 +1445,8 @@
       (d.enabled ? '<button class="icon-btn sm" type="button" data-action="ds-reconnect" data-id="' + esc(d.id) + '" title="按当前配置重新连接">' + icon('refresh', 15) + '</button>' : '') +
       '<button class="icon-btn sm" type="button" data-action="ds-edit" data-id="' + esc(d.id) + '" title="编辑数据源">' + icon('edit', 15) + '</button>' +
       '<button class="icon-btn sm danger" type="button" data-action="ds-delete" data-id="' + esc(d.id) + '" title="删除数据源">' + icon('trash', 15) + '</button>';
-    return '<tr data-key="ds-' + esc(d.id) + '">' +
+    const modeKey = d.mode === 'readwrite' ? 'readwrite' : 'readonly';
+    return '<tr data-key="ds-' + esc(d.id) + '" class="ds-row-' + modeKey + '">' +
       '<td><div class="cell-main"><b>' + esc(d.name) + '</b><span class="cell-sub">' + esc(d.environment_name) + (d.description ? ' · ' + esc(shortText(d.description, 26)) : '') + '</span></div></td>' +
       '<td><div class="ds-type-cell"><span class="db-type-tag">' + esc(dbTypeLabel(d.db_type)) + '</span>' + dbModeBadge(d.mode) + '</div></td>' +
       '<td><div class="cell-main"><span class="mono-sm ds-endpoint" title="' + esc(dsEndpoint(d)) + '">' + esc(shortText(dsEndpoint(d), 36)) + '</span><span class="cell-sub">' + (d.enabled ? (d.keepalive_enabled ? '自动保活' : '手动连接') : '已停用') + '</span></div></td>' +
@@ -1410,7 +1484,7 @@
     const envs = state.environments || [];
     const f = state.datasourceFilters || { q: '', env: '', type: '', state: 'all' };
     const head = pageHead('数据库', '管理数据库数据源、连通性测试与保活；PostgreSQL / MySQL / SQL Server / SQLite 已接入 MCP 查询与受控写入，MongoDB / Redis 目前仅支持测试与保活。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      refreshBtn('refresh-route') +
       '<button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button>');
     const envOptions = '<option value="">全部环境</option>' + envs.map(function (e) {
       return '<option value="' + esc(e.id) + '"' + (f.env === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
@@ -1906,7 +1980,7 @@
     const enabledSql = sql.filter(function (r) { return r.enabled; }).length;
     const tab = ['builtin', 'sql', 'custom', 'test'].indexOf(state.ruleTab) >= 0 ? state.ruleTab : 'builtin';
     const head = pageHead('拦截规则', '执行前的安全规则：SSH 命令与数据库 SQL 命中已启用规则时进入人工审批或直接阻止；支持内置规则、SQL 规则与自定义规则。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>' +
+      refreshBtn('refresh-route') +
       '<button class="btn btn-primary" type="button" data-action="open-add-rule">' + icon('plus', 15) + ' 新增规则</button>');
     const tabs = '<div class="tabs">' +
       '<button class="tab' + (tab === 'builtin' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="builtin">' + icon('shield', 14) + ' 内置规则<span class="tab-count token-count">' + enabledBuiltin + ' / ' + builtin.length + '</span></button>' +
@@ -1942,12 +2016,12 @@
       });
       const guards = cat.sql_guardrails || [];
       const guardHtml = guards.length
-        ? '<div class="sql-guardrail-wrap"><details class="rule-pattern"><summary>查看始终生效的硬性护栏（不可关闭）</summary><ul class="sql-guardrail-list">' +
+        ? '<div class="sql-guardrail-wrap"><details class="rule-pattern" open><summary>始终生效的硬性护栏（不可关闭）</summary><ul class="sql-guardrail-list">' +
           guards.map(function (g) { return '<li>' + esc(g) + '</li>'; }).join('') + '</ul></details></div>'
         : '';
       const sqlDesc = '数据库写入前的 SQL 护栏：命中已启用规则的危险写入会进入人工审批，批准后才执行；停用某条规则后对应语句不再要求审批，而是直接写入。';
       const listCard = '<div class="card"><div class="card-head"><div><h2>' + icon('database', 17) + ' 数据库 SQL 规则 ' + helpTip(esc(sqlDesc)) + '</h2></div></div>' +
-        listHtml + pager + guardHtml + '</div>';
+        guardHtml + listHtml + pager + '</div>';
       return head + tabs + listCard;
     }
     const list = tab === 'builtin' ? builtin : custom;
@@ -2077,7 +2151,7 @@
       ['rejected', '已拒绝', false], ['expired', '超时自动拒绝', false], ['failed', '执行失败', false]
     ];
     const head = pageHead('审批中心', '命中人工审批规则的命令与危险 SQL 不直接执行：管理员批准后由网关执行，超时未处理自动拒绝。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="approval-refresh">' + icon('refresh', 15) + ' 刷新</button>');
+      refreshBtn('approval-refresh'));
     const tabsHtml = '<div class="tabs">' + tabs.map(function (t) {
       return '<button class="tab' + (filter === t[0] ? ' active' : '') + '" type="button" data-action="approval-filter" data-filter="' + t[0] + '">' + t[1] +
         (t[2] && a.pending_count > 0 ? '<span class="tab-count">' + a.pending_count + '</span>' : '') + '</button>';
@@ -2230,7 +2304,7 @@
       return '<option value="' + esc(e.id) + '"' + (f.environment_id === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>';
     }).join('');
     const head = pageHead('审计日志', '记录命令执行、连接、审批流转、策略命中、MCP 调用与配置变更，可按条件筛选并导出 CSV。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="audit-refresh">' + icon('refresh', 15) + ' 刷新</button>' +
+      refreshBtn('audit-refresh') +
       '<button class="btn btn-sm" type="button" data-action="audit-export">' + icon('download', 15) + ' 导出 CSV</button>' +
       '<button class="btn btn-danger btn-sm" type="button" data-action="audit-prune">' + icon('trash', 14) + ' 清理旧日志</button>');
     const advCount = (f.level ? 1 : 0) + (f.environment_id ? 1 : 0) + ((f.since && f.since !== 'all') ? 1 : 0);
@@ -2427,7 +2501,7 @@
     const enabledCount = items.filter(function (t) { return t.status === 'active'; }).length;
     const tab = state.mcpTab === 'tokens' ? 'tokens' : state.mcpTab === 'lan' ? 'lan' : 'connect';
     const head = pageHead('MCP 接入', '客户端使用 Authorization: Bearer <令牌> 通过 Streamable HTTP 连接；令牌的权限范围决定可见工具。',
-      '<button class="btn btn-ghost btn-sm" type="button" data-action="refresh-route">' + icon('refresh', 15) + ' 刷新</button>');
+      refreshBtn('refresh-route'));
     const tabs = '<div class="tabs">' +
       '<button class="tab' + (tab === 'connect' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="connect">' + icon('plug', 14) + ' 接入信息</button>' +
       '<button class="tab' + (tab === 'tokens' ? ' active' : '') + '" type="button" data-action="mcp-tab" data-tab="tokens">' + icon('key', 14) + ' 令牌管理<span class="tab-count token-count">' + items.length + '</span></button>' +
@@ -3945,8 +4019,8 @@
         break;
       }
       case 'close-nav': closeMobileNav(); break;
-      case 'refresh-route': await refreshRoute(true); break;
-      case 'retry-route': await refreshRoute(false); break;
+      case 'refresh-route': await runRefresh(el, function () { return refreshRoute(true); }); break;
+      case 'retry-route': await runRefresh(el, function () { return refreshRoute(false); }); break;
       case 'open-add-host': openHostModal(null, el.dataset.env || null); break;
       case 'open-add-datasource': openDataSourceModal(null, el.dataset.env || null); break;
       case 'ds-edit': {
@@ -4070,7 +4144,7 @@
         await refreshApprovals(false);
         break;
       }
-      case 'approval-refresh': await refreshApprovals(true); break;
+      case 'approval-refresh': await runRefresh(el, function () { return refreshApprovals(true); }); break;
       case 'approval-approve':
       case 'approval-reject': {
         const view = (state.approvals.items || []).find(function (v) { return v.id === id; });
@@ -4083,7 +4157,7 @@
         break;
       }
       case 'audit-detail': await openAuditDrawer(id); break;
-      case 'audit-refresh': await refreshRoute(true); break;
+      case 'audit-refresh': await runRefresh(el, function () { return refreshRoute(true); }); break;
       case 'audit-export': await exportAuditCsv(el); break;
       case 'audit-prune': openPruneModal(); break;
       case 'audit-page': {
