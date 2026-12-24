@@ -34,6 +34,8 @@ pub(super) async fn list_rules(
         "sql_guardrails": sqlguard::guardrails(),
         "total_enabled": total_enabled,
         "approval_timeout_secs": timeout_secs,
+        "policy_tiers": catalog.policy_tiers,
+        "tier_actions": catalog.tier_actions,
     })))
 }
 
@@ -183,6 +185,8 @@ pub(super) async fn delete_custom_rule(
 #[derive(Debug, Deserialize)]
 pub(super) struct RuleTestInput {
     pub command: String,
+    #[serde(default)]
+    pub environment_id: Option<String>,
 }
 
 pub(super) async fn test_rule(
@@ -193,7 +197,23 @@ pub(super) async fn test_rule(
     if input.command.trim().is_empty() {
         return Err(ApiError::bad_request("请输入要检测的命令"));
     }
-    let result = policy::test_command(state.db(), &input.command).map_err(ApiError::internal)?;
+    let environment_id = input
+        .environment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(env_id) = environment_id {
+        let exists = state
+            .db()
+            .get_environment(env_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .is_some();
+        if !exists {
+            return Err(ApiError::bad_request("检测环境不存在"));
+        }
+    }
+    let result = policy::test_command_in_env(state.db(), environment_id, &input.command)
+        .map_err(ApiError::internal)?;
     Ok(Json(json!(result)))
 }
 

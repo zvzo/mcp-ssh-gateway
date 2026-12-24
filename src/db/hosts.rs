@@ -1,6 +1,7 @@
 //! Environment and SSH host persistence.
 
 use crate::models::Environment;
+use crate::models::PolicyTier;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
@@ -21,13 +22,15 @@ impl Db {
             updated_at: row.get(4)?,
             host_count: row.get(5)?,
             datasource_count: row.get(6)?,
+            policy_tier: PolicyTier::parse(&row.get::<_, String>(7)?).unwrap_or(PolicyTier::Strict),
         })
     }
 
     const ENV_SELECT: &'static str = r#"
 SELECT e.id, e.name, e.description, e.created_at, e.updated_at,
        (SELECT COUNT(*) FROM hosts h WHERE h.environment_id = e.id) AS host_count,
-       (SELECT COUNT(*) FROM db_datasources d WHERE d.environment_id = e.id) AS datasource_count
+       (SELECT COUNT(*) FROM db_datasources d WHERE d.environment_id = e.id) AS datasource_count,
+       e.policy_tier
 FROM environments e
 "#;
 
@@ -51,17 +54,28 @@ FROM environments e
         name: &str,
         description: Option<&str>,
     ) -> rusqlite::Result<Environment> {
+        self.create_environment_with_tier(name, description, PolicyTier::Strict)
+    }
+
+    pub fn create_environment_with_tier(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        policy_tier: PolicyTier,
+    ) -> rusqlite::Result<Environment> {
         let id = new_id();
         let now = now_iso();
         self.conn.lock().execute(
-            "INSERT INTO environments (id, name, description, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id, name, description, now],
+            "INSERT INTO environments (id, name, description, policy_tier, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, name, description, policy_tier.as_str(), now],
         )?;
+        crate::policy::invalidate_cache();
         Ok(Environment {
             id,
             name: name.to_string(),
             description: description.map(str::to_string),
+            policy_tier,
             created_at: now.clone(),
             updated_at: now,
             host_count: 0,
@@ -82,6 +96,23 @@ FROM environments e
         if changed == 0 {
             return Ok(None);
         }
+        crate::policy::invalidate_cache();
+        self.get_environment(id)
+    }
+
+    pub fn update_environment_policy(
+        &self,
+        id: &str,
+        policy_tier: PolicyTier,
+    ) -> rusqlite::Result<Option<Environment>> {
+        let changed = self.conn.lock().execute(
+            "UPDATE environments SET policy_tier = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, policy_tier.as_str(), now_iso()],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        crate::policy::invalidate_cache();
         self.get_environment(id)
     }
 
@@ -90,6 +121,9 @@ FROM environments e
             .conn
             .lock()
             .execute("DELETE FROM environments WHERE id = ?1", params![id])?;
+        if changed > 0 {
+            crate::policy::invalidate_cache();
+        }
         Ok(changed > 0)
     }
 

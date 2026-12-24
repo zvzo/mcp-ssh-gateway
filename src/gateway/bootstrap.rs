@@ -55,6 +55,9 @@ impl Gateway {
         let (crypto, master_key_source) = Crypto::load_or_create(&data_dir)?;
         let db = Db::open(&data_dir.join("gateway.db"))?;
         restrict_file_permissions(&data_dir.join("gateway.db"));
+        // Pre-compile policy regexes so the first command does not pay the
+        // compilation cost (also validates all built-in patterns at startup).
+        crate::policy::warmup();
         // SQLite creates WAL/SHM sidecar files lazily; keep them private as well.
         for sidecar in ["gateway.db-wal", "gateway.db-shm"] {
             restrict_file_permissions(&data_dir.join(sidecar));

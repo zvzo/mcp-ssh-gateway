@@ -4,6 +4,7 @@ use crate::audit::truncate_chars;
 use crate::audit::AuditEvent;
 use crate::audit::AuditFilter;
 use crate::db::HostRow;
+use crate::gateway::audit_policy_alert;
 use crate::gateway::create_approval;
 use crate::gateway::execute_and_audit;
 use crate::gateway::host_view;
@@ -241,20 +242,26 @@ pub(super) async fn tool_ssh_exec(
     }
 
     // --- Policy evaluation (dangerous command interception) ---
-    let matches = policy::evaluate(state.db(), &command)
+    let matches = policy::evaluate_for_env(state.db(), Some(&host.environment_id), &command)
         .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("危险指令规则评估失败：{e}")))?;
     if !matches.is_empty() {
-        return Ok(handle_dangerous_match(
-            state,
-            actor,
-            source_ip,
-            &host,
-            &command,
-            timeout_secs,
-            max_output_bytes,
-            justification.as_deref(),
-            matches,
-        ));
+        let has_block = matches.iter().any(|m| m.action == RuleAction::Block);
+        let has_approval = matches.iter().any(|m| m.action == RuleAction::Approval);
+        if has_block || has_approval {
+            return Ok(handle_dangerous_match(
+                state,
+                actor,
+                source_ip,
+                &host,
+                &command,
+                timeout_secs,
+                max_output_bytes,
+                justification.as_deref(),
+                matches,
+            ));
+        }
+        // Alert-only matches (including tier downgrades): record and proceed.
+        audit_policy_alert(state, &host, &command, &matches, actor, source_ip, "mcp");
     }
 
     // --- Normal execution ---

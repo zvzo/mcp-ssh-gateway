@@ -225,6 +225,10 @@ pub fn router() -> Router<AppState> {
             "/api/environments/{id}",
             put(environments::update_environment).delete(environments::delete_environment),
         )
+        .route(
+            "/api/environments/{id}/policy",
+            put(environments::update_environment_policy),
+        )
         // Hosts
         .route(
             "/api/hosts",

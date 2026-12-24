@@ -5,6 +5,7 @@ use crate::audit::AuditEvent;
 use crate::db::HostRow;
 use crate::models::ExecOutcome;
 use crate::models::ExecRequest;
+use crate::models::RuleMatch;
 use crate::ssh::SshError;
 use serde_json::json;
 use serde_json::Value;
@@ -14,6 +15,45 @@ use super::AppState;
 // ---------------------------------------------------------------------------
 // Audited command execution
 // ---------------------------------------------------------------------------
+
+/// Write a `policy / alert` audit record for alert-only rule matches
+/// (including rules downgraded to alert by the environment tier). The command
+/// itself still proceeds to normal execution.
+pub fn audit_policy_alert(
+    state: &AppState,
+    host: &HostRow,
+    command: &str,
+    matches: &[RuleMatch],
+    actor: &str,
+    source_ip: Option<&str>,
+    via: &str,
+) {
+    let tier = crate::policy::tier_for_environment(state.db(), Some(&host.environment_id));
+    let detail = json!({
+        "outcome": "alerted",
+        "via": via,
+        "environment_id": host.environment_id,
+        "environment_tier": tier.as_str(),
+        "rule_ids": matches.iter().map(|m| m.rule_id.clone()).collect::<Vec<_>>(),
+        "matches": matches,
+        "message": "命中告警规则（或由环境档位降级为仅告警），命令继续执行",
+    });
+    let ev = AuditEvent::new("policy", "alert", actor)
+        .level("warn")
+        .status("alerted")
+        .source_ip(source_ip.map(str::to_string))
+        .host(
+            &host.id,
+            &host.name,
+            &host.environment_id,
+            &host.environment_name,
+        )
+        .command(command)
+        .detail(detail);
+    if let Err(e) = state.db().insert_audit(&ev) {
+        tracing::error!("failed to write policy alert audit log: {e}");
+    }
+}
 
 /// Execute a command on a host and write a complete `ssh.exec` audit record
 /// (command, exit code, duration, truncated stdout/stderr previews, errors).

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::PolicyTier;
 use crate::crypto::normalize_fingerprint;
 
 pub const DEFAULT_KEEPALIVE_INTERVAL_SECS: u32 = 30;
@@ -69,6 +70,7 @@ pub struct Environment {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    pub policy_tier: PolicyTier,
     pub created_at: String,
     pub updated_at: String,
     pub host_count: i64,
@@ -201,7 +203,11 @@ pub struct ValidatedHostInput {
     pub description: Option<String>,
 }
 
-pub(super) fn validate_identifier(value: &str, label: &str, max_len: usize) -> Result<String, String> {
+pub(super) fn validate_identifier(
+    value: &str,
+    label: &str,
+    max_len: usize,
+) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(format!("{label}不能为空"));
@@ -347,8 +353,12 @@ impl HostInput {
     }
 }
 
-pub fn validate_environment_description(description: Option<&str>) -> Result<Option<String>, String> {
-    let trimmed = description.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+pub fn validate_environment_description(
+    description: Option<&str>,
+) -> Result<Option<String>, String> {
+    let trimmed = description
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if let Some(desc) = &trimmed {
         if desc.chars().count() > 500 {
             return Err("环境描述不能超过 500 个字符".into());
@@ -356,4 +366,3 @@ pub fn validate_environment_description(description: Option<&str>) -> Result<Opt
     }
     Ok(trimmed)
 }
-

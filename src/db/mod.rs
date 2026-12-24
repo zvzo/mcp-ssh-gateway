@@ -14,8 +14,12 @@ use rusqlite::Connection;
 use rusqlite::Row;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+static NEXT_DB_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub const SETTING_ADMIN_PASSWORD_HASH: &str = "admin_password_hash";
 pub const SETTING_MCP_TOKEN_ENC: &str = "mcp_token_enc";
@@ -63,6 +67,9 @@ pub enum HostLookupError {
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     path: Arc<PathBuf>,
+    /// Unique per opened database so caches keyed by this id never collide
+    /// across dropped/recreated in-memory databases.
+    instance: u64,
 }
 
 /// Host row including encrypted secret material. Never serialize this directly.
@@ -190,6 +197,7 @@ impl Db {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(path.to_path_buf()),
+            instance: NEXT_DB_INSTANCE.fetch_add(1, Ordering::Relaxed),
         };
         db.migrate()?;
         restrict_file_permissions(path);
@@ -202,6 +210,7 @@ impl Db {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(PathBuf::from(":memory:")),
+            instance: NEXT_DB_INSTANCE.fetch_add(1, Ordering::Relaxed),
         };
         db.migrate()?;
         Ok(db)
@@ -209,6 +218,11 @@ impl Db {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Stable identity for per-connection caches (e.g. compiled policy snapshots).
+    pub(crate) fn instance_key(&self) -> u64 {
+        self.instance
     }
 
     fn migrate(&self) -> rusqlite::Result<()> {
@@ -219,6 +233,7 @@ CREATE TABLE IF NOT EXISTS environments (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     description TEXT,
+    policy_tier TEXT NOT NULL DEFAULT 'strict',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -368,6 +383,13 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         // Upgrade older audit_logs tables in place (SQLite ADD COLUMN is cheap and idempotent).
         Self::ensure_column(&conn, "audit_logs", "datasource_id", "TEXT")?;
         Self::ensure_column(&conn, "audit_logs", "datasource_name", "TEXT")?;
+        // Per-environment policy tier (existing environments keep the strict baseline).
+        Self::ensure_column(
+            &conn,
+            "environments",
+            "policy_tier",
+            "TEXT NOT NULL DEFAULT 'strict'",
+        )?;
         // Token capability scopes + database approvals (phase 2/3).
         Self::ensure_column(
             &conn,

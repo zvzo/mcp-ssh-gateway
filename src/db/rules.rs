@@ -68,6 +68,7 @@ impl Db {
                 now,
             ],
         )?;
+        crate::policy::invalidate_cache();
         Ok(())
     }
 
@@ -87,6 +88,9 @@ impl Db {
                 now_iso(),
             ],
         )?;
+        if changed > 0 {
+            crate::policy::invalidate_cache();
+        }
         Ok(changed > 0)
     }
 
@@ -95,6 +99,9 @@ impl Db {
             .conn
             .lock()
             .execute("DELETE FROM danger_rules WHERE id = ?1", params![id])?;
+        if changed > 0 {
+            crate::policy::invalidate_cache();
+        }
         Ok(changed > 0)
     }
 }

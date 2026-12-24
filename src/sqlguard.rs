@@ -580,6 +580,7 @@ fn reason(rule_id: &str, matched_text: &str) -> RuleMatch {
         action: RuleAction::Approval,
         matched_text: matched_text.to_string(),
         builtin: true,
+        downgraded_from: None,
     }
 }
 

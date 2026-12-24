@@ -573,6 +573,7 @@ textarea.input { height: auto; min-height: 86px; padding: 10px 12px; line-height
 .test-result.ok .test-result-head { background: var(--green-soft); color: var(--green); }
 .test-result.warn .test-result-head { background: var(--amber-soft); color: var(--amber); }
 .test-result.danger .test-result-head { background: var(--red-soft); color: var(--red); }
+.test-result.info .test-result-head { background: var(--blue-soft); color: var(--blue); }
 .test-result-body { padding: 4px 14px 12px; background: var(--surface); }
 .match-line { display: flex; flex-direction: column; gap: 3px; padding: 9px 0; border-top: 1px solid var(--border); }
 .match-line:first-child { border-top: none; }

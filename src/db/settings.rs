@@ -33,6 +33,9 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             params![key, value, now_iso()],
         )?;
+        drop(conn);
+        // Settings include disabled_builtin_rules; policy snapshots are rebuilt lazily.
+        crate::policy::invalidate_cache();
         Ok(())
     }
 

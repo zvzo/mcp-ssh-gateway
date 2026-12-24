@@ -4,6 +4,7 @@ use crate::audit::AuditEvent;
 use crate::db::new_id;
 use crate::db::now_iso;
 use crate::db::HostRow;
+use crate::gateway::audit_policy_alert;
 use crate::gateway::create_approval;
 use crate::gateway::execute_and_audit;
 use crate::gateway::host_view;
@@ -609,7 +610,8 @@ pub(super) async fn quick_exec(
         max_output_bytes,
     };
 
-    let matches = policy::evaluate(state.db(), &command).map_err(ApiError::internal)?;
+    let matches = policy::evaluate_for_env(state.db(), Some(&host.environment_id), &command)
+        .map_err(ApiError::internal)?;
     if !matches.is_empty() {
         let block_rules: Vec<_> = matches
             .iter()
@@ -639,21 +641,36 @@ pub(super) async fn quick_exec(
                 names.join("、")
             )));
         }
-        let view = create_approval(
+        let has_approval = matches
+            .iter()
+            .any(|m| m.action == crate::models::RuleAction::Approval);
+        if has_approval {
+            let view = create_approval(
+                &state,
+                &host,
+                &req,
+                &matches,
+                "admin",
+                auth.source_ip.as_deref(),
+                Some("来自管理界面「快速执行」，命中危险指令规则，需在审批中心确认"),
+            )
+            .map_err(ApiError::internal)?;
+            return Ok(Json(json!({
+                "status": "approval_required",
+                "approval": view,
+                "matches": matches,
+            })));
+        }
+        // Alert-only matches: record a policy alert and continue execution.
+        audit_policy_alert(
             &state,
             &host,
-            &req,
+            &command,
             &matches,
             "admin",
             auth.source_ip.as_deref(),
-            Some("来自管理界面「快速执行」，命中危险指令规则，需在审批中心确认"),
-        )
-        .map_err(ApiError::internal)?;
-        return Ok(Json(json!({
-            "status": "approval_required",
-            "approval": view,
-            "matches": matches,
-        })));
+            "admin_console",
+        );
     }
 
     match execute_and_audit(

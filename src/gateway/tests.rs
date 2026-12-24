@@ -16,9 +16,9 @@ use crate::models::DEFAULT_TOKEN_NAME;
 use chrono::Utc;
 
 use super::{
-    approve_approval, create_approval, expire_due_approvals_once, refresh_approval,
-    reject_approval, AppState, ApprovalActionError, Gateway, InitOptions, RuntimeConfig,
-    TokenError, TokenMode, TokenUpdate,
+    approve_approval, audit_policy_alert, create_approval, expire_due_approvals_once,
+    refresh_approval, reject_approval, AppState, ApprovalActionError, Gateway, InitOptions,
+    RuntimeConfig, TokenError, TokenMode, TokenUpdate,
 };
 use tempfile::TempDir;
 
@@ -77,6 +77,7 @@ fn rule_match() -> RuleMatch {
         action: crate::models::RuleAction::Approval,
         matched_text: "rm -rf /".into(),
         builtin: true,
+        downgraded_from: None,
     }
 }
 
@@ -547,4 +548,47 @@ fn approval_request_approve_and_reject_flow() {
     assert!(actions.contains(&"requested".into()));
     assert!(actions.contains(&"rejected".into()));
     assert!(actions.contains(&"expired".into()));
+}
+
+#[test]
+fn policy_alert_audit_records_tier_and_downgrade() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, state) = rt.block_on(test_state());
+    let env = state.db().create_environment("prod", None).unwrap();
+    let host = dummy_host(&env.id);
+    let m = RuleMatch {
+        rule_id: "builtin.tunnel_or_forward".into(),
+        rule_name: "SSH 隧道/端口转发与穿透工具".into(),
+        description: "test".into(),
+        severity: crate::models::RuleSeverity::High,
+        action: crate::models::RuleAction::Alert,
+        matched_text: "socat TCP-LISTEN:8080".into(),
+        builtin: true,
+        downgraded_from: Some(crate::models::RuleAction::Approval),
+    };
+    audit_policy_alert(
+        &state,
+        &host,
+        "socat TCP-LISTEN:8080,fork TCP:127.0.0.1:80",
+        std::slice::from_ref(&m),
+        "mcp:test",
+        Some("127.0.0.1"),
+        "mcp",
+    );
+    let page = state
+        .db()
+        .query_audit(&crate::audit::AuditFilter {
+            category: Some("policy".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.action, "alert");
+    assert_eq!(item.status, "alerted");
+    assert_eq!(item.level, "warn");
+    let detail = item.detail.as_ref().unwrap();
+    assert_eq!(detail["environment_tier"], "strict");
+    assert_eq!(detail["rule_ids"][0], "builtin.tunnel_or_forward");
+    assert_eq!(detail["matches"][0]["downgraded_from"], "approval");
 }

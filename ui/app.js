@@ -138,10 +138,11 @@
 
   const CATEGORY_LABELS = { ssh: 'SSH', db: '数据库', approval: '审批', policy: '策略', mcp: 'MCP', config: '配置', auth: '认证', security: '安全', system: '系统' };
   const ACTION_LABELS = {
+    alert: '规则告警（放行）',
     exec: '执行命令', connect: '建立连接', disconnect: '断开连接', disconnected: '连接失效', reconnect: '重新连接', keepalive: '保活探测', test: '测试连接', host_key: '主机密钥',
     'tools/call': 'MCP 工具调用', requested: '发起审批申请', approved: '批准并执行', rejected: '拒绝审批', expired: '超时自动拒绝', blocked: '拦截危险命令',
     login: '管理员登录', logout: '退出登录', 'password.change': '修改密码', 'password.changed': '修改密码',
-    'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境',
+    'environment.created': '创建环境', 'environment.updated': '更新环境', 'environment.deleted': '删除环境', 'environment_policy.updated': '更新环境策略档位',
     'datasource.created': '新增数据源', 'datasource.updated': '更新数据源', 'datasource.deleted': '删除数据源',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
@@ -153,6 +154,18 @@
     disabled: { label: '已停用', cls: 'neutral' },
     expired: { label: '已过期', cls: 'danger' }
   };
+
+  const POLICY_TIERS = {
+    strict: { label: '严格', cls: 'danger', desc: '全部内置规则按基线动作执行（生产默认）' },
+    standard: { label: '标准', cls: 'warn', desc: '确定性入侵类保持阻止；容器逃逸、文件共享域名、关闭审计等降级为人工审批（测试/预发）' },
+    relaxed: { label: '宽松', cls: 'info', desc: '仅保留不可逆主机破坏红线与反向 Shell 拦截，其余降级为仅告警（开发/本地）' },
+    observe: { label: '仅观察', cls: 'neutral', desc: '全部规则仅记录告警，不阻断也不进入审批（新规则试运行）' }
+  };
+
+  function policyTierBadge(tier) {
+    const item = POLICY_TIERS[tier] || { label: tier || '—', cls: 'neutral' };
+    return '<span class="badge ' + item.cls + '">' + esc(item.label) + '</span>';
+  }
 
   const SCOPE_META = {
     'ssh': { label: 'SSH', cls: 'scope-ssh' },
@@ -201,6 +214,7 @@
     lanAccess: null,
     ruleTab: 'builtin',
     ruleTestKind: 'command',
+    ruleTestEnv: '',
     rulePage: { builtin: 0, sql: 0, custom: 0 },
     rulePageSize: 8,
     hostPage: 0,
@@ -290,7 +304,7 @@
   }
 
   function statusBadge(st) {
-    const map = { success: ['success', '成功'], error: ['danger', '失败'], denied: ['danger', '已拒绝'], pending: ['warn', '待处理'] };
+    const map = { success: ['success', '成功'], error: ['danger', '失败'], denied: ['danger', '已拒绝'], pending: ['warn', '待处理'], alerted: ['warn', '已告警'] };
     const item = map[st] || ['neutral', st || '—'];
     return '<span class="badge ' + item[0] + '"><span class="dot"></span>' + esc(item[1]) + '</span>';
   }
@@ -311,8 +325,15 @@
     return '<span class="badge ' + item[0] + '">' + item[1] + '</span>';
   }
 
+  function actionText(action) {
+    if (action === 'block') return '直接阻止';
+    if (action === 'alert') return '仅告警';
+    return '人工审批';
+  }
+
   function actionBadge(action) {
-    return action === 'block' ? '<span class="badge danger">直接阻止</span>' : '<span class="badge purple">人工审批</span>';
+    const cls = action === 'block' ? 'danger' : (action === 'alert' ? 'info' : 'purple');
+    return '<span class="badge ' + cls + '">' + actionText(action) + '</span>';
   }
 
   function fmtTime(iso) {
@@ -935,7 +956,7 @@
         const data = await api('/overview');
         if (state.route !== route) return;
         state.overview = data;
-        state.environments = (data.environments || []).map(function (e) { return { id: e.id, name: e.name, description: e.description, host_count: e.host_count, datasource_count: e.datasource_count || 0, created_at: e.created_at, updated_at: e.updated_at }; });
+        state.environments = (data.environments || []).map(function (e) { return { id: e.id, name: e.name, description: e.description, policy_tier: e.policy_tier, host_count: e.host_count, datasource_count: e.datasource_count || 0, created_at: e.created_at, updated_at: e.updated_at }; });
         state.lastPendingCount = data.stats.pending_approvals;
         updatePendingBadge(data.stats.pending_approvals);
       } else if (route === 'hosts') {
@@ -959,9 +980,10 @@
         state.tokens = results[1];
         state.lanAccess = results[2];
       } else if (route === 'rules') {
-        const data = await api('/rules');
+        const results = await Promise.all([api('/rules'), api('/environments')]);
         if (state.route !== route) return;
-        state.rules = data;
+        state.rules = results[0];
+        state.environments = results[1].environments || [];
       } else if (route === 'approvals') {
         await refreshApprovals(silent);
         return;
@@ -1340,7 +1362,7 @@
 
   function renderEnvironments() {
     const envs = state.environments || [];
-    const head = pageHead('环境', '用环境对主机与数据库数据源分组（如生产、预发、客户环境）；host 与数据源名称在不同环境可重名。',
+    const head = pageHead('环境', '用环境对主机与数据库数据源分组（如生产、预发、客户环境）；每个环境可配置规则策略档位（严格 / 标准 / 宽松 / 仅观察），host 与数据源名称在不同环境可重名。',
       '<button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button>');
     if (envs.length === 0) {
       return head + '<div class="card"><div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>创建第一个环境，然后就可以在其中添加 SSH 主机。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div></div>';
@@ -1349,12 +1371,13 @@
       const names = {};
       return '<div class="card env-card" data-key="env-' + esc(env.id) + '">' +
         '<div class="env-card-top"><span class="stat-icon" style="--stat-tint:var(--accent-soft);--stat-color:var(--accent-2)">' + icon('env', 18) + '</span>' +
-          '<div><h3>' + esc(env.name) + '</h3><div class="cell-sub">创建于 ' + esc(fmtTime(env.created_at)) + '</div></div></div>' +
+          '<div><h3>' + esc(env.name) + ' ' + policyTierBadge(env.policy_tier) + '</h3><div class="cell-sub">创建于 ' + esc(fmtTime(env.created_at)) + '</div></div></div>' +
         '<p class="env-card-desc">' + (env.description ? esc(env.description) : '<span class="muted">暂无描述</span>') + '</p>' +
         '<div class="env-card-foot"><div class="env-counts"><span class="env-count">' + esc(env.host_count) + ' 台主机</span><span class="env-count">' + esc(env.datasource_count || 0) + ' 个数据源</span></div>' +
           '<div class="row-actions">' +
             '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '">' + icon('server', 13) + ' 主机 ' + icon('arrow', 13) + '</button>' +
             '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-datasources" data-id="' + esc(env.id) + '">' + icon('database', 13) + ' 数据源 ' + icon('arrow', 13) + '</button>' +
+            '<button class="btn btn-soft btn-sm" type="button" data-action="edit-env-policy" data-id="' + esc(env.id) + '" title="切换规则策略档位">' + icon('shield', 13) + ' 策略档位</button>' +
             '<button class="icon-btn sm" type="button" data-action="edit-env" data-id="' + esc(env.id) + '" title="编辑环境">' + icon('edit', 15) + '</button>' +
             '<button class="icon-btn sm danger" type="button" data-action="delete-env" data-id="' + esc(env.id) + '" title="删除环境">' + icon('trash', 15) + '</button>' +
           '</div></div></div>';
@@ -1907,26 +1930,45 @@
 
   function matchLines(matches) {
     return (matches || []).map(function (m) {
-      return '<div class="match-line"><div class="match-line-head"><span>' + esc(m.rule_name) + '</span>' + severityBadge(m.severity) + actionBadge(m.action) +
+      const downgraded = m.downgraded_from
+        ? ' <span class="badge neutral">原动作：' + actionText(m.downgraded_from) + '</span>'
+        : '';
+      return '<div class="match-line"><div class="match-line-head"><span>' + esc(m.rule_name) + '</span>' + severityBadge(m.severity) + actionBadge(m.action) + downgraded +
         '<span class="badge outline">' + (m.builtin ? '内置' : '自定义') + '</span><span class="muted mono" style="font-size:11px">' + esc(m.rule_id) + '</span></div>' +
         '<div class="match-snippet">' + esc(m.matched_text) + '</div></div>';
     }).join('');
   }
 
   function renderRuleTestResult(res) {
-    const cls = res.blocked ? 'danger' : (res.requires_approval ? 'warn' : 'ok');
-    const title = res.blocked ? '将被直接阻止（不会执行，也不能通过审批绕过）' : (res.requires_approval ? '将进入人工审批（不会立即执行；人工批准后自动执行，超时自动拒绝）' : '未命中任何危险指令规则，将直接执行');
-    const iconName = res.blocked ? 'shield' : (res.requires_approval ? 'approval' : 'check');
+    const hasAlert = res.matched && (res.alerted || (res.matches || []).some(function (m) { return m.action === 'alert'; }));
+    const cls = res.blocked ? 'danger' : (res.requires_approval ? 'warn' : (hasAlert ? 'info' : 'ok'));
+    let title;
+    if (res.blocked) title = '将被直接阻止（不会执行，也不能通过审批绕过）';
+    else if (res.requires_approval) title = '将进入人工审批（不会立即执行；人工批准后自动执行，超时自动拒绝）';
+    else if (hasAlert) title = '命中告警规则（或由环境档位降级为仅告警）：将记录策略告警审计，但命令继续执行';
+    else title = '未命中任何危险指令规则，将直接执行';
+    const iconName = res.blocked ? 'shield' : (res.requires_approval ? 'approval' : (hasAlert ? 'alert' : 'check'));
+    const tierInfo = res.policy_tier ? ' · 生效档位：' + ((POLICY_TIERS[res.policy_tier] || {}).label || res.policy_tier) : '';
     const body = res.matched
       ? matchLines(res.matches)
       : '<div class="hint" style="padding:8px 0 2px">该命令不会触发当前启用的任何规则。检测只做规则评估，不会真正执行命令。</div>';
-    return '<div class="test-result ' + cls + '"><div class="test-result-head">' + icon(iconName, 17) + ' ' + esc(title) + '</div><div class="test-result-body">' + body + '</div></div>';
+    return '<div class="test-result ' + cls + '"><div class="test-result-head">' + icon(iconName, 17) + ' ' + esc(title + tierInfo) + '</div><div class="test-result-body">' + body + '</div></div>';
+  }
+
+  function tierActionPreview(ruleId) {
+    const ta = state.rules && state.rules.tier_actions && state.rules.tier_actions[ruleId];
+    if (!ta) return '';
+    const parts = ['strict', 'standard', 'relaxed', 'observe'].map(function (k) {
+      return ((POLICY_TIERS[k] || {}).label || k) + '：' + actionText(ta[k]);
+    });
+    return '<div class="rule-desc muted">各档位动作 · ' + esc(parts.join(' / ')) + '</div>';
   }
 
   function renderBuiltinRule(r) {
     return '<div class="rule-item' + (r.enabled ? '' : ' disabled') + '" data-key="rule-' + esc(r.id) + '">' +
       '<div class="rule-main"><div class="rule-title-row"><b>' + esc(r.name) + '</b>' + severityBadge(r.severity) + actionBadge(r.action) + '<span class="badge outline">' + esc(r.category) + '</span></div>' +
         '<div class="rule-desc">' + esc(r.description) + '</div>' +
+        tierActionPreview(r.id) +
         '<details class="rule-pattern"><summary>查看匹配模式（正则）</summary><code class="pattern-code">' + esc(r.pattern) + '</code></details></div>' +
       '<div class="rule-controls"><label class="switch" title="' + (r.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-builtin-rule" data-id="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + ' /><span class="track"></span></label></div>' +
       '</div>';
@@ -1979,7 +2021,7 @@
     const enabledBuiltin = builtin.filter(function (r) { return r.enabled; }).length;
     const enabledSql = sql.filter(function (r) { return r.enabled; }).length;
     const tab = ['builtin', 'sql', 'custom', 'test'].indexOf(state.ruleTab) >= 0 ? state.ruleTab : 'builtin';
-    const head = pageHead('拦截规则', '执行前的安全规则：SSH 命令与数据库 SQL 命中已启用规则时进入人工审批或直接阻止；支持内置规则、SQL 规则与自定义规则。',
+    const head = pageHead('拦截规则', '执行前的安全规则：SSH 命令与数据库 SQL 命中已启用规则时进入人工审批、直接阻止或仅告警；支持内置规则、SQL 规则与自定义规则，并可按环境策略档位调整执行强度。',
       refreshBtn('refresh-route') +
       '<button class="btn btn-primary" type="button" data-action="open-add-rule">' + icon('plus', 15) + ' 新增规则</button>');
     const tabs = '<div class="tabs">' +
@@ -1993,11 +2035,17 @@
       const testPlaceholder = testKind === 'sql'
         ? '输入 SQL，例如：DELETE FROM users 或 DROP TABLE users'
         : '输入命令，例如：rm -rf / 或 systemctl restart payment-api';
+      const testEnv = state.ruleTestEnv || '';
+      const envOpts = '<option value="">全局默认（严格档位）</option>' + (state.environments || []).map(function (e) {
+        const tierLabel = (POLICY_TIERS[e.policy_tier] || {}).label || e.policy_tier || '严格';
+        return '<option value="' + esc(e.id) + '"' + (testEnv === e.id ? ' selected' : '') + '>' + esc(e.name) + '（' + esc(tierLabel) + '）</option>';
+      }).join('');
       const testCard = '<div class="card"><div class="card-body" style="padding-top:18px"><form data-form="rule-test-form" id="rule-test-form" class="input-group">' +
         '<select class="input rule-test-kind" id="rule-test-kind" name="kind" aria-label="检测类型">' +
           '<option value="command"' + (testKind === 'command' ? ' selected' : '') + '>SSH 命令</option>' +
           '<option value="sql"' + (testKind === 'sql' ? ' selected' : '') + '>SQL 语句</option>' +
         '</select>' +
+        '<select class="input rule-test-kind" id="rule-test-env" name="environment_id" aria-label="检测环境" style="' + (testKind === 'sql' ? 'display:none' : '') + '">' + envOpts + '</select>' +
         '<input class="input mono" id="rule-test-input" name="input" placeholder="' + testPlaceholder + '" autocomplete="off" spellcheck="false" />' +
         '<button class="btn btn-dark" type="submit">' + icon('zap', 15) + ' 检测</button></form>' +
         '<div id="rule-test-result" data-morph-skip></div></div></div>';
@@ -2030,7 +2078,7 @@
     state.rulePage[tab] = sl.page;
     const renderItem = tab === 'builtin' ? renderBuiltinRule : renderCustomRule;
     const desc = tab === 'builtin'
-      ? '覆盖递归删除系统目录、格式化磁盘、写块设备、关机重启、Fork 炸弹、下载即执行、权限 / 账号 / 防火墙 / 日志篡改等常见高危操作；默认全部启用并进入人工审批。'
+      ? '覆盖系统破坏（删根、格式化、写块设备、关机、Fork 炸弹）、入侵链（下载落地执行、编码执行、反向 Shell、凭据收集、持久化、隧道、横向移动、数据外传、清日志）与破坏性运维（删除业务数据、停服务、防火墙放行等）；按环境策略档位映射为阻止 / 人工审批 / 仅告警。'
       : '自定义黑名单：关键字不区分大小写，多行表示任意一行命中即触发；正则使用 Rust regex（保存前自动校验）。';
     const listHtml = list.length
       ? '<div>' + sl.items.map(renderItem).join('') + '</div>'
@@ -3016,6 +3064,13 @@
 
   function openEnvModal(env) {
     const editing = !!env;
+    const tierSelect = editing
+      ? '<div class="field"><label>策略档位</label><div>' + policyTierBadge(env.policy_tier) + ' <span class="hint">在环境卡片上点击「策略档位」进行切换（生产降级需二次确认）</span></div></div>'
+      : '<div class="field"><label>策略档位</label><select class="input" name="policy_tier">' +
+          Object.keys(POLICY_TIERS).map(function (k) {
+            return '<option value="' + k + '"' + (k === 'strict' ? ' selected' : '') + '>' + esc(POLICY_TIERS[k].label) + ' — ' + esc(POLICY_TIERS[k].desc) + '</option>';
+          }).join('') +
+        '</select><div class="hint">生产环境保持「严格」；测试/预发可用「标准」；开发/本地可用「宽松」；新规则试运行可用「仅观察」。</div></div>';
     openModal({
       title: editing ? '编辑环境' : '新增环境',
       subtitle: editing ? ('环境：' + env.name) : '环境用于对主机分组，例如 prod / staging / 客户 A',
@@ -3024,10 +3079,48 @@
         '<input type="hidden" name="id" value="' + esc(editing ? env.id : '') + '" />' +
         '<div class="field"><label>环境名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="64" value="' + esc(editing ? env.name : '') + '" placeholder="例如：prod" /><div class="hint">支持中文、字母、数字、_ - .，全局唯一。</div></div>' +
         '<div class="field"><label>描述</label><textarea class="input" name="description" maxlength="500" rows="3" placeholder="可选，例如：生产集群（华东）">' + esc(editing ? (env.description || '') : '') + '</textarea></div>' +
+        tierSelect +
         '<div class="form-error hidden"></div>' +
         '</div></form>',
       footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="env-form">' + (editing ? '保存修改' : '创建环境') + '</button>',
       onMount: function (root) { const i = root.querySelector('input[name=name]'); if (i) setTimeout(function () { i.focus(); }, 40); }
+    });
+  }
+
+  function openEnvPolicyModal(env) {
+    if (!env) return;
+    const current = env.policy_tier || 'strict';
+    const options = Object.keys(POLICY_TIERS).map(function (k) {
+      return '<option value="' + k + '"' + (k === current ? ' selected' : '') + '>' + esc(POLICY_TIERS[k].label) + ' — ' + esc(POLICY_TIERS[k].desc) + '</option>';
+    }).join('');
+    const strictWarn = current === 'strict'
+      ? '<div class="form-note">' + icon('alert', 15) + '<span>当前为「严格」档位（生产默认）。下调到标准 / 宽松 / 仅观察属于降级操作：会放宽该环境下所有主机的命令拦截强度；勾选确认后才会生效，并写入配置审计。</span></div>' +
+        '<label class="check-row"><input type="checkbox" name="confirm" id="env-policy-confirm" /><span><b>我确认下调该环境的策略档位</b><span>「宽松」仍保留主机破坏红线与反向 Shell 拦截；「仅观察」全部规则仅告警</span></span></label>'
+      : '';
+    openModal({
+      title: '环境策略档位 · ' + env.name,
+      subtitle: '按环境调整内置危险指令规则的执行强度；自定义规则不受档位影响',
+      noAutoFocus: true,
+      body: '<form data-form="env-policy-form" id="env-policy-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(env.id) + '" />' +
+        '<div class="field"><label>当前档位</label><div>' + policyTierBadge(current) + ' <span class="hint">' + esc((POLICY_TIERS[current] || {}).desc || '') + '</span></div></div>' +
+        '<div class="field"><label>调整为 <span class="req">*</span></label><select class="input" name="policy_tier" id="env-policy-tier">' + options + '</select>' +
+          '<div class="hint">严格：草案基线动作；标准：测试/预发；宽松：仅红线与反向 Shell；仅观察：全部仅告警（新规则试运行）。</div></div>' +
+        '<div class="field"><label>变更原因</label><input class="input" name="reason" maxlength="300" placeholder="可选，例如：开发环境降低审批噪声" /></div>' +
+        strictWarn +
+        '<div class="form-error hidden"></div>' +
+        '</div></form>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="env-policy-form">保存档位</button>',
+      onMount: function (root) {
+        const sel = root.querySelector('#env-policy-tier');
+        const conf = root.querySelector('#env-policy-confirm');
+        const sync = function () {
+          if (!conf) return;
+          conf.required = !!(sel && current === 'strict' && sel.value !== 'strict');
+        };
+        if (sel) sel.addEventListener('change', sync);
+        sync();
+      }
     });
   }
 
@@ -3158,6 +3251,7 @@
           '<div class="field"><label>命中后的动作</label><select class="input" name="action">' +
             '<option value="approval"' + ((r.action || 'approval') === 'approval' ? ' selected' : '') + '>人工审批 — 拦截并生成审批单，批准后执行；超时自动拒绝</option>' +
             '<option value="block"' + (r.action === 'block' ? ' selected' : '') + '>直接阻止 — 不允许执行，也不能申请审批</option>' +
+            '<option value="alert"' + (r.action === 'alert' ? ' selected' : '') + '>仅告警 — 记录策略告警审计后放行（不打断执行）</option>' +
           '</select></div>' +
           '<div class="field"><label>风险级别</label><select class="input" name="severity">' +
             '<option value="critical"' + ((r.severity || 'high') === 'critical' ? ' selected' : '') + '>严重</option>' +
@@ -3171,7 +3265,7 @@
       '</div></form>';
     openModal({
       title: editing ? '编辑自定义规则' : '新增自定义规则',
-      subtitle: '「人工审批」生成审批单后执行，「直接阻止」直接拒绝',
+      subtitle: '「人工审批」生成审批单后执行，「直接阻止」直接拒绝，「仅告警」记录审计后放行',
       noAutoFocus: true,
       body: body,
       footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="rule-form">' + (editing ? '保存修改' : '创建规则') + '</button>',
@@ -3206,7 +3300,7 @@
     const body =
       '<form data-form="quick-exec-form" id="quick-exec-form" data-host-id="' + esc(host.id) + '"><div class="form-stack">' +
         '<div class="field"><label>命令 <span class="req">*</span></label><textarea class="input mono" id="exec-command" name="command" rows="4" spellcheck="false" placeholder="例如：uname -a&#10;或：systemctl status nginx --no-pager"></textarea>' +
-          '<div class="hint">经规则检测后执行：命中「人工审批」会生成审批单，命中「直接阻止」会被拒绝。</div></div>' +
+          '<div class="hint">经规则检测后执行：命中「人工审批」会生成审批单，命中「直接阻止」会被拒绝；仅命中「仅告警」（或由环境档位降级为告警）会记录策略告警审计后继续执行。</div></div>' +
         '<div class="form-grid"><div class="field"><label>超时（秒）</label><input class="input" type="number" id="exec-timeout" name="timeout_secs" min="1" max="600" value="60" /></div>' +
           (host.enabled ? '' : '<div class="field"><label>主机状态</label><div class="hint" style="color:var(--red);padding-top:8px">该主机已停用，无法执行命令。请先在主机编辑中启用。</div></div>') + '</div>' +
         '<div class="form-error hidden" id="quick-exec-error"></div>' +
@@ -3702,6 +3796,10 @@
     const fd = new FormData(form);
     const id = trimText(fd.get('id'));
     const payload = { name: trimText(fd.get('name')), description: trimText(fd.get('description')) };
+    if (!id) {
+      const tier = trimText(fd.get('policy_tier'));
+      if (tier) payload.policy_tier = tier;
+    }
     if (!payload.name || !String(payload.name).trim()) { showFormError(form, '请输入环境名称'); return; }
     const btn = document.querySelector('button[form="env-form"]');
     setBtnLoading(btn, true, '保存中…');
@@ -3714,6 +3812,33 @@
         toast('环境已创建', 'success');
       }
       closeModal();
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+    }
+  }
+
+  async function handleEnvPolicyForm(form) {
+    clearFormError(form);
+    trimFormFields(form);
+    const fd = new FormData(form);
+    const id = trimText(fd.get('id'));
+    const env = (state.environments || []).find(function (e) { return e.id === id; });
+    const tier = trimText(fd.get('policy_tier'));
+    const current = (env && env.policy_tier) || 'strict';
+    const reason = trimText(fd.get('reason'));
+    const confirm = fd.get('confirm') === 'on';
+    const downgrade = current === 'strict' && tier !== 'strict';
+    if (!tier) { showFormError(form, '请选择策略档位'); return; }
+    if (downgrade && !confirm) { showFormError(form, '从「严格」档位下调需要勾选二次确认'); return; }
+    const btn = document.querySelector('button[form="env-policy-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      await api('/environments/' + encodeURIComponent(id) + '/policy', { method: 'PUT', body: { policy_tier: tier, confirm: confirm, reason: reason || null } });
+      closeModal();
+      toast('环境策略档位已更新', 'success');
       await refreshRoute(true);
     } catch (err) {
       if (err && err.status === 401) return;
@@ -3762,13 +3887,15 @@
     const value = trimText(input ? input.value : '');
     const isSql = state.ruleTestKind === 'sql';
     if (!value) { if (box) box.innerHTML = ''; if (input) input.focus(); return; }
+    const envSel = document.getElementById('rule-test-env');
+    const envId = envSel ? envSel.value : '';
     setBtnLoading(btn, true, '检测中…');
     try {
       if (isSql) {
         const res = await api('/rules/sql-test', { method: 'POST', body: { sql: value } });
         if (box) box.innerHTML = renderSqlTestResult(res);
       } else {
-        const res = await api('/rules/test', { method: 'POST', body: { command: value } });
+        const res = await api('/rules/test', { method: 'POST', body: { command: value, environment_id: envId || null } });
         if (box) box.innerHTML = renderRuleTestResult(res);
       }
     } catch (err) {
@@ -4029,7 +4156,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.overviewEnv = ''; state.actionBusy = 0; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
+        state.overview = null; state.overviewEnv = ''; state.actionBusy = 0; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.ruleTestEnv = ''; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
         renderLogin();
         break;
       }
@@ -4140,6 +4267,11 @@
         if (env) openEnvModal(env);
         break;
       }
+      case 'edit-env-policy': {
+        const env = (state.environments || []).find(function (x) { return x.id === id; });
+        if (env) openEnvPolicyModal(env);
+        break;
+      }
       case 'delete-env': await handleDeleteEnv(id); break;
       case 'env-view-hosts': {
         state.hostFilters = { q: '', env: id, status: 'all' };
@@ -4220,8 +4352,14 @@
     if (t.id === 'ds-filter-env') { state.datasourceFilters.env = t.value; state.dsPage = 0; renderPage(); return; }
     if (t.id === 'ds-filter-type') { state.datasourceFilters.type = t.value; state.dsPage = 0; renderPage(); return; }
     if (t.id === 'ds-filter-state') { state.datasourceFilters.state = t.value; state.dsPage = 0; renderPage(); return; }
+    if (t.id === 'rule-test-env') {
+      state.ruleTestEnv = t.value;
+      return;
+    }
     if (t.id === 'rule-test-kind') {
       state.ruleTestKind = t.value === 'sql' ? 'sql' : 'command';
+      const envSel = document.getElementById('rule-test-env');
+      if (envSel) envSel.style.display = state.ruleTestKind === 'sql' ? 'none' : '';
       const input = document.getElementById('rule-test-input');
       if (input) {
         input.value = '';
@@ -4267,6 +4405,7 @@
         case 'host-form': await handleHostForm(form); break;
         case 'datasource-form': await handleDataSourceForm(form); break;
         case 'env-form': await handleEnvForm(form); break;
+        case 'env-policy-form': await handleEnvPolicyForm(form); break;
         case 'rule-form': await handleRuleForm(form); break;
         case 'rule-test-form': await handleRuleTest(form); break;
         case 'quick-exec-form': await handleQuickExec(form); break;

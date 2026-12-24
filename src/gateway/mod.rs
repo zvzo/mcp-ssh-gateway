@@ -170,7 +170,7 @@ pub use approval::{
     list_approvals, refresh_approval, reject_approval, status_label, ApprovalActionError,
 };
 pub use bootstrap::{prune_audit_once, Gateway};
-pub use execution::execute_and_audit;
+pub use execution::{audit_policy_alert, execute_and_audit};
 pub use tokens::{McpAuth, TokenError, TokenUpdate};
 pub use views::{datasource_view, host_view, list_datasource_views, list_host_views};
 
