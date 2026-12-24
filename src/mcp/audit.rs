@@ -88,18 +88,10 @@ pub(crate) fn mcp_tool_summary(tool: &str, args: &Value) -> String {
             parts.push(format!("{key}={v}"));
         }
     }
-    if tool == "list_audit_logs" {
-        for key in ["limit", "offset"] {
-            if let Some(v) = get(key) {
-                parts.push(format!("{key}={v}"));
-            }
-        }
-    }
     if parts.is_empty() {
         match tool {
             "list_environments" => "列出全部环境".to_string(),
             "list_hosts" => "列出全部主机".to_string(),
-            "list_audit_logs" => "查询审计日志".to_string(),
             "list_datasources" => "列出全部数据库数据源".to_string(),
             other => other.to_string(),
         }

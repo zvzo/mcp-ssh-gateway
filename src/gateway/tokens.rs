@@ -24,6 +24,11 @@ const TOKEN_TOUCH_INTERVAL_SECS: i64 = 60;
 /// used to authenticate. Recorded as audit actor and approval requester.
 #[derive(Debug, Clone)]
 pub struct McpAuth {
+    /// Stable ID of the MCP token row, used for object-level authorization and
+    /// approval ownership checks. Override mode uses `"startup-override"`.
+    pub token_id: String,
+    /// True when the token came from the `--mcp-token` startup override.
+    pub is_bootstrap: bool,
     /// Display name of the token, e.g. "Cursor" or "默认令牌".
     pub token_name: String,
     /// Value recorded as audit actor / approval requester, e.g. "mcp:Cursor".
@@ -89,6 +94,8 @@ impl AppState {
                 let expected = self.inner.mcp_token_override.as_deref().unwrap_or("");
                 if !expected.is_empty() && constant_time_eq(expected, candidate) {
                     Ok(McpAuth {
+                        token_id: "startup-override".into(),
+                        is_bootstrap: true,
                         token_name: "启动参数".into(),
                         actor: "mcp:启动参数".into(),
                         scopes: crate::models::ALL_TOKEN_SCOPES
@@ -119,6 +126,8 @@ impl AppState {
                     self.touch_token_usage(&row, source_ip, now);
                 }
                 Ok(McpAuth {
+                    token_id: row.id.clone(),
+                    is_bootstrap: false,
                     token_name: row.name.clone(),
                     actor: format!("mcp:{}", row.name),
                     scopes: row.scopes.clone(),

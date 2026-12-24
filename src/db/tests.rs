@@ -208,6 +208,12 @@ fn approval_claim_is_atomic_and_expires_due() {
         decision_note: None,
         result: None,
         error: None,
+        requester_token_id: Some("token-1".into()),
+        command_hash: Some(ApprovalRow::digest("rm -rf /")),
+        policy_tier_at_request: Some("strict".into()),
+        policy_fingerprint_at_request: None,
+        target_fingerprint: None,
+        decided_session_id: None,
     };
     db.insert_approval(&row).unwrap();
     let now_str = format_iso(now);

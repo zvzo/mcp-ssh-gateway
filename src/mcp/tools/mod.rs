@@ -63,11 +63,6 @@ pub(crate) const TOOL_SPECS: &[ToolSpec] = &[
         scope: Some(SCOPE_SSH),
     },
     ToolSpec {
-        name: "list_audit_logs",
-        group: ToolGroup::Ssh,
-        scope: Some(SCOPE_SSH),
-    },
-    ToolSpec {
         name: "list_datasources",
         group: ToolGroup::Db,
         scope: Some(SCOPE_DB_READ),
@@ -193,27 +188,31 @@ pub fn tools_json_filtered(endpoint: McpEndpoint, scopes: &[String]) -> Value {
 /// twice in the audit log.
 pub(crate) async fn dispatch_tool(
     state: &AppState,
-    actor: &str,
+    auth: &McpAuth,
     source_ip: Option<&str>,
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
+    let actor = auth.actor.as_str();
     match name {
         "list_environments" => ssh::tool_list_environments(state).map(|v| (v, false)),
         "list_hosts" => ssh::tool_list_hosts(state, args).map(|v| (v, false)),
         "host_status" => ssh::tool_host_status(state, args).map(|v| (v, false)),
-        "ssh_exec" => ssh::tool_ssh_exec(state, actor, source_ip, args).await,
-        "get_approval" => shared::tool_get_approval(state, args).map(|v| (v, false)),
+        "ssh_exec" => ssh::tool_ssh_exec(state, actor, &auth.token_id, source_ip, args).await,
+        "get_approval" => {
+            shared::tool_get_approval(state, auth, source_ip, args).map(|v| (v, false))
+        }
         "reconnect_host" => ssh::tool_reconnect_host(state, actor, source_ip, args)
             .await
             .map(|v| (v, false)),
-        "list_audit_logs" => ssh::tool_list_audit_logs(state, args).map(|v| (v, false)),
         "list_datasources" => db::tool_list_datasources(state, args).map(|v| (v, false)),
         "list_databases" => db::tool_list_databases(state, args).await,
         "list_tables" => db::tool_list_tables(state, args).await,
         "describe_table" => db::tool_describe_table(state, args).await,
         "query_readonly" => db::tool_query_readonly(state, actor, source_ip, args).await,
-        "execute_write" => db::tool_execute_write(state, actor, source_ip, args).await,
+        "execute_write" => {
+            db::tool_execute_write(state, actor, &auth.token_id, source_ip, args).await
+        }
         other => Err(RpcError::invalid(format!("未知工具：{other}"))),
     }
 }

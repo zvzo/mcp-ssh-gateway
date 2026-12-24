@@ -300,6 +300,48 @@ pub fn invalidate_cache() {
     CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Stable, restart-safe digest of the effective policy state (disabled built-in
+/// rules, custom rules, and per-environment tiers). Approvals store this
+/// fingerprint at request time so a policy change between request and approval
+/// can be detected even after a gateway restart.
+pub fn snapshot_fingerprint(db: &Db) -> Result<String, String> {
+    let snap = snapshot(db)?;
+    let mut disabled: Vec<&str> = snap.disabled_builtin.iter().map(String::as_str).collect();
+    disabled.sort_unstable();
+    let mut custom: Vec<String> = snap
+        .custom
+        .iter()
+        .map(|c| {
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                c.rule.id,
+                c.rule.match_type,
+                c.rule.pattern,
+                c.rule.action.as_str(),
+                c.rule.severity.as_str(),
+                c.rule.enabled
+            )
+        })
+        .collect();
+    custom.sort_unstable();
+    let mut tiers: Vec<String> = snap
+        .env_tiers
+        .iter()
+        .map(|(id, tier)| format!("{id}|{}", tier.as_str()))
+        .collect();
+    tiers.sort_unstable();
+    let mut sql_disabled = db.disabled_sql_rules();
+    sql_disabled.sort_unstable();
+    let payload = format!(
+        "smg-policy-v1\n{}\n{}\n{}\n{}",
+        disabled.join("\n"),
+        custom.join("\n"),
+        tiers.join("\n"),
+        sql_disabled.join("\n")
+    );
+    Ok(crate::crypto::sha256_hex(payload.as_bytes()))
+}
+
 fn snapshot(db: &Db) -> Result<Arc<PolicySnapshot>, String> {
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let key = db.instance_key();

@@ -106,11 +106,12 @@
 | `list_hosts` | 列出主机与运行状态（不含凭据） | `environment` |
 | `host_status` | 查询单台主机连接状态与错误 | `host`、`environment` |
 | `ssh_exec` | 在目标主机执行命令（经规则与审批流） | `host`、`command`；可选 `environment`、`timeout_secs`、`max_output_bytes`、`justification` |
-| `get_approval` | 查询审批单状态与执行结果 | `approval_id` |
+| `get_approval` | 查询**本令牌自己创建**的审批单状态与执行结果 | `approval_id` |
 | `reconnect_host` | 强制重连指定主机 | `host`、`environment` |
-| `list_audit_logs` | 查询审计日志 | `category`、`status`、`host`、`environment`、`limit`、`offset` 等 |
 
 `host` 可传主机名、主机 ID 或 `环境/主机`；跨环境重名时需用 `environment` 或 `环境/主机` 指定。
+
+> 审计日志属于管理面，仅通过管理界面与 `/api/audit`（需管理员会话）查询，不再作为 MCP 工具暴露；`get_approval` 仅返回申请令牌自身的审批单，跨令牌或历史未绑定令牌的审批单统一返回 `not_found`。
 
 `ssh_exec` 返回的 `status`：`executed`（已执行）、`approval_required`（命中审批规则，未执行）、`blocked`（命中阻止规则，未执行）、`error`。执行结果包含 `exit_code`、`stdout`、`stderr`、截断标记、`timed_out`、`duration_ms`。
 
@@ -137,7 +138,7 @@
 - **内置规则**（可在「拦截规则」页单独启停）：递归删除关键系统目录、格式化文件系统、dd 写块设备、重定向写块设备、关机/重启、fork 炸弹、`kill -9 -1`、下载后管道执行、放宽根目录权限、清空防火墙、账号与提权变更、停关键服务、清历史/日志、清空计划任务。
 - **自定义规则**：关键字（大小写不敏感）或正则，动作可选 `approval`（生成审批单）或 `block`（直接阻止）；命中任意 `block` 规则即整体阻止。
 - **SQL 规则**（可在「拦截规则 → SQL 规则」页逐条启停，状态持久化保存）：共 13 条，覆盖 `UPDATE / DELETE` 缺少 WHERE 或 WHERE 恒真、`MERGE`、`CREATE / ALTER / DROP / TRUNCATE`、`GRANT / REVOKE`、`CALL / EXEC / DO`、`COPY`，默认全部启用并要求人工审批。停用某条规则后，命中该规则的写入不再生成审批单而直接执行（仍受数据源读写模式以及只读/单语句等不可关闭的硬性护栏约束）。
-- **审批流程**：命中 `approval` 规则 → 命令不执行，创建待审批单（默认 300 秒超时）→ 客户端用 `get_approval` 轮询 → 管理员在「审批中心」**批准**后网关执行原命令并回填输出，或**拒绝** → 超时未处理则自动置为 `expired`（拒绝），命令不会执行。
+- **审批流程**：命中 `approval` 规则 → 命令不执行，创建待审批单（默认 300 秒超时，绑定申请令牌、命令 SHA-256 与策略快照）→ 客户端用 `get_approval` 轮询 → 管理员在「审批中心」**批准**时先重校验命令哈希、目标主机/数据源、环境档位、策略快照与申请令牌有效性（禁止自审），全部通过才执行原命令并回填输出，任何变化则拒绝且不执行 → 或**拒绝** → 超时未处理则自动置为 `expired`（拒绝），命令不会执行。
 - **数据库写入审批**：`execute_write` 的 SQL 先经保守词法分析（`sqlguard`）：单语句 `INSERT / UPDATE / DELETE` 且带有效 WHERE 时直接执行并记 `db / exec`；DDL（CREATE/ALTER/DROP/TRUNCATE）、`GRANT/REVOKE`、无 WHERE 或 WHERE 恒真的 UPDATE/DELETE、`MERGE/CALL/COPY` 等危险 SQL 默认生成 `kind=db` 审批单（`status: approval_required` + `approval_id`）。管理员在审批中心卡片上看到「数据库写入」标识、完整 SQL、目标环境/数据源与申请说明，**批准并执行 SQL** 后由网关在目标数据源执行，结果写入 `db_result`；`get_approval` 可查询执行状态与影响行数。
 - 审批超时与审计日志保留天数在 **审批中心** 顶部的「审计与审批策略」卡片中调整（默认收起，点击卡片标题展开/收起）；拦截/审批规则本身仍在 **拦截规则** 页维护。
 

@@ -43,13 +43,21 @@ impl Db {
             decision_note: row.get(21)?,
             error: row.get(22)?,
             result: result.and_then(|s| serde_json::from_str(&s).ok()),
+            requester_token_id: row.get(24)?,
+            command_hash: row.get(25)?,
+            policy_tier_at_request: row.get(26)?,
+            policy_fingerprint_at_request: row.get(27)?,
+            target_fingerprint: row.get(28)?,
+            decided_session_id: row.get(29)?,
         })
     }
 
     const APPROVAL_SELECT: &'static str = r#"
 SELECT id, kind, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
        datasource_id, datasource_name, database, requester, source_ip, justification, command,
-       timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, error, result
+       timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, error, result,
+       requester_token_id, command_hash, policy_tier_at_request, policy_fingerprint_at_request,
+       target_fingerprint, decided_session_id
 FROM approvals
 "#;
 
@@ -59,8 +67,11 @@ FROM approvals
             r#"INSERT INTO approvals (
                 id, kind, created_at, expires_at, status, host_id, host_name, environment_id, environment_name,
                 datasource_id, datasource_name, database, requester, source_ip, justification, command,
-                timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, result, error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"#,
+                timeout_secs, max_output_bytes, matches, decided_at, decided_by, decision_note, result, error,
+                requester_token_id, command_hash, policy_tier_at_request, policy_fingerprint_at_request,
+                target_fingerprint, decided_session_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                      ?25, ?26, ?27, ?28, ?29, ?30)"#,
             params![
                 row.id,
                 row.kind,
@@ -86,6 +97,12 @@ FROM approvals
                 row.decision_note,
                 row.result.as_ref().map(|v| v.to_string()),
                 row.error,
+                row.requester_token_id,
+                row.command_hash,
+                row.policy_tier_at_request,
+                row.policy_fingerprint_at_request,
+                row.target_fingerprint,
+                row.decided_session_id,
             ],
         )?;
         Ok(())

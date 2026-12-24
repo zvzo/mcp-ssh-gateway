@@ -109,6 +109,41 @@ fn approval_audit_detail(approval_id: &str, requested_by: &str) -> Value {
     })
 }
 
+/// Snapshot bound to an approval at request time and re-verified before any
+/// approval can execute its stored command.
+struct ApprovalBinding {
+    requester_token_id: Option<String>,
+    command_hash: Option<String>,
+    policy_tier_at_request: Option<String>,
+    policy_fingerprint_at_request: Option<String>,
+    target_fingerprint: Option<String>,
+}
+
+fn make_binding(
+    state: &AppState,
+    kind: &str,
+    environment_id: Option<&str>,
+    resource_id: &str,
+    command: &str,
+    requester_token_id: &str,
+) -> Result<ApprovalBinding, String> {
+    Ok(ApprovalBinding {
+        requester_token_id: Some(requester_token_id.to_string()),
+        command_hash: Some(ApprovalRow::digest(command)),
+        policy_tier_at_request: Some(
+            crate::policy::tier_for_environment(state.db(), environment_id)
+                .as_str()
+                .to_string(),
+        ),
+        policy_fingerprint_at_request: Some(crate::policy::snapshot_fingerprint(state.db())?),
+        target_fingerprint: Some(ApprovalRow::target_fingerprint(
+            kind,
+            environment_id,
+            resource_id,
+        )),
+    })
+}
+
 /// Create an approval request for a command that matched at least one
 /// approval-action rule. The command is NOT executed here.
 #[allow(clippy::too_many_arguments)]
@@ -118,6 +153,7 @@ pub fn create_approval(
     req: &ExecRequest,
     matches: &[RuleMatch],
     requester: &str,
+    requester_token_id: &str,
     source_ip: Option<&str>,
     justification: Option<&str>,
 ) -> Result<ApprovalView, String> {
@@ -129,6 +165,14 @@ pub fn create_approval(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 1000));
+    let binding = make_binding(
+        state,
+        "ssh",
+        Some(&host.environment_id),
+        &host.id,
+        &req.command,
+        requester_token_id,
+    )?;
     let row = ApprovalRow {
         id: id.clone(),
         kind: "ssh".into(),
@@ -154,6 +198,12 @@ pub fn create_approval(
         decision_note: None,
         result: None,
         error: None,
+        requester_token_id: binding.requester_token_id,
+        command_hash: binding.command_hash,
+        policy_tier_at_request: binding.policy_tier_at_request,
+        policy_fingerprint_at_request: binding.policy_fingerprint_at_request,
+        target_fingerprint: binding.target_fingerprint,
+        decided_session_id: None,
     };
     state
         .db()
@@ -186,6 +236,7 @@ pub fn create_db_approval(
     database: Option<&str>,
     sql: &str,
     requester: &str,
+    requester_token_id: &str,
     source_ip: Option<&str>,
     justification: Option<&str>,
     matches: &[RuleMatch],
@@ -198,6 +249,14 @@ pub fn create_db_approval(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 1000));
+    let binding = make_binding(
+        state,
+        "db",
+        Some(&ds.environment_id),
+        &ds.id,
+        sql,
+        requester_token_id,
+    )?;
     let row = ApprovalRow {
         id: id.clone(),
         kind: "db".into(),
@@ -223,6 +282,12 @@ pub fn create_db_approval(
         decision_note: None,
         result: None,
         error: None,
+        requester_token_id: binding.requester_token_id,
+        command_hash: binding.command_hash,
+        policy_tier_at_request: binding.policy_tier_at_request,
+        policy_fingerprint_at_request: binding.policy_fingerprint_at_request,
+        target_fingerprint: binding.target_fingerprint,
+        decided_session_id: None,
     };
     state
         .db()
@@ -256,6 +321,7 @@ async fn approve_db_approval(
     approver: &str,
     note: Option<&str>,
     source_ip: Option<&str>,
+    revalidated: &Value,
 ) -> Result<ApprovalView, ApprovalActionError> {
     let db = state.db();
     let before = row.clone().into_view();
@@ -314,6 +380,11 @@ async fn approve_db_approval(
                 obj.insert("affected_rows".into(), json!(res.affected_rows));
                 obj.insert("duration_ms".into(), json!(res.duration_ms));
                 obj.insert("action".into(), json!("approved_and_executed"));
+                if let Some(map) = revalidated.as_object() {
+                    for (k, v) in map {
+                        obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
             }
             let ev = approval_audit_base("approved", approver, &before, source_ip)
                 .level("info")
@@ -427,9 +498,127 @@ pub fn list_approvals(
         .map_err(|e| format!("读取审批列表失败：{e}"))
 }
 
+/// Re-check the approval's immutable binding and current target/policy state
+/// after `claim_approval` and before the stored command is executed. Any
+/// failure is fail-closed: the approval is rejected and nothing runs.
+fn revalidate_approval(
+    state: &AppState,
+    row: &ApprovalRow,
+    approver: &str,
+) -> Result<Value, &'static str> {
+    let db = state.db();
+
+    // 1. Separation of duties: an approver must not approve their own request.
+    if approver == row.requester {
+        return Err("self_approval");
+    }
+
+    // 2. All binding fields must be present (legacy rows are fail-closed).
+    let (Some(token_id), Some(expected_hash), Some(tier_at_request), Some(fp_at_request), Some(target_fp)) = (
+        row.requester_token_id.as_deref(),
+        row.command_hash.as_deref(),
+        row.policy_tier_at_request.as_deref(),
+        row.policy_fingerprint_at_request.as_deref(),
+        row.target_fingerprint.as_deref(),
+    ) else {
+        return Err("missing_binding");
+    };
+
+    // 3. Stored command integrity.
+    if ApprovalRow::digest(&row.command) != expected_hash {
+        return Err("hash_mismatch");
+    }
+
+    // 4. Policy state (rules, disabled rules, tiers) is unchanged since request.
+    let current_fp = crate::policy::snapshot_fingerprint(db).map_err(|_| "policy_fingerprint")?;
+    if current_fp != fp_at_request {
+        return Err("policy_changed");
+    }
+
+    // 5. Requester token must still exist and be active.
+    if token_id != "startup-override" {
+        match db.get_mcp_token(token_id) {
+            Ok(Some(token)) if token.enabled && !token.is_expired(Utc::now()) => {}
+            _ => return Err("requester_token_invalid"),
+        }
+    }
+
+    // 6. Re-evaluate target and effective policy (TOCTOU mitigation).
+    if row.kind == "db" {
+        let ds_id = row.datasource_id.as_deref().ok_or("missing_target")?;
+        let ds = db
+            .get_datasource(ds_id)
+            .map_err(|_| "target_lookup_failed")?
+            .ok_or("target_missing")?;
+        if !ds.enabled
+            || ds.mode != "readwrite"
+            || ds.environment_id != row.environment_id.as_deref().unwrap_or("")
+        {
+            return Err("target_changed");
+        }
+        let actual_fp = ApprovalRow::target_fingerprint("db", Some(&ds.environment_id), &ds.id);
+        if actual_fp != target_fp {
+            return Err("target_changed");
+        }
+        if crate::policy::tier_for_environment(db, Some(&ds.environment_id)).as_str()
+            != tier_at_request
+        {
+            return Err("policy_tier_changed");
+        }
+        let assessment =
+            crate::sqlguard::assess_with_db(db, &row.command).map_err(|_| "sql_parse_failed")?;
+        if !assessment.is_write || !assessment.requires_approval {
+            return Err("sql_no_longer_requires_approval");
+        }
+    } else {
+        let host = db
+            .get_host_row(&row.host_id)
+            .map_err(|_| "target_lookup_failed")?
+            .ok_or("target_missing")?;
+        if !host.enabled || host.environment_id != row.environment_id.as_deref().unwrap_or("") {
+            return Err("target_changed");
+        }
+        let actual_fp = ApprovalRow::target_fingerprint("ssh", Some(&host.environment_id), &host.id);
+        if actual_fp != target_fp {
+            return Err("target_changed");
+        }
+        if crate::policy::tier_for_environment(db, Some(&host.environment_id)).as_str()
+            != tier_at_request
+        {
+            return Err("policy_tier_changed");
+        }
+        let matches =
+            crate::policy::evaluate_for_env(db, Some(&host.environment_id), &row.command)
+                .map_err(|_| "policy_evaluation_failed")?;
+        if matches
+            .iter()
+            .any(|m| m.action == crate::models::RuleAction::Block)
+        {
+            return Err("policy_blocks_command");
+        }
+        if !matches
+            .iter()
+            .any(|m| m.action == crate::models::RuleAction::Approval)
+        {
+            return Err("policy_no_longer_requires_approval");
+        }
+    }
+
+    Ok(json!({
+        "revalidated": true,
+        "command_hash": expected_hash,
+        "policy_tier_at_request": tier_at_request,
+        "policy_fingerprint_at_request": fp_at_request,
+        "target_fingerprint": target_fp,
+        "requester_token_id": token_id,
+    }))
+}
+
 /// Approve a pending request AND execute its exact stored command. The pending
 /// state is claimed atomically, so double clicks or concurrent requests can
-/// never execute twice. If execution fails, the approval ends in `failed`.
+/// never execute twice. Before execution the stored binding, target and policy
+/// state are re-evaluated; any mismatch rejects the approval without running.
+/// If execution fails, the approval ends in `failed`.
 pub async fn approve_approval(
     state: &AppState,
     id: &str,
@@ -478,6 +667,38 @@ pub async fn approve_approval(
         };
     }
 
+    // Re-validate the stored binding and current policy/target state after the
+    // atomic claim. On any mismatch, reject without executing.
+    let revalidated = match revalidate_approval(state, &row, approver) {
+        Ok(detail) => detail,
+        Err(reason) => {
+            let message = format!("审批重评估未通过（{reason}），命令未执行");
+            if let Err(e) =
+                db.finalize_approval(id, ApprovalStatus::Rejected, None, Some(&message))
+            {
+                tracing::error!("failed to finalize invalidated approval {id}: {e}");
+            }
+            let mut detail = approval_audit_detail(id, &row.requester);
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert("decided_by".into(), json!(approver));
+                obj.insert("action".into(), json!("approval_invalidated"));
+                obj.insert("reason".into(), json!(reason));
+                obj.insert("revalidated".into(), json!(false));
+            }
+            let view = row.clone().into_view();
+            let ev = approval_audit_base("revalidated", approver, &view, source_ip)
+                .level("warn")
+                .status("denied")
+                .detail(detail);
+            let _ = db.insert_audit(&ev);
+            return db
+                .get_approval(id)
+                .map_err(|e| ApprovalActionError::Internal(format!("读取审批单失败：{e}")))?
+                .map(ApprovalRow::into_view)
+                .ok_or(ApprovalActionError::NotFound);
+        }
+    };
+
     let note = note
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -487,7 +708,8 @@ pub async fn approve_approval(
     }
 
     if row.kind == "db" {
-        return approve_db_approval(state, &row, approver, note.as_deref(), source_ip).await;
+        return approve_db_approval(state, &row, approver, note.as_deref(), source_ip, &revalidated)
+            .await;
     }
 
     let req = ExecRequest {
@@ -531,6 +753,11 @@ pub async fn approve_approval(
                 obj.insert("timed_out".into(), json!(exec.timed_out));
                 obj.insert("duration_ms".into(), json!(exec.duration_ms));
                 obj.insert("action".into(), json!("approved_and_executed"));
+                if let Some(map) = revalidated.as_object() {
+                    for (k, v) in map {
+                        obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
             }
             let level = if exec.timed_out { "warn" } else { "info" };
             let ev = approval_audit_base("approved", approver, &before, source_ip)

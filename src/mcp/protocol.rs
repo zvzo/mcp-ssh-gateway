@@ -169,7 +169,7 @@ pub async fn dispatch_request(
                 return Ok(value);
             }
             let (result, already_audited) =
-                match dispatch_tool(state, actor, source_ip, &tool_name, &args).await {
+                match dispatch_tool(state, auth, source_ip, &tool_name, &args).await {
                     Ok((value, audited)) => (Ok(value), audited),
                     Err(e) => (Err(e), false),
                 };

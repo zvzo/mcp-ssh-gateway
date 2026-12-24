@@ -20,7 +20,7 @@ const INSTRUCTIONS_PREFIX: &str = "SSH MCP Gateway 提供多环境、多主机�
 以及受控的数据库只读查询与写入。\
 SSH：使用 ssh_exec 执行命令：host 传主机名或主机 ID（跨环境重名时用 environment 指定环境，或写成 \"环境/主机\"）。\
 所有命令都会经过危险指令规则引擎：命中人工审批规则时 ssh_exec 不会执行命令，而是返回 status=approval_required 与 approval_id；\
-请稍后调用 get_approval 查询，人工在管理界面批准后系统会自动执行原命令并返回 stdout/stderr/exit_code，超时未处理将自动拒绝（status=expired）；\
+请稍后调用 get_approval 查询（仅能查询本令牌自己创建的审批单），人工在管理界面批准后系统会自动执行原命令并返回 stdout/stderr/exit_code，超时未处理将自动拒绝（status=expired）；\
 命中直接阻止规则时返回 status=blocked，不要尝试绕过。\
 数据库：先用 list_datasources 查看数据源（只读/读写模式、允许的数据库、脱敏列），再按需调用 list_databases、list_tables、describe_table。\
 query_readonly 只允许单条只读查询（SELECT / SHOW / DESCRIBE / EXPLAIN），有行数上限、超时与脱敏保护。\

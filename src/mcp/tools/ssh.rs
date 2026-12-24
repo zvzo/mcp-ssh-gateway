@@ -1,8 +1,6 @@
 //! SSH and shared gateway tools.
 
-use crate::audit::truncate_chars;
 use crate::audit::AuditEvent;
-use crate::audit::AuditFilter;
 use crate::db::HostRow;
 use crate::gateway::audit_policy_alert;
 use crate::gateway::create_approval;
@@ -190,6 +188,7 @@ pub(super) fn tool_host_status(state: &AppState, args: &Value) -> Result<Value, 
 pub(super) async fn tool_ssh_exec(
     state: &AppState,
     actor: &str,
+    token_id: &str,
     source_ip: Option<&str>,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
@@ -251,6 +250,7 @@ pub(super) async fn tool_ssh_exec(
             return Ok(handle_dangerous_match(
                 state,
                 actor,
+                token_id,
                 source_ip,
                 &host,
                 &command,
@@ -331,6 +331,7 @@ pub(super) async fn tool_ssh_exec(
 fn handle_dangerous_match(
     state: &AppState,
     actor: &str,
+    token_id: &str,
     source_ip: Option<&str>,
     host: &HostRow,
     command: &str,
@@ -401,7 +402,16 @@ fn handle_dangerous_match(
         timeout_secs,
         max_output_bytes,
     };
-    match create_approval(state, host, &req, &matches, actor, source_ip, justification) {
+    match create_approval(
+        state,
+        host,
+        &req,
+        &matches,
+        actor,
+        token_id,
+        source_ip,
+        justification,
+    ) {
         Ok(view) => {
             let rule_names: Vec<String> = matches
                 .iter()
@@ -510,104 +520,4 @@ pub(super) async fn tool_reconnect_host(
             ))
         }
     }
-}
-
-pub(super) fn tool_list_audit_logs(state: &AppState, args: &Value) -> Result<Value, RpcError> {
-    let limit = optional_u64(args, "limit", 20, 1, 100)?;
-    let offset = optional_u64(args, "offset", 0, 0, 1_000_000)?;
-    let category = optional_string(args, "category")?;
-    let status = optional_string(args, "status")?;
-    let environment = optional_string(args, "environment")?;
-    let host = optional_string(args, "host")?;
-
-    let env_row = if let Some(env_q) = environment.as_deref() {
-        let envs = state
-            .db()
-            .list_environments()
-            .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("读取环境失败：{e}")))?;
-        match envs
-            .into_iter()
-            .find(|e| e.id == env_q || e.name.eq_ignore_ascii_case(env_q.trim()))
-        {
-            Some(e) => Some(e),
-            None => {
-                let msg = format!("未找到环境：{env_q}");
-                return Ok(tool_err(
-                    &msg,
-                    json!({"status": "error", "error": msg, "logs": []}),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut host_id = None;
-    if let Some(host_q) = host.as_deref() {
-        let env_name = env_row.as_ref().map(|e| e.name.as_str());
-        match state.db().find_host(host_q, env_name) {
-            Ok(h) => host_id = Some(h.id),
-            Err(e) => {
-                let msg = lookup_error_text(e);
-                return Ok(tool_err(
-                    &msg,
-                    json!({"status": "error", "error": msg, "logs": []}),
-                ));
-            }
-        }
-    }
-
-    let filter = AuditFilter {
-        category,
-        status,
-        level: None,
-        environment_id: env_row.map(|e| e.id),
-        host_id,
-        q: None,
-        since: None,
-        limit: Some(limit as i64),
-        offset: Some(offset as i64),
-    };
-    let page = state
-        .db()
-        .query_audit(&filter)
-        .map_err(|e| RpcError::new(INTERNAL_ERROR, format!("查询审计日志失败：{e}")))?;
-    let mut lines = Vec::new();
-    for log in &page.items {
-        lines.push(format!(
-            "#{} {} [{}] {}.{} status={} actor={} host={}{}",
-            log.id,
-            log.ts,
-            log.level,
-            log.category,
-            log.action,
-            log.status,
-            log.actor,
-            log.host_name.as_deref().unwrap_or("-"),
-            log.command
-                .as_ref()
-                .map(|c| format!(" cmd={}", truncate_chars(c, 120)))
-                .unwrap_or_default()
-        ));
-    }
-    let text = if lines.is_empty() {
-        "没有符合条件的审计日志。".to_string()
-    } else {
-        format!(
-            "共 {} 条，返回第 {} 条起 {} 条：\n{}",
-            page.total,
-            offset + 1,
-            page.items.len(),
-            lines.join("\n")
-        )
-    };
-    Ok(tool_ok(
-        text,
-        json!({
-            "total": page.total,
-            "limit": page.limit,
-            "offset": page.offset,
-            "logs": page.items,
-        }),
-    ))
 }

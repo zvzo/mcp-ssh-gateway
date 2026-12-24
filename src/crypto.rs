@@ -149,10 +149,16 @@ pub fn generate_token(prefix: &str, bytes: usize) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(random_bytes(bytes)))
 }
 
+/// Hex-encoded SHA-256 of arbitrary bytes. Used for token hashes, approval
+/// command digests and policy-state fingerprints.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
 /// Hex-encoded SHA-256 of a high-entropy token, stored instead of the raw
 /// value so tokens can be verified without keeping recoverable plaintext.
 pub fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    sha256_hex(token.as_bytes())
 }
 
 /// HMAC-style fingerprint for tokens kept in logs (never the raw token).

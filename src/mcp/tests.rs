@@ -17,6 +17,8 @@ use super::{
 
 fn test_mcp_auth() -> McpAuth {
     McpAuth {
+        token_id: "test-token".into(),
+        is_bootstrap: false,
         token_name: "test".into(),
         actor: "mcp".into(),
         scopes: crate::models::ALL_TOKEN_SCOPES
@@ -55,10 +57,13 @@ fn tools_list_has_unique_names_and_required_exec_fields() {
         "list_environments",
         "host_status",
         "reconnect_host",
-        "list_audit_logs",
     ] {
         assert!(names.contains(&name), "missing tool {name}");
     }
+    assert!(
+        !names.contains(&"list_audit_logs"),
+        "audit logs are management-plane only"
+    );
     let mut sorted = names.clone();
     sorted.sort_unstable();
     sorted.dedup();
@@ -138,10 +143,6 @@ fn tool_summary_describes_arguments() {
     assert_eq!(
         mcp_tool_summary("get_approval", &json!({"approval_id": "apr_123"})),
         "approval_id=apr_123"
-    );
-    assert_eq!(
-        mcp_tool_summary("list_audit_logs", &json!({})),
-        "查询审计日志"
     );
     let with_cmd = mcp_tool_summary("ssh_exec", &json!({"host": "app-1", "command": "uname -a"}));
     assert_eq!(with_cmd, "host=app-1 command=uname -a");
@@ -276,6 +277,8 @@ fn tools_and_access_are_scoped_by_endpoint_and_token_scopes() {
     assert!(!read_tools.contains(&"execute_write".to_string()));
 
     let db_auth = McpAuth {
+        token_id: "reader-token".into(),
+        is_bootstrap: false,
         token_name: "reader".into(),
         actor: "mcp:reader".into(),
         scopes: read_only,
@@ -359,13 +362,27 @@ async fn sqlite_db_tools_query_write_scope_and_approval_flow() {
     state.db().insert_datasource(&ro).unwrap();
     state.db().insert_datasource(&rw).unwrap();
 
+    // Use a real stored token so approval binding and requester-token validity
+    // checks are exercised end to end.
+    let (_, token_view) = state.create_mcp_token("test", None, None).unwrap();
+    let auth = McpAuth {
+        token_id: token_view.id,
+        is_bootstrap: false,
+        actor: format!("mcp:{}", token_view.name),
+        token_name: token_view.name,
+        scopes: crate::models::ALL_TOKEN_SCOPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
     let call = |name: &'static str, args: Value| {
         let state = state.clone();
+        let auth = auth.clone();
         async move {
             let params = json!({"name": name, "arguments": args});
             let value = dispatch_request(
                 &state,
-                &test_mcp_auth(),
+                &auth,
                 McpEndpoint::All,
                 Some("127.0.0.1"),
                 "tools/call",
@@ -523,6 +540,8 @@ async fn sqlite_db_tools_query_write_scope_and_approval_flow() {
 
     // A token with only db:read cannot call execute_write.
     let reader = McpAuth {
+        token_id: "reader-token".into(),
+        is_bootstrap: false,
         token_name: "reader".into(),
         actor: "mcp:reader".into(),
         scopes: vec![SCOPE_DB_READ.to_string()],
@@ -607,7 +626,7 @@ async fn every_registered_tool_has_a_dispatch_branch() {
     let state = gw.state;
     for spec in TOOL_SPECS {
         if let Err(err) =
-            super::tools::dispatch_tool(&state, "test", None, spec.name, &json!({})).await
+            super::tools::dispatch_tool(&state, &test_mcp_auth(), None, spec.name, &json!({})).await
         {
             assert!(
                 !err.message.contains("未知工具"),
@@ -617,5 +636,208 @@ async fn every_registered_tool_has_a_dispatch_branch() {
             );
         }
     }
+    state.shutdown().await;
+}
+
+async fn call_get_approval(
+    state: &crate::gateway::AppState,
+    auth: &McpAuth,
+    id: &str,
+) -> Value {
+    let params = json!({"name": "get_approval", "arguments": {"approval_id": id}});
+    dispatch_request(
+        state,
+        auth,
+        McpEndpoint::All,
+        Some("127.0.0.1"),
+        "tools/call",
+        &params,
+    )
+    .await
+    .unwrap()
+}
+
+fn dummy_ssh_host(env_id: &str) -> HostRow {
+    HostRow {
+        id: crate::db::new_id(),
+        environment_id: env_id.into(),
+        environment_name: "prod".into(),
+        name: "web-1".into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        username: "root".into(),
+        auth_type: "password".into(),
+        password_enc: None,
+        private_key_enc: None,
+        passphrase_enc: None,
+        host_key_policy: "accept_new".into(),
+        host_key_fingerprint: None,
+        keepalive_interval_secs: 30,
+        keepalive_max_missed: 3,
+        connect_timeout_secs: 1,
+        max_sessions: 4,
+        auto_connect: false,
+        enabled: true,
+        description: None,
+        created_at: crate::db::now_iso(),
+        updated_at: crate::db::now_iso(),
+    }
+}
+
+#[tokio::test]
+async fn get_approval_is_scoped_to_requesting_token() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let runtime = crate::gateway::RuntimeConfig {
+        data_dir: dir.path().join("gateway"),
+        bind: "127.0.0.1:0".into(),
+        ui_enabled: true,
+        public_url: None,
+        cookie_secure: false,
+    };
+    std::fs::create_dir_all(&runtime.data_dir).unwrap();
+    let gw = crate::gateway::Gateway::init(crate::gateway::InitOptions {
+        runtime,
+        startup_admin_password: Some("test-password-123".into()),
+        mcp_token_override: None,
+    })
+    .await
+    .unwrap();
+    let state = gw.state;
+    let (_, token_a) = state.create_mcp_token("token-a", None, None).unwrap();
+    let (_, token_b) = state.create_mcp_token("token-b", None, None).unwrap();
+    let env = state.db().create_environment("prod", None).unwrap();
+    let host = dummy_ssh_host(&env.id);
+    state.db().insert_host(&host).unwrap();
+    let matches = vec![crate::models::RuleMatch {
+        rule_id: "builtin.rm_rf_system_root".into(),
+        rule_name: "递归删除关键系统目录".into(),
+        description: "test".into(),
+        severity: crate::models::RuleSeverity::Critical,
+        action: crate::models::RuleAction::Approval,
+        matched_text: "rm -rf /".into(),
+        builtin: true,
+        downgraded_from: None,
+    }];
+    let view = crate::gateway::create_approval(
+        &state,
+        &host,
+        &crate::models::ExecRequest::new("rm -rf /"),
+        &matches,
+        "mcp:token-a",
+        &token_a.id,
+        None,
+        None,
+    )
+    .unwrap();
+    let auth_a = McpAuth {
+        token_id: token_a.id.clone(),
+        is_bootstrap: false,
+        token_name: token_a.name,
+        actor: "mcp:token-a".into(),
+        scopes: crate::models::ALL_TOKEN_SCOPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    let auth_b = McpAuth {
+        token_id: token_b.id.clone(),
+        is_bootstrap: false,
+        token_name: token_b.name,
+        actor: "mcp:token-b".into(),
+        scopes: crate::models::ALL_TOKEN_SCOPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+
+    // Owner can read the command and status.
+    let own = call_get_approval(&state, &auth_a, &view.id).await;
+    assert_eq!(own["structuredContent"]["status"], json!("pending"));
+    assert_eq!(own["structuredContent"]["command"], json!("rm -rf /"));
+
+    // Another token gets an indistinguishable not_found response (only the
+    // caller-supplied approval_id is echoed, no command/SQL/result fields).
+    let foreign = call_get_approval(&state, &auth_b, &view.id).await;
+    let missing = call_get_approval(&state, &auth_b, "no-such-approval").await;
+    assert_eq!(foreign["structuredContent"]["status"], json!("not_found"));
+    assert_eq!(foreign["structuredContent"]["executed"], json!(false));
+    assert_eq!(
+        foreign["structuredContent"]["status"],
+        missing["structuredContent"]["status"]
+    );
+    for key in ["command", "sql", "result", "db_result", "matches"] {
+        assert!(foreign["structuredContent"].get(key).is_none(), "{key} leaked");
+    }
+
+    // Legacy rows without a token binding are fail-closed on the tool surface.
+    let mut legacy = state.db().get_approval(&view.id).unwrap().unwrap();
+    legacy.id = crate::db::new_id();
+    legacy.requester_token_id = None;
+    state.db().insert_approval(&legacy).unwrap();
+    let legacy_res = call_get_approval(&state, &auth_a, &legacy.id).await;
+    assert_eq!(legacy_res["structuredContent"]["status"], json!("not_found"));
+
+    let page = state
+        .db()
+        .query_audit(&AuditFilter {
+            category: Some("security".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(page.items.iter().any(|a| {
+        a.action == "mcp.forbidden"
+            && a.detail
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                == Some("approval_not_owned")
+    }));
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_logs_are_not_exposed_as_mcp_tool() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let runtime = crate::gateway::RuntimeConfig {
+        data_dir: dir.path().join("gateway"),
+        bind: "127.0.0.1:0".into(),
+        ui_enabled: true,
+        public_url: None,
+        cookie_secure: false,
+    };
+    std::fs::create_dir_all(&runtime.data_dir).unwrap();
+    let gw = crate::gateway::Gateway::init(crate::gateway::InitOptions {
+        runtime,
+        startup_admin_password: Some("test-password-123".into()),
+        mcp_token_override: None,
+    })
+    .await
+    .unwrap();
+    let state = gw.state;
+    let err = dispatch_request(
+        &state,
+        &test_mcp_auth(),
+        McpEndpoint::All,
+        None,
+        "tools/call",
+        &json!({"name": "list_audit_logs", "arguments": {}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("未知工具"));
+    let list = dispatch_request(
+        &state,
+        &test_mcp_auth(),
+        McpEndpoint::All,
+        None,
+        "tools/list",
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert!(!list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "list_audit_logs"));
     state.shutdown().await;
 }

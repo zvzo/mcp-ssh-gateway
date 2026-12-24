@@ -1,8 +1,10 @@
 //! Tools shared by both SSH and database endpoints.
 
 use crate::audit::truncate_chars;
+use crate::audit::AuditEvent;
 use crate::gateway::refresh_approval;
 use crate::gateway::AppState;
+use crate::gateway::McpAuth;
 use crate::models::ApprovalStatus;
 use crate::models::ApprovalView;
 use crate::models::ExecOutcome;
@@ -118,20 +120,48 @@ pub(super) fn approval_structured(view: &ApprovalView) -> Value {
     structured
 }
 
-pub(super) fn tool_get_approval(state: &AppState, args: &Value) -> Result<Value, RpcError> {
+fn approval_not_found(id: &str) -> Result<Value, RpcError> {
+    let msg = format!("审批单不存在：{id}");
+    Ok(tool_err(
+        &msg,
+        json!({"status": "not_found", "approval_id": id, "error": msg, "executed": false}),
+    ))
+}
+
+pub(super) fn tool_get_approval(
+    state: &AppState,
+    auth: &McpAuth,
+    source_ip: Option<&str>,
+    args: &Value,
+) -> Result<Value, RpcError> {
     let id = required_string(args, "approval_id")?;
-    let view = match refresh_approval(state, id.trim()) {
+    let id = id.trim();
+    // Ownership is checked on the raw row before any command/SQL/output is
+    // rendered. Legacy rows without a binding token_id and other tokens'
+    // approvals both return the same `not_found` response to avoid existence
+    // enumeration.
+    let row = match state.db().get_approval(id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return approval_not_found(id),
+        Err(e) => return Err(RpcError::new(INTERNAL_ERROR, format!("读取审批单失败：{e}"))),
+    };
+    if row.requester_token_id.as_deref() != Some(auth.token_id.as_str()) {
+        let ev = AuditEvent::new("security", "mcp.forbidden", &auth.actor)
+            .level("warn")
+            .status("denied")
+            .source_ip(source_ip.map(str::to_string))
+            .detail(json!({
+                "tool": "get_approval",
+                "approval_id": id,
+                "reason": "approval_not_owned",
+            }));
+        let _ = state.db().insert_audit(&ev);
+        return approval_not_found(id);
+    }
+    let view = match refresh_approval(state, id) {
         Ok(Some(v)) => v,
-        Ok(None) => {
-            let msg = format!("审批单不存在：{id}");
-            return Ok(tool_err(
-                &msg,
-                json!({"status": "not_found", "approval_id": id, "error": msg, "executed": false}),
-            ));
-        }
-        Err(e) => {
-            return Err(RpcError::new(INTERNAL_ERROR, e));
-        }
+        Ok(None) => return approval_not_found(id),
+        Err(e) => return Err(RpcError::new(INTERNAL_ERROR, e)),
     };
     let structured = approval_structured(&view);
     let is_db = view.kind == "db";

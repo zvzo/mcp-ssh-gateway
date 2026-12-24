@@ -117,9 +117,41 @@ pub struct ApprovalRow {
     pub decision_note: Option<String>,
     pub result: Option<Value>,
     pub error: Option<String>,
+    // --- P0 approval binding (NULL on pre-upgrade rows) ---
+    /// ID of the MCP token that requested this approval. Used for tool-surface
+    /// ownership checks; never derived from the display-only `requester` name.
+    pub requester_token_id: Option<String>,
+    /// SHA-256 of `command` at request time, checked again before execution.
+    pub command_hash: Option<String>,
+    /// Environment policy tier at request time.
+    pub policy_tier_at_request: Option<String>,
+    /// Restart-stable digest of effective policy state at request time.
+    pub policy_fingerprint_at_request: Option<String>,
+    /// Binding of target resource (host/datasource + environment).
+    pub target_fingerprint: Option<String>,
+    pub decided_session_id: Option<String>,
 }
 
 impl ApprovalRow {
+    /// Compute the SHA-256 digest of an approval command/payload.
+    pub fn digest(command: &str) -> String {
+        crate::crypto::sha256_hex(command.as_bytes())
+    }
+
+    /// Stable fingerprint of the approval's target resource so a host or
+    /// datasource reassignment between request and approval is detected.
+    pub fn target_fingerprint(
+        kind: &str,
+        environment_id: Option<&str>,
+        resource_id: &str,
+    ) -> String {
+        let payload = format!(
+            "smg-target-v1|{kind}|{}|{resource_id}",
+            environment_id.unwrap_or("")
+        );
+        crate::crypto::sha256_hex(payload.as_bytes())
+    }
+
     pub fn into_view(self) -> ApprovalView {
         let status = ApprovalStatus::parse(&self.status).unwrap_or(ApprovalStatus::Pending);
         let matches: Vec<RuleMatch> = serde_json::from_value(self.matches).unwrap_or_default();

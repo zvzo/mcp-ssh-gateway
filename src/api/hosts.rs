@@ -651,6 +651,7 @@ pub(super) async fn quick_exec(
                 &req,
                 &matches,
                 "admin",
+                "admin",
                 auth.source_ip.as_deref(),
                 Some("来自管理界面「快速执行」，命中危险指令规则，需在审批中心确认"),
             )

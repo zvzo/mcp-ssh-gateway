@@ -401,6 +401,15 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         Self::ensure_column(&conn, "approvals", "datasource_id", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "datasource_name", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "database", "TEXT")?;
+        // P0 approval binding: requester identity, command integrity and
+        // policy state snapshot. Legacy rows keep NULL and are fail-closed on
+        // the MCP tool surface (management API remains able to inspect them).
+        Self::ensure_column(&conn, "approvals", "requester_token_id", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "command_hash", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "policy_tier_at_request", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "policy_fingerprint_at_request", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "target_fingerprint", "TEXT")?;
+        Self::ensure_column(&conn, "approvals", "decided_session_id", "TEXT")?;
         Ok(())
     }
 

@@ -110,7 +110,7 @@ pub fn tools_json() -> Value {
         {
             "name": "get_approval",
             "title": "查询审批单",
-            "description": "查询危险命令审批单的状态与执行结果。状态：pending（等待人工处理）、approving（已批准，执行中）、approved（已批准并执行，result 内含 stdout/stderr/exit_code）、failed（批准后执行失败）、rejected（人工拒绝）、expired（超时未处理，系统自动拒绝）。命令未执行前不会产生副作用。",
+            "description": "查询当前令牌自己申请的危险命令审批单状态与执行结果（只能查询本令牌创建的审批单）。状态：pending（等待人工处理）、approving（已批准，执行中）、approved（已批准并执行，result 内含 stdout/stderr/exit_code）、failed（批准后执行失败）、rejected（人工拒绝）、expired（超时未处理，系统自动拒绝）。命令未执行前不会产生副作用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -146,30 +146,6 @@ pub fn tools_json() -> Value {
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": true
-            }
-        },
-        {
-            "name": "list_audit_logs",
-            "title": "查询审计日志",
-            "description": "按条件查询网关审计日志（命令执行、连接事件、审批、配置变更等）。只读操作。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-                    "offset": {"type": "integer", "minimum": 0, "default": 0},
-                    "category": {"type": "string", "description": "ssh / approval / policy / mcp / config / auth / security / system"},
-                    "status": {"type": "string", "description": "success / error / denied / pending"},
-                    "environment": {"type": "string", "description": "环境名称或 ID"},
-                    "host": {"type": "string", "description": "主机名、主机 ID 或 \"环境/主机\""}
-                },
-                "additionalProperties": false
-            },
-            "annotations": {
-                "title": "查询审计日志",
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
             }
         },
         {

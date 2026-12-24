@@ -547,6 +547,7 @@ pub(super) async fn tool_query_readonly(
 pub(super) async fn tool_execute_write(
     state: &AppState,
     actor: &str,
+    token_id: &str,
     source_ip: Option<&str>,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
@@ -616,6 +617,7 @@ pub(super) async fn tool_execute_write(
                 effective_db.as_deref(),
                 &sql,
                 actor,
+                token_id,
                 source_ip,
                 justification.as_deref(),
                 &matches,

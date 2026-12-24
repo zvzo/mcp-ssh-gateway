@@ -23,6 +23,10 @@ use super::{
 use tempfile::TempDir;
 
 async fn test_state() -> (TempDir, AppState) {
+    test_state_with_override(Some("test-token-1234567890".into())).await
+}
+
+async fn test_state_with_override(mcp_token_override: Option<String>) -> (TempDir, AppState) {
     let dir = TempDir::new().unwrap();
     let runtime = RuntimeConfig {
         data_dir: dir.path().to_path_buf(),
@@ -34,7 +38,7 @@ async fn test_state() -> (TempDir, AppState) {
     let gw = Gateway::init(InitOptions {
         runtime,
         startup_admin_password: Some("test-password-123".into()),
-        mcp_token_override: Some("test-token-1234567890".into()),
+        mcp_token_override,
     })
     .await
     .unwrap();
@@ -471,6 +475,7 @@ fn approval_request_approve_and_reject_flow() {
         &req,
         &[rule_match()],
         "mcp",
+        "token-test",
         Some("127.0.0.1"),
         Some("cleanup"),
     )
@@ -487,7 +492,17 @@ fn approval_request_approve_and_reject_flow() {
     }
 
     // --- Expiry path (no human action) ---
-    let view2 = create_approval(&state, &host, &req, &[rule_match()], "mcp", None, None).unwrap();
+    let view2 = create_approval(
+        &state,
+        &host,
+        &req,
+        &[rule_match()],
+        "mcp",
+        "token-test",
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(view2.status, ApprovalStatus::Pending);
     // Insert an overdue pending request whose deadline is already in the past.
     let past = format_iso(Utc::now() - chrono::Duration::seconds(5));
@@ -517,6 +532,12 @@ fn approval_request_approve_and_reject_flow() {
         decision_note: None,
         result: None,
         error: None,
+        requester_token_id: Some("token-test".into()),
+        command_hash: Some(ApprovalRow::digest("rm -rf /")),
+        policy_tier_at_request: Some("strict".into()),
+        policy_fingerprint_at_request: None,
+        target_fingerprint: None,
+        decided_session_id: None,
     };
     state.db().insert_approval(&overdue).unwrap();
     let expired = expire_due_approvals_once(&state).unwrap();
@@ -591,4 +612,167 @@ fn policy_alert_audit_records_tier_and_downgrade() {
     assert_eq!(detail["environment_tier"], "strict");
     assert_eq!(detail["rule_ids"][0], "builtin.tunnel_or_forward");
     assert_eq!(detail["matches"][0]["downgraded_from"], "approval");
+}
+
+/// Create a pending approval bound to a real stored token, so approval
+/// revalidation exercises the same path as production MCP requests.
+fn bound_approval(state: &AppState, host: &HostRow, command: &str) -> (String, String) {
+    let (_, token) = state
+        .create_mcp_token(&format!("requester-{}", &new_id()[..8]), None, None)
+        .unwrap();
+    let req = ExecRequest::new(command);
+    let view = create_approval(
+        state,
+        host,
+        &req,
+        &[rule_match()],
+        "mcp:requester",
+        &token.id,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(view.status, ApprovalStatus::Pending);
+    (view.id, token.id)
+}
+
+fn assert_invalidated(state: &AppState, view: &crate::models::ApprovalView, reason: &str) {
+    assert_eq!(view.status, ApprovalStatus::Rejected, "reason: {reason}");
+    assert!(
+        view.error.as_deref().unwrap_or("").contains(reason),
+        "expected error to contain {reason}, got {:?}",
+        view.error
+    );
+    let page = state
+        .db()
+        .query_audit(&crate::audit::AuditFilter {
+            category: Some("approval".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        page.items.iter().any(|a| {
+            a.action == "revalidated"
+                && a.detail.as_ref().and_then(|d| d["reason"].as_str()) == Some(reason)
+        }),
+        "missing approval.revalidated audit for {reason}"
+    );
+}
+
+#[test]
+fn approval_revalidation_is_fail_closed() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, state) = rt.block_on(test_state_with_override(None));
+    let env = state.db().create_environment("prod", None).unwrap();
+    let host = dummy_host(&env.id);
+    state.db().insert_host(&host).unwrap();
+    let command = "rm -rf /";
+
+    // Self-approval is forbidden.
+    let (id, _) = bound_approval(&state, &host, command);
+    let view = rt
+        .block_on(approve_approval(&state, &id, "mcp:requester", None, None))
+        .unwrap();
+    assert_invalidated(&state, &view, "self_approval");
+
+    // Command hash mismatch (stored command tampered after request).
+    let (_, token) = state.create_mcp_token("tamper", None, None).unwrap();
+    let mut tampered = ApprovalRow {
+        id: new_id(),
+        kind: "ssh".into(),
+        created_at: now_iso(),
+        expires_at: format_iso(Utc::now() + chrono::Duration::seconds(300)),
+        status: "pending".into(),
+        host_id: host.id.clone(),
+        host_name: host.name.clone(),
+        environment_id: Some(host.environment_id.clone()),
+        environment_name: Some(host.environment_name.clone()),
+        datasource_id: None,
+        datasource_name: None,
+        database: None,
+        requester: "mcp:tamper".into(),
+        source_ip: None,
+        justification: None,
+        command: command.into(),
+        timeout_secs: 30,
+        max_output_bytes: 1024,
+        matches: serde_json::to_value([rule_match()]).unwrap(),
+        decided_at: None,
+        decided_by: None,
+        decision_note: None,
+        result: None,
+        error: None,
+        requester_token_id: Some(token.id.clone()),
+        command_hash: Some("deadbeef".into()),
+        policy_tier_at_request: Some("strict".into()),
+        policy_fingerprint_at_request: Some(crate::policy::snapshot_fingerprint(state.db()).unwrap()),
+        target_fingerprint: Some(ApprovalRow::target_fingerprint(
+            "ssh",
+            Some(&host.environment_id),
+            &host.id,
+        )),
+        decided_session_id: None,
+    };
+    // A valid binding passes revalidation and reaches execution (the dummy
+    // host has no SSH listener, so execution fails rather than being rejected).
+    tampered.command_hash = Some(ApprovalRow::digest(command));
+    state.db().insert_approval(&tampered).unwrap();
+    let view = rt
+        .block_on(approve_approval(&state, &tampered.id, "admin", None, None))
+        .unwrap();
+    assert_eq!(view.status, ApprovalStatus::Failed);
+
+    // Now corrupt the command digest on a fresh pending row.
+    tampered.id = new_id();
+    tampered.status = "pending".into();
+    tampered.command_hash = Some("deadbeef".into());
+    state.db().insert_approval(&tampered).unwrap();
+    let view = rt
+        .block_on(approve_approval(&state, &tampered.id, "admin", None, None))
+        .unwrap();
+    assert_invalidated(&state, &view, "hash_mismatch");
+
+    // Policy tier / rules changed after request.
+    let (id, _) = bound_approval(&state, &host, command);
+    state
+        .db()
+        .update_environment_policy(&env.id, crate::models::PolicyTier::Relaxed)
+        .unwrap();
+    let view = rt
+        .block_on(approve_approval(&state, &id, "admin", None, None))
+        .unwrap();
+    let reason = view.error.as_deref().unwrap();
+    assert!(
+        reason.contains("policy_changed") || reason.contains("policy_tier_changed"),
+        "unexpected reason: {reason}"
+    );
+
+    // Requester token disabled after request (on a fresh strict environment).
+    let env2 = state.db().create_environment("prod2", None).unwrap();
+    let host2 = dummy_host(&env2.id);
+    state.db().insert_host(&host2).unwrap();
+    let (id, token_id) = bound_approval(&state, &host2, command);
+    state
+        .update_mcp_token(
+            &token_id,
+            TokenUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let view = rt
+        .block_on(approve_approval(&state, &id, "admin", None, None))
+        .unwrap();
+    assert_invalidated(&state, &view, "requester_token_invalid");
+
+    // Target host disabled after request.
+    let (id, _) = bound_approval(&state, &host2, command);
+    let mut disabled = host2.clone();
+    disabled.enabled = false;
+    state.db().update_host(&disabled).unwrap();
+    let view = rt
+        .block_on(approve_approval(&state, &id, "admin", None, None))
+        .unwrap();
+    assert_invalidated(&state, &view, "target_changed");
 }
