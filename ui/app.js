@@ -592,31 +592,10 @@
     app.innerHTML =
       '<button class="theme-fab" type="button" data-action="toggle-theme" data-theme-btn="fab" aria-label="切换明暗主题"></button>' +
       '<div class="login">' +
-        '<section class="login-hero">' +
-          '<div class="login-brand">' + BRAND_MARK + '<div><div class="login-brand-name">SSH MCP Gateway</div><div class="login-brand-sub">Auditable SSH Control Plane</div></div></div>' +
-          '<div>' +
-            '<div class="hero-eyebrow">Multi-Environment · MCP Native</div>' +
-            '<h1 class="hero-title">把所有环境的 SSH，<br/>收进一个<em>可审计</em>的入口。</h1>' +
-            '<p class="hero-text">为 AI Agent 提供受控的远程执行能力：多环境主机池、心跳保活与自动重连、常见及自定义危险指令拦截、人工审批与超时自动拒绝，每一步都有据可查。</p>' +
-            '<div class="hero-points">' +
-              '<div class="hero-point">' + icon('activity', 17) + '<div><b>持久连接 + 保活</b><span>独立心跳探测，连续失败自动重连</span></div></div>' +
-              '<div class="hero-point">' + icon('shield', 17) + '<div><b>危险指令拦截</b><span>内置规则 + 自定义关键字 / 正则</span></div></div>' +
-              '<div class="hero-point">' + icon('approval', 17) + '<div><b>先审批，后执行</b><span>人工确认执行，超时未处理自动拒绝</span></div></div>' +
-              '<div class="hero-point">' + icon('audit', 17) + '<div><b>全链路审计</b><span>命令、结果、审批与配置变更全量落库</span></div></div>' +
-            '</div>' +
-          '</div>' +
-          '<div class="hero-topo">' +
-            '<span class="topo-chip"><i></i>MCP Client</span><span class="topo-arrow">→</span>' +
-            '<span class="topo-chip"><i></i>Gateway /mcp</span><span class="topo-arrow">→</span>' +
-            '<span class="topo-chip"><i></i>prod / web-1</span><span class="topo-arrow">→</span>' +
-            '<span class="topo-chip"><i></i>audit_logs</span>' +
-          '</div>' +
-        '</section>' +
         '<section class="login-panel">' +
           '<div class="login-card">' +
-            '<div class="eyebrow">Admin Console</div>' +
-            '<h2>登录管理控制台</h2>' +
-            '<p class="lead">管理主机、拦截规则与审批，查看完整的操作审计记录。</p>' +
+            '<div class="login-brand">' + BRAND_MARK + '<div class="login-brand-name">SSH MCP Gateway</div></div>' +
+            '<h2>管理员登录</h2>' +
             '<form data-form="login" id="login-form" autocomplete="off" novalidate>' +
               '<div class="field"><label for="login-password">管理员密码</label>' +
                 '<div class="input-affix">' + icon('lock', 17) + '<input class="input" id="login-password" name="password" type="password" placeholder="输入管理员密码" autocomplete="current-password" /></div>' +
@@ -624,8 +603,7 @@
               '<button class="btn btn-primary btn-block" type="submit"><span class="btn-label">进入控制台</span></button>' +
               '<div class="login-error' + (errorMessage ? '' : ' hidden') + '" id="login-error">' + (errorMessage ? icon('alert', 16) + '<span>' + esc(errorMessage) + '</span>' : '') + '</div>' +
             '</form>' +
-            '<div class="login-hint">首次启动时，管理员密码与 MCP 令牌会打印在终端，并保存到数据目录下的 <code>credentials.txt</code>（权限 0600）。登录后可在「MCP 接入」页面管理令牌，在「设置」中修改密码。</div>' +
-            '<div class="login-foot">' + icon('shield', 14) + ' <span>会话 Cookie 仅 HttpOnly · 主机凭据加密存储</span></div>' +
+
           '</div>' +
         '</section>' +
       '</div>';
@@ -686,7 +664,7 @@
             navLink('settings', '设置', 'settings') +
           '</nav>' +
           '<div class="sidebar-foot">' +
-            '<div class="side-status"><span class="status-dot online"></span><div><b>Gateway 运行中</b><span>MCP · SSH 与数据库连接池</span></div></div>' +
+            '<div class="side-status"><span class="status-dot online"></span><b>Gateway 运行中</b></div>' +
             '<button class="side-theme" type="button" data-action="toggle-theme" data-theme-btn="side">' + icon(currentTheme() === 'dark' ? 'sun' : 'moon', 16) + ' ' + (currentTheme() === 'dark' ? '浅色模式' : '深色模式') + '</button>' +
             '<button class="side-logout" type="button" data-action="logout">' + icon('logout', 16) + ' 退出登录</button>' +
           '</div>' +
