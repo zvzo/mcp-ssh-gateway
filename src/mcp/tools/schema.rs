@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 
 use crate::models::{MAX_OUTPUT_BYTES_LIMIT, MIN_OUTPUT_BYTES_LIMIT};
 
-
 pub fn tools_json() -> Value {
     json!([
         {

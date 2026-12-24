@@ -22,6 +22,20 @@ use super::{
 };
 use tempfile::TempDir;
 
+fn grant_all(db: &Db, token_id: &str) {
+    db.set_token_grants(
+        token_id,
+        &[crate::models::TokenGrant {
+            resource_type: crate::models::GrantResourceType::Environment,
+            resource_id: "*".into(),
+            access: crate::models::GrantAccess::Write,
+            command_mode: crate::models::CommandMode::Unrestricted,
+            command_allowlist: Vec::new(),
+        }],
+    )
+    .unwrap();
+}
+
 async fn test_state() -> (TempDir, AppState) {
     test_state_with_override(Some("test-token-1234567890".into())).await
 }
@@ -620,6 +634,7 @@ fn bound_approval(state: &AppState, host: &HostRow, command: &str) -> (String, S
     let (_, token) = state
         .create_mcp_token(&format!("requester-{}", &new_id()[..8]), None, None)
         .unwrap();
+    grant_all(state.db(), &token.id);
     let req = ExecRequest::new(command);
     let view = create_approval(
         state,
@@ -677,6 +692,7 @@ fn approval_revalidation_is_fail_closed() {
 
     // Command hash mismatch (stored command tampered after request).
     let (_, token) = state.create_mcp_token("tamper", None, None).unwrap();
+    grant_all(state.db(), &token.id);
     let mut tampered = ApprovalRow {
         id: new_id(),
         kind: "ssh".into(),
@@ -705,7 +721,9 @@ fn approval_revalidation_is_fail_closed() {
         requester_token_id: Some(token.id.clone()),
         command_hash: Some("deadbeef".into()),
         policy_tier_at_request: Some("strict".into()),
-        policy_fingerprint_at_request: Some(crate::policy::snapshot_fingerprint(state.db()).unwrap()),
+        policy_fingerprint_at_request: Some(
+            crate::policy::snapshot_fingerprint(state.db()).unwrap(),
+        ),
         target_fingerprint: Some(ApprovalRow::target_fingerprint(
             "ssh",
             Some(&host.environment_id),

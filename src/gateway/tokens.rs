@@ -11,6 +11,8 @@ use crate::models::validate_token_name;
 use crate::models::validate_token_note;
 use crate::models::McpTokenRow;
 use crate::models::McpTokenView;
+use crate::models::TokenGrant;
+use crate::models::TokenGrants;
 use crate::models::MAX_MCP_TOKENS;
 use chrono::DateTime;
 use chrono::Utc;
@@ -35,6 +37,8 @@ pub struct McpAuth {
     pub actor: String,
     /// Capability scopes granted to this token (`ssh`, `db:read`, `db:write`).
     pub scopes: Vec<String>,
+    /// Object-level grants resolved from `token_grants` at authentication time.
+    pub grants: TokenGrants,
 }
 
 impl McpAuth {
@@ -53,6 +57,8 @@ pub struct TokenUpdate {
     pub expires_in_days: Option<i64>,
     /// Replacement capability scopes (`None` keeps the current value).
     pub scopes: Option<Vec<String>>,
+    /// Replacement object-level grants (`None` keeps the current value).
+    pub grants: Option<Vec<TokenGrant>>,
 }
 
 #[derive(Debug)]
@@ -102,6 +108,7 @@ impl AppState {
                             .iter()
                             .map(|s| s.to_string())
                             .collect(),
+                        grants: TokenGrants::full_access(),
                     })
                 } else {
                     Err("invalid bearer token")
@@ -125,12 +132,16 @@ impl AppState {
                 if record_usage {
                     self.touch_token_usage(&row, source_ip, now);
                 }
+                let grants = TokenGrants {
+                    items: self.db().list_token_grants(&row.id).unwrap_or_default(),
+                };
                 Ok(McpAuth {
                     token_id: row.id.clone(),
                     is_bootstrap: false,
                     token_name: row.name.clone(),
                     actor: format!("mcp:{}", row.name),
                     scopes: row.scopes.clone(),
+                    grants,
                 })
             }
         }
@@ -169,7 +180,14 @@ impl AppState {
     pub fn list_mcp_tokens(&self) -> Vec<McpTokenView> {
         let now = Utc::now();
         match self.db().list_mcp_tokens() {
-            Ok(rows) => rows.iter().map(|r| r.to_view(now)).collect(),
+            Ok(rows) => rows
+                .iter()
+                .map(|r| {
+                    let mut view = r.to_view(now);
+                    view.grants = self.db().list_token_grants(&r.id).unwrap_or_default();
+                    view
+                })
+                .collect(),
             Err(e) => {
                 tracing::error!("failed to list MCP tokens: {e}");
                 Vec::new()
@@ -197,6 +215,19 @@ impl AppState {
         note: Option<&str>,
         expires_in_days: Option<i64>,
         scopes: Option<&[String]>,
+    ) -> Result<(String, McpTokenView), TokenError> {
+        self.create_mcp_token_with_grants(name, note, expires_in_days, scopes, None)
+    }
+
+    /// Create a token together with explicit object-level grants. When `grants`
+    /// is `None`, the token starts with no object access (fail-closed).
+    pub fn create_mcp_token_with_grants(
+        &self,
+        name: &str,
+        note: Option<&str>,
+        expires_in_days: Option<i64>,
+        scopes: Option<&[String]>,
+        grants: Option<&[TokenGrant]>,
     ) -> Result<(String, McpTokenView), TokenError> {
         self.ensure_tokens_editable()?;
         let name = validate_token_name(name).map_err(TokenError::BadRequest)?;
@@ -237,7 +268,12 @@ impl AppState {
         self.db()
             .insert_mcp_token(&row)
             .map_err(|e| TokenError::Conflict(format!("保存令牌失败：{e}")))?;
-        let view = row.to_view(now);
+        let grants = grants.unwrap_or(&[]);
+        self.db()
+            .set_token_grants(&row.id, grants)
+            .map_err(|e| TokenError::Internal(format!("保存令牌授权失败：{e}")))?;
+        let mut view = row.to_view(now);
+        view.grants = grants.to_vec();
         Ok((token, view))
     }
 
@@ -305,6 +341,18 @@ impl AppState {
         if !updated {
             return Err(TokenError::NotFound("令牌不存在".into()));
         }
+        let grants = match input.grants.as_deref() {
+            Some(raw) => {
+                self.db()
+                    .set_token_grants(id, raw)
+                    .map_err(|e| TokenError::Internal(format!("更新令牌授权失败：{e}")))?;
+                raw.to_vec()
+            }
+            None => self
+                .db()
+                .list_token_grants(id)
+                .map_err(|e| TokenError::Internal(e.to_string()))?,
+        };
         let mut fresh = row;
         fresh.name = name;
         fresh.note = note;
@@ -312,7 +360,9 @@ impl AppState {
         fresh.expires_at = expires_at;
         fresh.scopes = scopes;
         fresh.updated_at = format_iso(now);
-        Ok(fresh.to_view(now))
+        let mut view = fresh.to_view(now);
+        view.grants = grants;
+        Ok(view)
     }
 
     /// Rotate a token's secret (old value stops working immediately).

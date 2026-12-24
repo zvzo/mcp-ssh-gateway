@@ -514,13 +514,20 @@ fn revalidate_approval(
     }
 
     // 2. All binding fields must be present (legacy rows are fail-closed).
-    let (Some(token_id), Some(expected_hash), Some(tier_at_request), Some(fp_at_request), Some(target_fp)) = (
+    let (
+        Some(token_id),
+        Some(expected_hash),
+        Some(tier_at_request),
+        Some(fp_at_request),
+        Some(target_fp),
+    ) = (
         row.requester_token_id.as_deref(),
         row.command_hash.as_deref(),
         row.policy_tier_at_request.as_deref(),
         row.policy_fingerprint_at_request.as_deref(),
         row.target_fingerprint.as_deref(),
-    ) else {
+    )
+    else {
         return Err("missing_binding");
     };
 
@@ -535,13 +542,20 @@ fn revalidate_approval(
         return Err("policy_changed");
     }
 
-    // 5. Requester token must still exist and be active.
-    if token_id != "startup-override" {
+    // 5. Requester token must still exist and be active; resolve its current
+    // object-level grants so an approval cannot outlive a narrowed authorization.
+    let requester_grants = if token_id != "startup-override" && token_id != "admin" {
         match db.get_mcp_token(token_id) {
-            Ok(Some(token)) if token.enabled && !token.is_expired(Utc::now()) => {}
+            Ok(Some(token)) if token.enabled && !token.is_expired(Utc::now()) => {
+                Some(crate::models::TokenGrants {
+                    items: db.list_token_grants(token_id).unwrap_or_default(),
+                })
+            }
             _ => return Err("requester_token_invalid"),
         }
-    }
+    } else {
+        None
+    };
 
     // 6. Re-evaluate target and effective policy (TOCTOU mitigation).
     if row.kind == "db" {
@@ -565,6 +579,16 @@ fn revalidate_approval(
         {
             return Err("policy_tier_changed");
         }
+        if let Some(grants) = &requester_grants {
+            if !grants.can_access(
+                crate::models::GrantResourceType::Datasource,
+                &ds.id,
+                Some(&ds.environment_id),
+                crate::models::GrantAccess::Write,
+            ) {
+                return Err("requester_not_authorized");
+            }
+        }
         let assessment =
             crate::sqlguard::assess_with_db(db, &row.command).map_err(|_| "sql_parse_failed")?;
         if !assessment.is_write || !assessment.requires_approval {
@@ -578,7 +602,8 @@ fn revalidate_approval(
         if !host.enabled || host.environment_id != row.environment_id.as_deref().unwrap_or("") {
             return Err("target_changed");
         }
-        let actual_fp = ApprovalRow::target_fingerprint("ssh", Some(&host.environment_id), &host.id);
+        let actual_fp =
+            ApprovalRow::target_fingerprint("ssh", Some(&host.environment_id), &host.id);
         if actual_fp != target_fp {
             return Err("target_changed");
         }
@@ -587,9 +612,27 @@ fn revalidate_approval(
         {
             return Err("policy_tier_changed");
         }
-        let matches =
-            crate::policy::evaluate_for_env(db, Some(&host.environment_id), &row.command)
-                .map_err(|_| "policy_evaluation_failed")?;
+        if let Some(grants) = &requester_grants {
+            if !grants.can_access(
+                crate::models::GrantResourceType::Host,
+                &host.id,
+                Some(&host.environment_id),
+                crate::models::GrantAccess::Exec,
+            ) {
+                return Err("requester_not_authorized");
+            }
+            if let Some((mode, allowlist)) = grants.command_policy_for(
+                crate::models::GrantResourceType::Host,
+                &host.id,
+                Some(&host.environment_id),
+            ) {
+                if crate::policy::check_command_mode(&row.command, mode, &allowlist).is_err() {
+                    return Err("command_mode_denied");
+                }
+            }
+        }
+        let matches = crate::policy::evaluate_for_env(db, Some(&host.environment_id), &row.command)
+            .map_err(|_| "policy_evaluation_failed")?;
         if matches
             .iter()
             .any(|m| m.action == crate::models::RuleAction::Block)
@@ -673,8 +716,7 @@ pub async fn approve_approval(
         Ok(detail) => detail,
         Err(reason) => {
             let message = format!("审批重评估未通过（{reason}），命令未执行");
-            if let Err(e) =
-                db.finalize_approval(id, ApprovalStatus::Rejected, None, Some(&message))
+            if let Err(e) = db.finalize_approval(id, ApprovalStatus::Rejected, None, Some(&message))
             {
                 tracing::error!("failed to finalize invalidated approval {id}: {e}");
             }
@@ -708,8 +750,15 @@ pub async fn approve_approval(
     }
 
     if row.kind == "db" {
-        return approve_db_approval(state, &row, approver, note.as_deref(), source_ip, &revalidated)
-            .await;
+        return approve_db_approval(
+            state,
+            &row,
+            approver,
+            note.as_deref(),
+            source_ip,
+            &revalidated,
+        )
+        .await;
     }
 
     let req = ExecRequest {

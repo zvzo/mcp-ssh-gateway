@@ -1968,12 +1968,16 @@
   }
 
   function renderBuiltinRule(r) {
+    const ids = (state.rules && state.rules.non_downgradable_rule_ids) || [];
+    const redLine = ids.indexOf(r.id) >= 0;
     return '<div class="rule-item' + (r.enabled ? '' : ' disabled') + '" data-key="rule-' + esc(r.id) + '">' +
-      '<div class="rule-main"><div class="rule-title-row"><b>' + esc(r.name) + '</b>' + severityBadge(r.severity) + actionBadge(r.action) + '<span class="badge outline">' + esc(r.category) + '</span></div>' +
+      '<div class="rule-main"><div class="rule-title-row"><b>' + esc(r.name) + '</b>' + severityBadge(r.severity) + actionBadge(r.action) + '<span class="badge outline">' + esc(r.category) + '</span>' + (redLine ? '<span class="badge warn">安全红线</span>' : '') + '</div>' +
         '<div class="rule-desc">' + esc(r.description) + '</div>' +
         tierActionPreview(r.id) +
         '<details class="rule-pattern"><summary>查看匹配模式（正则）</summary><code class="pattern-code">' + esc(r.pattern) + '</code></details></div>' +
-      '<div class="rule-controls"><label class="switch" title="' + (r.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-builtin-rule" data-id="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + ' /><span class="track"></span></label></div>' +
+      '<div class="rule-controls">' + (redLine
+        ? '<span class="hint">不可停用</span>'
+        : '<label class="switch" title="' + (r.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-builtin-rule" data-id="' + esc(r.id) + '"' + (r.enabled ? ' checked' : '') + ' /><span class="track"></span></label>') + '</div>' +
       '</div>';
   }
 
@@ -3022,6 +3026,63 @@
    * MCP token management
    * ==================================================================== */
 
+  function grantBadges(tk) {
+    const grants = Array.isArray(tk.grants) ? tk.grants : [];
+    if (!grants.length) return '<span class="badge outline">未授权对象</span>';
+    const modes = Array.from(new Set(grants.map(function (g) { return g.command_mode || 'readonly'; })));
+    const targets = grants.some(function (g) { return g.resource_id === '*'; })
+      ? '全部环境'
+      : grants.map(function (g) { return g.resource_id; }).join('、');
+    return '<span class="badge outline">授权 ' + esc(targets) + ' · ' + esc(modes.join('/')) + '</span>';
+  }
+
+  function grantFieldsHtml(grants) {
+    const envs = state.environments || [];
+    const list = Array.isArray(grants) ? grants : [];
+    const first = list[0] || {};
+    const mode = first.command_mode || 'readonly';
+    const access = first.access || 'exec';
+    const all = !list.length || list.some(function (g) { return g.resource_id === '*'; });
+    const chosen = list.map(function (g) { return g.resource_id; });
+    const allowlist = (list.find(function (g) { return Array.isArray(g.command_allowlist) && g.command_allowlist.length; }) || {}).command_allowlist || [];
+    return '<div class="field"><label>对象级授权 <span class="req">*</span></label><div class="token-scope-grid">' +
+      '<label class="check-row"><input type="checkbox" name="grant_target" value="*"' + (all ? ' checked' : '') + ' /><span><b>全部环境</b><span>覆盖当前及后续创建的环境/主机/数据源</span></span></label>' +
+      envs.map(function (e) {
+        return '<label class="check-row"><input type="checkbox" name="grant_target" value="' + esc(e.id) + '"' + (chosen.indexOf(e.id) >= 0 ? ' checked' : '') + ' /><span><b>' + esc(e.name) + '</b><span>仅授权该环境下的主机与数据源</span></span></label>';
+      }).join('') +
+      '</div><div class="hint">未选择任何授权时，令牌无法访问任何对象（fail-closed）。</div></div>' +
+      '<div class="field"><label>访问级别</label><select class="input" name="grant_access">' +
+      '<option value="read"' + (access === 'read' ? ' selected' : '') + '>只读（read）</option>' +
+      '<option value="exec"' + (access === 'exec' ? ' selected' : '') + '>读取与命令执行（exec）</option>' +
+      '<option value="write"' + (access === 'write' ? ' selected' : '') + '>读取、执行与数据库写入（write）</option>' +
+      '</select></div>' +
+      '<div class="field"><label>命令模式</label><select class="input" name="command_mode">' +
+      '<option value="readonly"' + (mode === 'readonly' ? ' selected' : '') + '>readonly（仅白名单只读命令）</option>' +
+      '<option value="allowlist"' + (mode === 'allowlist' ? ' selected' : '') + '>allowlist（仅 argv 白名单模板）</option>' +
+      '<option value="unrestricted"' + (mode === 'unrestricted' ? ' selected' : '') + '>unrestricted（仅受规则引擎约束，需谨慎）</option>' +
+      '</select><div class="hint">readonly / allowlist 由网关 argv 级硬边界校验；生产环境建议从 readonly 开始。</div></div>' +
+      '<div class="field"><label>argv 白名单模板（allowlist 模式）</label><textarea class="input" name="command_allowlist" rows="3" placeholder="每行一条模板，例如：systemctl status *">' + esc(allowlist.map(function (t) { return t.join(' '); }).join('\n')) + '</textarea><div class="hint">逐段匹配；* 匹配任意单段，[0-9]+ 匹配数字段。</div></div>';
+  }
+
+  function readGrantsFromForm(form) {
+    const fd = new FormData(form);
+    const mode = String(fd.get('command_mode') || 'readonly');
+    const access = String(fd.get('grant_access') || 'exec');
+    const targets = fd.getAll('grant_target').map(String);
+    const allowlist = String(fd.get('command_allowlist') || '').split('\n').map(function (s) {
+      return s.trim();
+    }).filter(Boolean).map(function (s) { return s.split(/\s+/); });
+    return targets.map(function (id) {
+      return {
+        resource_type: 'environment',
+        resource_id: id,
+        access: access,
+        command_mode: mode,
+        command_allowlist: mode === 'allowlist' ? allowlist : []
+      };
+    });
+  }
+
   function renderTokensCard() {
     const t = state.tokens || { tokens: [], editable: false, token_mode: 'stored', max_tokens: 50 };
     const items = t.tokens || [];
@@ -3033,7 +3094,8 @@
       rows = items.map(function (tk) {
         const st = TOKEN_STATUS[tk.status] || { label: tk.status, cls: 'neutral' };
         const actions = editable
-          ? '<button class="btn btn-sm" type="button" data-action="token-rotate" data-id="' + esc(tk.id) + '">' + icon('refresh', 14) + ' 轮换</button>' +
+          ? '<button class="btn btn-sm" type="button" data-action="token-grants" data-id="' + esc(tk.id) + '">授权</button>' +
+            '<button class="btn btn-sm" type="button" data-action="token-rotate" data-id="' + esc(tk.id) + '">' + icon('refresh', 14) + ' 轮换</button>' +
             '<button class="btn btn-sm" type="button" data-action="token-toggle" data-id="' + esc(tk.id) + '" data-enabled="' + (tk.enabled ? '1' : '0') + '">' + (tk.enabled ? '停用' : '启用') + '</button>' +
             '<button class="btn btn-sm btn-danger" type="button" data-action="token-delete" data-id="' + esc(tk.id) + '">' + icon('trash', 14) + ' 删除</button>'
           : '<span class="hint">由启动参数覆盖，暂不可管理</span>';
@@ -3042,7 +3104,7 @@
           : '尚未使用';
         return '<div class="token-item" data-key="token-' + esc(tk.id) + '">' +
           '<div class="token-item-main">' +
-            '<div class="token-item-title"><b class="token-name">' + esc(tk.name) + '</b><span class="badge ' + st.cls + '"><span class="dot"></span>' + st.label + '</span>' + (tk.is_default ? '<span class="badge outline">默认</span>' : '') + scopeBadges(tk.scopes) + '</div>' +
+            '<div class="token-item-title"><b class="token-name">' + esc(tk.name) + '</b><span class="badge ' + st.cls + '"><span class="dot"></span>' + st.label + '</span>' + (tk.is_default ? '<span class="badge outline">默认</span>' : '') + scopeBadges(tk.scopes) + grantBadges(tk) + '</div>' +
             '<div class="token-item-hint"><code class="mono-sm">' + esc(tk.hint) + '</code>' + (tk.note ? '<span class="token-item-note" title="' + esc(tk.note) + '">' + esc(tk.note) + '</span>' : '') + '</div>' +
             '<div class="token-item-meta">' +
               '<span title="最近一次使用时间">' + icon('clock', 12) + esc(usage) + '</span>' +
@@ -3495,12 +3557,48 @@
           '<label class="check-row"><input type="checkbox" name="scope" value="db:read" checked /><span><b>数据库只读</b><span>列出数据源、库表结构与只读查询</span></span></label>' +
           '<label class="check-row"><input type="checkbox" name="scope" value="db:write" checked /><span><b>数据库写入</b><span>execute_write；危险写操作默认需要人工审批</span></span></label>' +
         '</div><div class="hint">只读分析客户端可只勾选「数据库只读」。</div></div>' +
+        grantFieldsHtml([]) +
         '<div class="field"><label>有效期</label><div class="input-affix"><input class="input" type="number" name="expires_in_days" min="0" max="3650" placeholder="留空或 0 表示永不过期" /><span class="affix">天</span></div><div class="hint">留空或 0 表示永不过期（1–3650 天）。</div></div>' +
         '<div class="form-error hidden"></div>' +
         '</div></form>',
       footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-form">' + icon('key', 15) + ' 创建令牌</button>',
       onMount: function (root) { const i = root.querySelector('input[name=name]'); if (i) setTimeout(function () { i.focus(); }, 40); }
     });
+  }
+
+  function openTokenGrantsModal(id) {
+    const tk = ((state.tokens && state.tokens.tokens) || []).find(function (t) { return t.id === id; });
+    if (!tk) { toast('令牌不存在', 'warning'); return; }
+    openModal({
+      title: '编辑令牌对象级授权',
+      subtitle: '令牌「' + tk.name + '」可见的环境/主机/数据源与命令模式',
+      body: '<form data-form="token-grants-form" id="token-grants-form" data-token-id="' + esc(id) + '" autocomplete="off"><div class="form-stack">' +
+        grantFieldsHtml(tk.grants || []) +
+        '<div class="form-error hidden"></div>' +
+        '</div></form>',
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-grants-form">保存授权</button>'
+    });
+  }
+
+  async function handleTokenGrantsForm(form, id) {
+    clearFormError(form);
+    const grants = readGrantsFromForm(form);
+    if (String(new FormData(form).get('command_mode')) === 'allowlist' && !grants[0].command_allowlist.length) {
+      showFormError(form, 'allowlist 模式必须至少配置一条 argv 白名单模板');
+      return;
+    }
+    const btn = form.querySelector('button[type=submit]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      await api('/tokens/' + encodeURIComponent(id), { method: 'PATCH', body: { grants: grants } });
+      closeModal();
+      await refreshRoute(true);
+      toast('令牌授权已更新', 'success');
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存授权失败');
+    }
   }
 
   async function handleTokenForm(form) {
@@ -3512,6 +3610,11 @@
     const scopes = fd.getAll('scope').map(function (x) { return String(x); });
     if (!name) { showFormError(form, '请输入令牌名称'); return; }
     if (!scopes.length) { showFormError(form, '至少选择一个权限范围'); return; }
+    const grants = readGrantsFromForm(form);
+    if (grants.length && String(fd.get('command_mode')) === 'allowlist' && !grants[0].command_allowlist.length) {
+      showFormError(form, 'allowlist 模式必须至少配置一条 argv 白名单模板');
+      return;
+    }
     let days = null;
     if (daysRaw !== '') {
       days = Number(daysRaw);
@@ -3523,7 +3626,7 @@
     const btn = form.querySelector('button[type=submit]');
     setBtnLoading(btn, true, '创建中…');
     try {
-      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days, scopes: scopes } });
+      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days, scopes: scopes, grants: grants } });
       showNewTokenModal(res.token, res.item, 'MCP 访问令牌已创建', '请立即复制保存；关闭后将不再显示完整明文');
       toast('令牌「' + ((res.item && res.item.name) || name) + '」已创建', 'success');
     } catch (err) {
@@ -4334,6 +4437,7 @@
       case 'update-install': openUpdateInstallModal(); break;
       case 'update-restart': openUpdateRestartModal(); break;
       case 'update-defer': await handleUpdateDefer(el); break;
+      case 'token-grants': openTokenGrantsModal(id); break;
       case 'token-rotate': openTokenRotateModal(id); break;
       case 'token-toggle': await toggleToken(id, el.dataset.enabled === '1', el); break;
       case 'token-delete': handleDeleteToken(id); break;
@@ -4418,6 +4522,7 @@
         case 'password-form': await handlePasswordForm(form); break;
         case 'prune-form': await handlePruneForm(form); break;
         case 'token-form': await handleTokenForm(form); break;
+        case 'token-grants-form': await handleTokenGrantsForm(form, form.dataset.tokenId || ''); break;
         default: break;
       }
     } catch (err) {

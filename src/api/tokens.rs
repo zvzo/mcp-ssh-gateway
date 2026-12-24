@@ -4,6 +4,9 @@ use crate::gateway::AppState;
 use crate::gateway::TokenError;
 use crate::gateway::TokenMode;
 use crate::gateway::TokenUpdate;
+use crate::models::normalize_token_grants;
+use crate::models::CommandMode;
+use crate::models::TokenGrantInput;
 use crate::models::MAX_MCP_TOKENS;
 use axum::extract::Path;
 use axum::extract::State;
@@ -51,6 +54,9 @@ pub(super) struct CreateTokenInput {
     /// Capability scopes (`ssh`, `db:read`, `db:write`); omitted grants all.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// Object-level grants; omitted means no object access (fail-closed).
+    #[serde(default)]
+    pub grants: Option<Vec<TokenGrantInput>>,
 }
 
 pub(super) async fn create_token(
@@ -58,14 +64,31 @@ pub(super) async fn create_token(
     auth: AdminAuth,
     Json(input): Json<CreateTokenInput>,
 ) -> ApiResult<Json<Value>> {
+    let grants = normalize_token_grants(input.grants.as_deref()).map_err(ApiError::bad_request)?;
     let (token, view) = state
-        .create_mcp_token_scoped(
+        .create_mcp_token_with_grants(
             &input.name,
             input.note.as_deref(),
             input.expires_in_days,
             input.scopes.as_deref(),
+            Some(&grants),
         )
         .map_err(token_error)?;
+    if grants
+        .iter()
+        .any(|g| g.command_mode == CommandMode::Unrestricted)
+    {
+        audit_event(
+            &state,
+            "security",
+            "token.grant_unrestricted",
+            "warning",
+            "success",
+            "admin",
+            auth.source_ip.as_deref(),
+            json!({"token_id": view.id, "name": view.name, "grants": view.grants}),
+        );
+    }
     audit_event(
         &state,
         "config",
@@ -80,6 +103,7 @@ pub(super) async fn create_token(
             "hint": view.hint,
             "expires_at": view.expires_at,
             "scopes": view.scopes,
+            "grants": view.grants,
             "message": format!("已创建 MCP 令牌「{}」", view.name),
         }),
     );
@@ -105,6 +129,9 @@ pub(super) struct UpdateTokenInput {
     /// Replacement capability scopes; omitted keeps the current value.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// Replacement object-level grants; omitted keeps the current value.
+    #[serde(default)]
+    pub grants: Option<Vec<TokenGrantInput>>,
 }
 
 pub(super) async fn update_token(
@@ -118,8 +145,30 @@ pub(super) async fn update_token(
         && input.enabled.is_none()
         && input.expires_in_days.is_none()
         && input.scopes.is_none()
+        && input.grants.is_none()
     {
         return Err(ApiError::bad_request("没有需要更新的令牌字段"));
+    }
+    let grants = match input.grants.as_deref() {
+        Some(raw) => Some(normalize_token_grants(Some(raw)).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+    if let Some(list) = &grants {
+        if list
+            .iter()
+            .any(|g| g.command_mode == CommandMode::Unrestricted)
+        {
+            audit_event(
+                &state,
+                "security",
+                "token.grant_unrestricted",
+                "warning",
+                "success",
+                "admin",
+                auth.source_ip.as_deref(),
+                json!({"token_id": id, "grants": list}),
+            );
+        }
     }
     let before = state.list_mcp_tokens().into_iter().find(|t| t.id == id);
     let view = state
@@ -131,6 +180,7 @@ pub(super) async fn update_token(
                 enabled: input.enabled,
                 expires_in_days: input.expires_in_days,
                 scopes: input.scopes,
+                grants,
             },
         )
         .map_err(token_error)?;
@@ -141,6 +191,7 @@ pub(super) async fn update_token(
         "enabled": view.enabled,
         "expires_at": view.expires_at,
         "scopes": view.scopes,
+        "grants": view.grants,
     });
     if let Some(before) = before {
         if before.name != view.name {
@@ -154,6 +205,10 @@ pub(super) async fn update_token(
         }
         if before.scopes != view.scopes {
             detail["before_scopes"] = json!(before.scopes);
+        }
+        if input.grants.is_some() && before.grants != view.grants {
+            detail["before_grants"] = json!(before.grants);
+            detail["grants"] = json!(view.grants);
         }
     }
     detail["message"] = json!(format!(

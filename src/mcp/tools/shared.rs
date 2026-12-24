@@ -143,7 +143,12 @@ pub(super) fn tool_get_approval(
     let row = match state.db().get_approval(id) {
         Ok(Some(row)) => row,
         Ok(None) => return approval_not_found(id),
-        Err(e) => return Err(RpcError::new(INTERNAL_ERROR, format!("读取审批单失败：{e}"))),
+        Err(e) => {
+            return Err(RpcError::new(
+                INTERNAL_ERROR,
+                format!("读取审批单失败：{e}"),
+            ))
+        }
     };
     if row.requester_token_id.as_deref() != Some(auth.token_id.as_str()) {
         let ev = AuditEvent::new("security", "mcp.forbidden", &auth.actor)

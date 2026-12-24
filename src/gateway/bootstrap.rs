@@ -215,6 +215,18 @@ fn seed_mcp_tokens(db: &Db, crypto: &Crypto) -> anyhow::Result<Option<String>> {
             .collect(),
     };
     db.insert_mcp_token(&row)?;
+    // Bootstrap token gets a full-object unrestricted grant so first-run
+    // onboarding works; operators should narrow or replace it after setup.
+    db.set_token_grants(
+        &row.id,
+        &[crate::models::TokenGrant {
+            resource_type: crate::models::GrantResourceType::Environment,
+            resource_id: "*".into(),
+            access: crate::models::GrantAccess::Write,
+            command_mode: crate::models::CommandMode::Unrestricted,
+            command_allowlist: Vec::new(),
+        }],
+    )?;
     // The legacy settings row is superseded by the mcp_tokens table.
     let _ = db.delete_setting(SETTING_MCP_TOKEN_ENC);
     if freshly_generated {

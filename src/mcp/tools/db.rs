@@ -5,10 +5,13 @@ use crate::dbconn::DbErrorKind;
 use crate::gateway::create_db_approval;
 use crate::gateway::datasource_view;
 use crate::gateway::AppState;
+use crate::gateway::McpAuth;
 use crate::models::DataSourceRow;
 use crate::models::DbAccessMode;
 use crate::models::DbQueryResult;
 use crate::models::DbTableInfo;
+use crate::models::GrantAccess;
+use crate::models::GrantResourceType;
 use crate::sqlguard;
 use serde_json::json;
 use serde_json::Value;
@@ -94,7 +97,20 @@ fn db_error_kind_label(kind: &DbErrorKind) -> &'static str {
     }
 }
 
-pub(super) fn tool_list_datasources(state: &AppState, args: &Value) -> Result<Value, RpcError> {
+fn ds_authorized(auth: &McpAuth, row: &DataSourceRow, required: GrantAccess) -> bool {
+    auth.grants.can_access(
+        GrantResourceType::Datasource,
+        &row.id,
+        Some(&row.environment_id),
+        required,
+    )
+}
+
+pub(super) fn tool_list_datasources(
+    state: &AppState,
+    auth: &McpAuth,
+    args: &Value,
+) -> Result<Value, RpcError> {
     let env_filter = optional_string(args, "environment")?;
     let env_q = env_filter
         .as_deref()
@@ -111,6 +127,9 @@ pub(super) fn tool_list_datasources(state: &AppState, args: &Value) -> Result<Va
             if !(row.environment_id == q || row.environment_name.eq_ignore_ascii_case(q)) {
                 continue;
             }
+        }
+        if !ds_authorized(auth, row, GrantAccess::Read) {
+            continue;
         }
         let view = datasource_view(state, row);
         let endpoint = row.endpoint_label();
@@ -177,13 +196,22 @@ pub(super) fn tool_list_datasources(state: &AppState, args: &Value) -> Result<Va
     Ok(tool_ok(text, json!({"datasources": items})))
 }
 
-fn resolve_ds_or_err(state: &AppState, args: &Value) -> Result<DataSourceRow, (Value, bool)> {
+fn resolve_ds_or_err(
+    state: &AppState,
+    auth: &McpAuth,
+    args: &Value,
+    required: GrantAccess,
+) -> Result<DataSourceRow, (Value, bool)> {
     let ident = match required_string(args, "datasource") {
         Ok(v) => v,
         Err(e) => return Err(ds_tool_err(e.message, json!({}))),
     };
     let env = optional_string(args, "environment").ok().flatten();
     match find_datasource_row(state, &ident, env.as_deref()) {
+        Ok(row) if !ds_authorized(auth, &row, required) => Err(ds_tool_err(
+            format!("未找到数据源：{ident}"),
+            json!({"datasource": ident}),
+        )),
         Ok(row) => Ok(row),
         Err(msg) => Err(ds_tool_err(msg, json!({"datasource": ident}))),
     }
@@ -191,9 +219,10 @@ fn resolve_ds_or_err(state: &AppState, args: &Value) -> Result<DataSourceRow, (V
 
 pub(super) async fn tool_list_databases(
     state: &AppState,
+    auth: &McpAuth,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let row = match resolve_ds_or_err(state, args) {
+    let row = match resolve_ds_or_err(state, auth, args, GrantAccess::Read) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
@@ -244,9 +273,10 @@ pub(super) async fn tool_list_databases(
 
 pub(super) async fn tool_list_tables(
     state: &AppState,
+    auth: &McpAuth,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let row = match resolve_ds_or_err(state, args) {
+    let row = match resolve_ds_or_err(state, auth, args, GrantAccess::Read) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
@@ -322,9 +352,10 @@ pub(super) async fn tool_list_tables(
 
 pub(super) async fn tool_describe_table(
     state: &AppState,
+    auth: &McpAuth,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let row = match resolve_ds_or_err(state, args) {
+    let row = match resolve_ds_or_err(state, auth, args, GrantAccess::Read) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
@@ -442,11 +473,12 @@ fn format_query_text(r: &DbQueryResult) -> String {
 
 pub(super) async fn tool_query_readonly(
     state: &AppState,
-    actor: &str,
+    auth: &McpAuth,
     source_ip: Option<&str>,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let row = match resolve_ds_or_err(state, args) {
+    let actor = auth.actor.as_str();
+    let row = match resolve_ds_or_err(state, auth, args, GrantAccess::Read) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
@@ -546,12 +578,13 @@ pub(super) async fn tool_query_readonly(
 
 pub(super) async fn tool_execute_write(
     state: &AppState,
-    actor: &str,
-    token_id: &str,
+    auth: &McpAuth,
     source_ip: Option<&str>,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let row = match resolve_ds_or_err(state, args) {
+    let actor = auth.actor.as_str();
+    let token_id = auth.token_id.as_str();
+    let row = match resolve_ds_or_err(state, auth, args, GrantAccess::Write) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };

@@ -193,26 +193,23 @@ pub(crate) async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool), RpcError> {
-    let actor = auth.actor.as_str();
     match name {
-        "list_environments" => ssh::tool_list_environments(state).map(|v| (v, false)),
-        "list_hosts" => ssh::tool_list_hosts(state, args).map(|v| (v, false)),
-        "host_status" => ssh::tool_host_status(state, args).map(|v| (v, false)),
-        "ssh_exec" => ssh::tool_ssh_exec(state, actor, &auth.token_id, source_ip, args).await,
+        "list_environments" => ssh::tool_list_environments(state, auth).map(|v| (v, false)),
+        "list_hosts" => ssh::tool_list_hosts(state, auth, args).map(|v| (v, false)),
+        "host_status" => ssh::tool_host_status(state, auth, args).map(|v| (v, false)),
+        "ssh_exec" => ssh::tool_ssh_exec(state, auth, source_ip, args).await,
         "get_approval" => {
             shared::tool_get_approval(state, auth, source_ip, args).map(|v| (v, false))
         }
-        "reconnect_host" => ssh::tool_reconnect_host(state, actor, source_ip, args)
+        "reconnect_host" => ssh::tool_reconnect_host(state, auth, source_ip, args)
             .await
             .map(|v| (v, false)),
-        "list_datasources" => db::tool_list_datasources(state, args).map(|v| (v, false)),
-        "list_databases" => db::tool_list_databases(state, args).await,
-        "list_tables" => db::tool_list_tables(state, args).await,
-        "describe_table" => db::tool_describe_table(state, args).await,
-        "query_readonly" => db::tool_query_readonly(state, actor, source_ip, args).await,
-        "execute_write" => {
-            db::tool_execute_write(state, actor, &auth.token_id, source_ip, args).await
-        }
+        "list_datasources" => db::tool_list_datasources(state, auth, args).map(|v| (v, false)),
+        "list_databases" => db::tool_list_databases(state, auth, args).await,
+        "list_tables" => db::tool_list_tables(state, auth, args).await,
+        "describe_table" => db::tool_describe_table(state, auth, args).await,
+        "query_readonly" => db::tool_query_readonly(state, auth, source_ip, args).await,
+        "execute_write" => db::tool_execute_write(state, auth, source_ip, args).await,
         other => Err(RpcError::invalid(format!("未知工具：{other}"))),
     }
 }

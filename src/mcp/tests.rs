@@ -15,6 +15,20 @@ use super::{
     McpEndpoint, TOOL_SPECS,
 };
 
+fn grant_all(db: &crate::db::Db, token_id: &str) {
+    db.set_token_grants(
+        token_id,
+        &[crate::models::TokenGrant {
+            resource_type: crate::models::GrantResourceType::Environment,
+            resource_id: "*".into(),
+            access: crate::models::GrantAccess::Write,
+            command_mode: crate::models::CommandMode::Unrestricted,
+            command_allowlist: Vec::new(),
+        }],
+    )
+    .unwrap();
+}
+
 fn test_mcp_auth() -> McpAuth {
     McpAuth {
         token_id: "test-token".into(),
@@ -25,6 +39,7 @@ fn test_mcp_auth() -> McpAuth {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        grants: crate::models::TokenGrants::full_access(),
     }
 }
 
@@ -282,6 +297,7 @@ fn tools_and_access_are_scoped_by_endpoint_and_token_scopes() {
         token_name: "reader".into(),
         actor: "mcp:reader".into(),
         scopes: read_only,
+        grants: crate::models::TokenGrants::full_access(),
     };
     assert!(tool_access_denied(McpEndpoint::All, &db_auth, "query_readonly").is_none());
     assert!(tool_access_denied(McpEndpoint::All, &db_auth, "execute_write").is_some());
@@ -365,6 +381,7 @@ async fn sqlite_db_tools_query_write_scope_and_approval_flow() {
     // Use a real stored token so approval binding and requester-token validity
     // checks are exercised end to end.
     let (_, token_view) = state.create_mcp_token("test", None, None).unwrap();
+    grant_all(state.db(), &token_view.id);
     let auth = McpAuth {
         token_id: token_view.id,
         is_bootstrap: false,
@@ -374,6 +391,7 @@ async fn sqlite_db_tools_query_write_scope_and_approval_flow() {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        grants: crate::models::TokenGrants::full_access(),
     };
     let call = |name: &'static str, args: Value| {
         let state = state.clone();
@@ -545,6 +563,7 @@ async fn sqlite_db_tools_query_write_scope_and_approval_flow() {
         token_name: "reader".into(),
         actor: "mcp:reader".into(),
         scopes: vec![SCOPE_DB_READ.to_string()],
+        grants: crate::models::TokenGrants::full_access(),
     };
     let params = json!({"name": "execute_write", "arguments": {
         "datasource": "rw-sqlite",
@@ -639,11 +658,7 @@ async fn every_registered_tool_has_a_dispatch_branch() {
     state.shutdown().await;
 }
 
-async fn call_get_approval(
-    state: &crate::gateway::AppState,
-    auth: &McpAuth,
-    id: &str,
-) -> Value {
+async fn call_get_approval(state: &crate::gateway::AppState, auth: &McpAuth, id: &str) -> Value {
     let params = json!({"name": "get_approval", "arguments": {"approval_id": id}});
     dispatch_request(
         state,
@@ -738,6 +753,7 @@ async fn get_approval_is_scoped_to_requesting_token() {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        grants: crate::models::TokenGrants::full_access(),
     };
     let auth_b = McpAuth {
         token_id: token_b.id.clone(),
@@ -748,6 +764,7 @@ async fn get_approval_is_scoped_to_requesting_token() {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        grants: crate::models::TokenGrants::full_access(),
     };
 
     // Owner can read the command and status.
@@ -766,7 +783,10 @@ async fn get_approval_is_scoped_to_requesting_token() {
         missing["structuredContent"]["status"]
     );
     for key in ["command", "sql", "result", "db_result", "matches"] {
-        assert!(foreign["structuredContent"].get(key).is_none(), "{key} leaked");
+        assert!(
+            foreign["structuredContent"].get(key).is_none(),
+            "{key} leaked"
+        );
     }
 
     // Legacy rows without a token binding are fail-closed on the tool surface.
@@ -775,7 +795,10 @@ async fn get_approval_is_scoped_to_requesting_token() {
     legacy.requester_token_id = None;
     state.db().insert_approval(&legacy).unwrap();
     let legacy_res = call_get_approval(&state, &auth_a, &legacy.id).await;
-    assert_eq!(legacy_res["structuredContent"]["status"], json!("not_found"));
+    assert_eq!(
+        legacy_res["structuredContent"]["status"],
+        json!("not_found")
+    );
 
     let page = state
         .db()
@@ -786,10 +809,7 @@ async fn get_approval_is_scoped_to_requesting_token() {
         .unwrap();
     assert!(page.items.iter().any(|a| {
         a.action == "mcp.forbidden"
-            && a.detail
-                .as_ref()
-                .and_then(|d| d["reason"].as_str())
-                == Some("approval_not_owned")
+            && a.detail.as_ref().and_then(|d| d["reason"].as_str()) == Some("approval_not_owned")
     }));
     state.shutdown().await;
 }
@@ -839,5 +859,347 @@ async fn audit_logs_are_not_exposed_as_mcp_tool() {
         .unwrap()
         .iter()
         .any(|t| t["name"] == "list_audit_logs"));
+    state.shutdown().await;
+}
+
+async fn init_test_gateway(dir: &tempfile::TempDir) -> crate::gateway::AppState {
+    let runtime = crate::gateway::RuntimeConfig {
+        data_dir: dir.path().join("gateway"),
+        bind: "127.0.0.1:0".into(),
+        ui_enabled: true,
+        public_url: None,
+        cookie_secure: false,
+    };
+    std::fs::create_dir_all(&runtime.data_dir).unwrap();
+    let gw = crate::gateway::Gateway::init(crate::gateway::InitOptions {
+        runtime,
+        startup_admin_password: Some("test-password-123".into()),
+        mcp_token_override: None,
+    })
+    .await
+    .unwrap();
+    gw.state
+}
+
+fn test_host(env_id: &str, env_name: &str, name: &str) -> HostRow {
+    HostRow {
+        id: crate::db::new_id(),
+        environment_id: env_id.into(),
+        environment_name: env_name.into(),
+        name: name.into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        username: "root".into(),
+        auth_type: "password".into(),
+        password_enc: None,
+        private_key_enc: None,
+        passphrase_enc: None,
+        host_key_policy: "accept_new".into(),
+        host_key_fingerprint: None,
+        keepalive_interval_secs: 30,
+        keepalive_max_missed: 3,
+        connect_timeout_secs: 1,
+        max_sessions: 4,
+        auto_connect: false,
+        enabled: true,
+        description: None,
+        created_at: crate::db::now_iso(),
+        updated_at: crate::db::now_iso(),
+    }
+}
+
+async fn call_tool(
+    state: &crate::gateway::AppState,
+    auth: &McpAuth,
+    name: &str,
+    args: Value,
+) -> Value {
+    dispatch_request(
+        state,
+        auth,
+        McpEndpoint::All,
+        None,
+        "tools/call",
+        &json!({"name": name, "arguments": args}),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn token_grants_restrict_visible_objects_and_hosts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("shop.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);",
+        )
+        .unwrap();
+    }
+    let state = init_test_gateway(&dir).await;
+    let env_a = state.db().create_environment("env-a", None).unwrap();
+    let env_b = state.db().create_environment("env-b", None).unwrap();
+    let host_a = test_host(&env_a.id, "env-a", "host-1");
+    let host_b = test_host(&env_b.id, "env-b", "host-2");
+    state.db().insert_host(&host_a).unwrap();
+    state.db().insert_host(&host_b).unwrap();
+    let mut ds = sqlite_ds_row(
+        "ds-ro",
+        &env_a.id,
+        &db_path.to_string_lossy(),
+        DbAccessMode::Readonly,
+    );
+    ds.environment_name = "env-a".into();
+    state.db().insert_datasource(&ds).unwrap();
+
+    let (plain, _) = state
+        .create_mcp_token_with_grants(
+            "scoped",
+            None,
+            None,
+            None,
+            Some(&[
+                crate::models::TokenGrant {
+                    resource_type: crate::models::GrantResourceType::Host,
+                    resource_id: host_a.id.clone(),
+                    access: crate::models::GrantAccess::Exec,
+                    command_mode: crate::models::CommandMode::Readonly,
+                    command_allowlist: Vec::new(),
+                },
+                crate::models::TokenGrant {
+                    resource_type: crate::models::GrantResourceType::Datasource,
+                    resource_id: ds.id.clone(),
+                    access: crate::models::GrantAccess::Read,
+                    command_mode: crate::models::CommandMode::Readonly,
+                    command_allowlist: Vec::new(),
+                },
+            ]),
+        )
+        .unwrap();
+    let auth = state.authenticate_mcp_token(&plain, None).unwrap();
+
+    let envs = call_tool(&state, &auth, "list_environments", json!({})).await;
+    let listed = envs["structuredContent"]["environments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], json!(env_a.id));
+    assert_eq!(listed[0]["hosts"].as_array().unwrap().len(), 1);
+
+    let hosts = call_tool(&state, &auth, "list_hosts", json!({})).await;
+    let listed = hosts["structuredContent"]["hosts"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], json!(host_a.id));
+
+    let dss = call_tool(&state, &auth, "list_datasources", json!({})).await;
+    assert_eq!(
+        dss["structuredContent"]["datasources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let denied = call_tool(
+        &state,
+        &auth,
+        "ssh_exec",
+        json!({"host": "host-2", "command": "id"}),
+    )
+    .await;
+    assert_eq!(
+        denied["structuredContent"]["error"],
+        json!("未找到主机：host-2")
+    );
+
+    let ok = call_tool(
+        &state,
+        &auth,
+        "query_readonly",
+        json!({"datasource": "ds-ro", "sql": "SELECT COUNT(*) FROM items"}),
+    )
+    .await;
+    assert_eq!(ok["structuredContent"]["rows"][0][0], json!(1));
+
+    let denied = call_tool(
+        &state,
+        &auth,
+        "execute_write",
+        json!({"datasource": "ds-ro", "sql": "INSERT INTO items VALUES (2)"}),
+    )
+    .await;
+    assert_eq!(
+        denied["structuredContent"]["error"],
+        json!("未找到数据源：ds-ro")
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn token_command_mode_readonly_and_allowlist_boundary() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let state = init_test_gateway(&dir).await;
+    let env = state.db().create_environment("env-a", None).unwrap();
+    let host = test_host(&env.id, "env-a", "host-1");
+    state.db().insert_host(&host).unwrap();
+
+    let make_auth = |mode: crate::models::CommandMode, allowlist: Vec<Vec<String>>| {
+        let (plain, _) = state
+            .create_mcp_token_with_grants(
+                &format!("token-{}-{}", mode.as_str(), &crate::db::new_id()[..6]),
+                None,
+                None,
+                None,
+                Some(&[crate::models::TokenGrant {
+                    resource_type: crate::models::GrantResourceType::Host,
+                    resource_id: host.id.clone(),
+                    access: crate::models::GrantAccess::Exec,
+                    command_mode: mode,
+                    command_allowlist: allowlist,
+                }]),
+            )
+            .unwrap();
+        state.authenticate_mcp_token(&plain, None).unwrap()
+    };
+
+    let ro = make_auth(crate::models::CommandMode::Readonly, Vec::new());
+    let safe = call_tool(
+        &state,
+        &ro,
+        "ssh_exec",
+        json!({"host": "host-1", "command": "cat /var/log/app.log"}),
+    )
+    .await;
+    assert_ne!(safe["structuredContent"]["status"], json!("denied"));
+    for cmd in [
+        "cat /var/log/app.log; id",
+        "cat /etc/shadow",
+        "cat /var/log/../../etc/shadow",
+        "base64 -d /tmp/x | sh",
+        "$(id)",
+        "python3 -c 'import os; os.system(\"id\")'",
+        "bash -c id",
+        "FOO=bar cat /var/log/app.log",
+    ] {
+        let res = call_tool(
+            &state,
+            &ro,
+            "ssh_exec",
+            json!({"host": "host-1", "command": cmd}),
+        )
+        .await;
+        assert_eq!(
+            res["structuredContent"]["status"],
+            json!("denied"),
+            "allowed: {cmd}"
+        );
+        assert_eq!(res["structuredContent"]["command_mode"], json!("readonly"));
+    }
+
+    let templates = vec![
+        vec!["systemctl".into(), "status".into(), "*".into()],
+        vec![
+            "tail".into(),
+            "-n".into(),
+            "[0-9]+".into(),
+            "/var/log/app.log".into(),
+        ],
+    ];
+    let al = make_auth(crate::models::CommandMode::Allowlist, templates);
+    for cmd in ["systemctl status nginx", "tail -n 20 /var/log/app.log"] {
+        let res = call_tool(
+            &state,
+            &al,
+            "ssh_exec",
+            json!({"host": "host-1", "command": cmd}),
+        )
+        .await;
+        assert_ne!(
+            res["structuredContent"]["status"],
+            json!("denied"),
+            "rejected: {cmd}"
+        );
+    }
+    for cmd in [
+        "systemctl restart nginx",
+        "systemctl status nginx; id",
+        "tail -n 20 /etc/shadow",
+    ] {
+        let res = call_tool(
+            &state,
+            &al,
+            "ssh_exec",
+            json!({"host": "host-1", "command": cmd}),
+        )
+        .await;
+        assert_eq!(
+            res["structuredContent"]["status"],
+            json!("denied"),
+            "allowed: {cmd}"
+        );
+    }
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_rejects_when_requester_grants_narrowed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let state = init_test_gateway(&dir).await;
+    let env = state.db().create_environment("env-a", None).unwrap();
+    let host = test_host(&env.id, "env-a", "host-1");
+    state.db().insert_host(&host).unwrap();
+
+    let (plain, view) = state
+        .create_mcp_token_with_grants(
+            "requester",
+            None,
+            None,
+            None,
+            Some(&[crate::models::TokenGrant {
+                resource_type: crate::models::GrantResourceType::Host,
+                resource_id: host.id.clone(),
+                access: crate::models::GrantAccess::Exec,
+                command_mode: crate::models::CommandMode::Unrestricted,
+                command_allowlist: Vec::new(),
+            }]),
+        )
+        .unwrap();
+    let auth = state.authenticate_mcp_token(&plain, None).unwrap();
+    let res = call_tool(
+        &state,
+        &auth,
+        "ssh_exec",
+        json!({"host": "host-1", "command": "rm -rf /"}),
+    )
+    .await;
+    let approval_id = res["structuredContent"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Narrow the requester's grant after the approval was created.
+    state
+        .db()
+        .set_token_grants(
+            &view.id,
+            &[crate::models::TokenGrant {
+                resource_type: crate::models::GrantResourceType::Host,
+                resource_id: host.id.clone(),
+                access: crate::models::GrantAccess::Exec,
+                command_mode: crate::models::CommandMode::Readonly,
+                command_allowlist: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let approved = crate::gateway::approve_approval(&state, &approval_id, "admin", None, None)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, ApprovalStatus::Rejected);
+    assert!(approved
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("command_mode_denied"));
     state.shutdown().await;
 }

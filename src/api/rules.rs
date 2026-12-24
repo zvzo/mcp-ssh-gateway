@@ -36,6 +36,7 @@ pub(super) async fn list_rules(
         "approval_timeout_secs": timeout_secs,
         "policy_tiers": catalog.policy_tiers,
         "tier_actions": catalog.tier_actions,
+        "non_downgradable_rule_ids": catalog.non_downgradable_rule_ids,
     })))
 }
 
@@ -50,6 +51,9 @@ pub(super) async fn toggle_builtin_rule(
     Path(id): Path<String>,
     Json(input): Json<ToggleBuiltinInput>,
 ) -> ApiResult<Json<Value>> {
+    if !input.enabled && policy::is_non_downgradable_rule(&id) {
+        return Err(ApiError::forbidden(format!("不可禁用安全红线规则：{id}")));
+    }
     let rule = policy::set_builtin_rule_enabled(state.db(), &id, input.enabled)
         .map_err(ApiError::not_found)?;
     audit_event(

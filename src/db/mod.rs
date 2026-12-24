@@ -410,6 +410,22 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         Self::ensure_column(&conn, "approvals", "policy_fingerprint_at_request", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "target_fingerprint", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "decided_session_id", "TEXT")?;
+        // P1 object-level authorization: tokens start with no grants (fail-closed).
+        conn.execute_batch(
+            r#"
+CREATE TABLE IF NOT EXISTS token_grants (
+    token_id TEXT NOT NULL REFERENCES mcp_tokens(id) ON DELETE CASCADE,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    access TEXT NOT NULL,
+    command_mode TEXT NOT NULL DEFAULT 'readonly',
+    command_allowlist TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (token_id, resource_type, resource_id)
+);
+CREATE INDEX IF NOT EXISTS idx_token_grants_token ON token_grants(token_id);
+"#,
+        )?;
         Ok(())
     }
 

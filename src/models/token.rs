@@ -1,6 +1,269 @@
 //! MCP access token models, capability scopes and validation.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+
+// ---------------------------------------------------------------------------
+// Object-level authorization grants (token_grants)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantResourceType {
+    Environment,
+    Host,
+    Datasource,
+}
+
+impl GrantResourceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Host => "host",
+            Self::Datasource => "datasource",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "environment" => Some(Self::Environment),
+            "host" => Some(Self::Host),
+            "datasource" => Some(Self::Datasource),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantAccess {
+    Read,
+    Exec,
+    Write,
+}
+
+impl GrantAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Exec => "exec",
+            Self::Write => "write",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "exec" => Some(Self::Exec),
+            "write" => Some(Self::Write),
+            _ => None,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Read => 1,
+            Self::Exec => 2,
+            Self::Write => 3,
+        }
+    }
+}
+
+impl Ord for GrantAccess {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for GrantAccess {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Hard command boundary applied before policy evaluation. `unrestricted` is
+/// only for legacy/bootstrap tokens and must be explicitly granted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandMode {
+    #[default]
+    Readonly,
+    Allowlist,
+    Unrestricted,
+}
+
+impl CommandMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Readonly => "readonly",
+            Self::Allowlist => "allowlist",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "readonly" => Some(Self::Readonly),
+            "allowlist" => Some(Self::Allowlist),
+            "unrestricted" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+
+    /// Lower value means stricter boundary.
+    fn strictness(self) -> u8 {
+        match self {
+            Self::Readonly => 0,
+            Self::Allowlist => 1,
+            Self::Unrestricted => 2,
+        }
+    }
+}
+
+/// One object-level authorization row attached to an MCP token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenGrant {
+    pub resource_type: GrantResourceType,
+    pub resource_id: String,
+    pub access: GrantAccess,
+    #[serde(default)]
+    pub command_mode: CommandMode,
+    #[serde(default)]
+    pub command_allowlist: Vec<Vec<String>>,
+}
+
+/// API input form of a grant (strings are validated by `normalize_token_grants`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenGrantInput {
+    pub resource_type: String,
+    pub resource_id: String,
+    pub access: String,
+    #[serde(default)]
+    pub command_mode: Option<String>,
+    #[serde(default)]
+    pub command_allowlist: Vec<Vec<String>>,
+}
+
+pub fn normalize_token_grants(
+    input: Option<&[TokenGrantInput]>,
+) -> Result<Vec<TokenGrant>, String> {
+    let Some(raw) = input else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in raw {
+        let resource_type = GrantResourceType::parse(&item.resource_type)
+            .ok_or_else(|| format!("无效的授权资源类型：{}", item.resource_type))?;
+        let resource_id = item.resource_id.trim().to_string();
+        if resource_id.is_empty() || resource_id.len() > 128 {
+            return Err("授权资源 ID 不能为空且不能超过 128 个字符".into());
+        }
+        let access = GrantAccess::parse(&item.access)
+            .ok_or_else(|| format!("无效的授权访问级别：{}", item.access))?;
+        let command_mode = match item.command_mode.as_deref() {
+            Some(raw) => CommandMode::parse(raw).ok_or_else(|| format!("无效的命令模式：{raw}"))?,
+            None => CommandMode::Readonly,
+        };
+        let mut cmd_allowlist = Vec::new();
+        for template in &item.command_allowlist {
+            if template.is_empty() || template.iter().any(|s| s.trim().is_empty()) {
+                return Err("命令白名单模板不能为空".into());
+            }
+            cmd_allowlist.push(template.iter().map(|s| s.trim().to_string()).collect());
+        }
+        if command_mode == CommandMode::Allowlist && cmd_allowlist.is_empty() {
+            return Err("allowlist 模式必须至少配置一条 argv 白名单模板".into());
+        }
+        out.push(TokenGrant {
+            resource_type,
+            resource_id,
+            access,
+            command_mode,
+            command_allowlist: cmd_allowlist,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolved grant set carried with an authenticated token.
+#[derive(Debug, Clone, Default)]
+pub struct TokenGrants {
+    pub items: Vec<TokenGrant>,
+}
+
+impl TokenGrants {
+    /// Full object access represented as an ordinary grant, used only for the
+    /// local `--mcp-token` startup override and first-run bootstrap token.
+    pub fn full_access() -> Self {
+        Self {
+            items: vec![TokenGrant {
+                resource_type: GrantResourceType::Environment,
+                resource_id: "*".into(),
+                access: GrantAccess::Write,
+                command_mode: CommandMode::Unrestricted,
+                command_allowlist: Vec::new(),
+            }],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Object-level check. Explicit `host`/`datasource` grants take precedence
+    /// over `environment` grants; an environment grant covers all resources in
+    /// that environment (or all environments when resource_id is `*`).
+    pub fn can_access(
+        &self,
+        resource_type: GrantResourceType,
+        resource_id: &str,
+        environment_id: Option<&str>,
+        required: GrantAccess,
+    ) -> bool {
+        let mut env_match: Option<&TokenGrant> = None;
+        let mut exact_match: Option<&TokenGrant> = None;
+        for g in &self.items {
+            if g.resource_type == resource_type && g.resource_id == resource_id {
+                exact_match = Some(g);
+            } else if g.resource_type == GrantResourceType::Environment
+                && (g.resource_id == "*" || environment_id.is_some_and(|env| g.resource_id == env))
+                && env_match.is_none_or(|prev| g.access > prev.access)
+            {
+                env_match = Some(g);
+            }
+        }
+        let selected = exact_match.or(env_match);
+        selected.is_some_and(|g| g.access >= required)
+    }
+
+    /// Effective command boundary (mode + argv templates) for a host; `None`
+    /// means no `exec` grant exists. When multiple grants apply, the strictest
+    /// mode wins and its allowlist is used.
+    pub fn command_policy_for(
+        &self,
+        resource_type: GrantResourceType,
+        resource_id: &str,
+        environment_id: Option<&str>,
+    ) -> Option<(CommandMode, Vec<Vec<String>>)> {
+        let mut selected: Option<&TokenGrant> = None;
+        for g in &self.items {
+            if g.access < GrantAccess::Exec {
+                continue;
+            }
+            let applies = (g.resource_type == resource_type && g.resource_id == resource_id)
+                || (g.resource_type == GrantResourceType::Environment
+                    && (g.resource_id == "*"
+                        || environment_id.is_some_and(|env| g.resource_id == env)));
+            if applies
+                && selected
+                    .is_none_or(|prev| g.command_mode.strictness() < prev.command_mode.strictness())
+            {
+                selected = Some(g);
+            }
+        }
+        selected.map(|g| (g.command_mode, g.command_allowlist.clone()))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // MCP access tokens (one per AI client, so audit logs and approvals can tell
@@ -140,6 +403,7 @@ impl McpTokenRow {
             last_used_ip: self.last_used_ip.clone(),
             expires_at: self.expires_at.clone(),
             scopes: self.scopes.clone(),
+            grants: Vec::new(),
         }
     }
 }
@@ -164,6 +428,8 @@ pub struct McpTokenView {
     pub expires_at: Option<String>,
     /// Capability scopes granted to this token (e.g. `["ssh","db:read"]`).
     pub scopes: Vec<String>,
+    /// Object-level grants (environments, hosts, datasources and command modes).
+    pub grants: Vec<TokenGrant>,
 }
 
 pub fn validate_token_name(raw: &str) -> Result<String, String> {
@@ -207,4 +473,3 @@ pub fn token_expiry_from_days(
         )),
     }
 }
-

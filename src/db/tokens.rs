@@ -1,6 +1,10 @@
 //! MCP access token persistence.
 
+use crate::models::CommandMode;
+use crate::models::GrantAccess;
+use crate::models::GrantResourceType;
 use crate::models::McpTokenRow;
+use crate::models::TokenGrant;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
@@ -150,10 +154,67 @@ FROM mcp_tokens
     }
 
     pub fn delete_mcp_token(&self, id: &str) -> rusqlite::Result<bool> {
-        let changed = self
-            .conn
-            .lock()
-            .execute("DELETE FROM mcp_tokens WHERE id = ?1", params![id])?;
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM token_grants WHERE token_id = ?1", params![id])?;
+        let changed = conn.execute("DELETE FROM mcp_tokens WHERE id = ?1", params![id])?;
         Ok(changed > 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Object-level grants
+    // ------------------------------------------------------------------
+
+    pub fn list_token_grants(&self, token_id: &str) -> rusqlite::Result<Vec<TokenGrant>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT resource_type, resource_id, access, command_mode, command_allowlist
+               FROM token_grants WHERE token_id = ?1
+               ORDER BY resource_type, resource_id"#,
+        )?;
+        let rows = stmt.query_map(params![token_id], |row| {
+            let resource_type: String = row.get(0)?;
+            let access: String = row.get(2)?;
+            let mode: String = row.get(3)?;
+            let allowlist_raw: String = row.get(4)?;
+            Ok(TokenGrant {
+                resource_type: GrantResourceType::parse(&resource_type)
+                    .unwrap_or(GrantResourceType::Host),
+                resource_id: row.get(1)?,
+                access: GrantAccess::parse(&access).unwrap_or(GrantAccess::Read),
+                command_mode: CommandMode::parse(&mode).unwrap_or(CommandMode::Readonly),
+                command_allowlist: serde_json::from_str(&allowlist_raw).unwrap_or_default(),
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Atomically replace all grants of a token.
+    pub fn set_token_grants(&self, token_id: &str, grants: &[TokenGrant]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM token_grants WHERE token_id = ?1",
+            params![token_id],
+        )?;
+        for g in grants {
+            let allowlist =
+                serde_json::to_string(&g.command_allowlist).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                r#"INSERT INTO token_grants (
+                    token_id, resource_type, resource_id, access, command_mode,
+                    command_allowlist, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+                params![
+                    token_id,
+                    g.resource_type.as_str(),
+                    g.resource_id,
+                    g.access.as_str(),
+                    g.command_mode.as_str(),
+                    allowlist,
+                    crate::db::now_iso(),
+                ],
+            )?;
+        }
+        tx.commit()
     }
 }
