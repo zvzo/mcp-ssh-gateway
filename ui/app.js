@@ -156,10 +156,10 @@
   };
 
   const POLICY_TIERS = {
-    strict: { label: '严格', cls: 'danger', desc: '全部内置规则按基线动作执行（生产默认）' },
-    standard: { label: '标准', cls: 'warn', desc: '确定性入侵类保持阻止；容器逃逸、文件共享域名、关闭审计等降级为人工审批（测试/预发）' },
-    relaxed: { label: '宽松', cls: 'info', desc: '仅保留不可逆主机破坏红线与反向 Shell 拦截，其余降级为仅告警（开发/本地）' },
-    observe: { label: '仅观察', cls: 'neutral', desc: '全部规则仅记录告警，不阻断也不进入审批（新规则试运行）' }
+    strict: { label: '严格', cls: 'danger', desc: '全部内置规则按基线动作执行（生产默认）', short: '全部内置规则按基线动作执行' },
+    standard: { label: '标准', cls: 'warn', desc: '确定性入侵类保持阻止；容器逃逸、文件共享域名、关闭审计等降级为人工审批（测试/预发）', short: '入侵类保持阻止，部分规则降为人工审批' },
+    relaxed: { label: '宽松', cls: 'info', desc: '仅保留不可逆主机破坏红线与反向 Shell 拦截，其余降级为仅告警（开发/本地）', short: '仅保留红线拦截，其余规则降为仅告警' },
+    observe: { label: '仅观察', cls: 'neutral', desc: '全部规则仅记录告警，不阻断也不进入审批（新规则试运行）', short: '全部规则仅记录告警，不阻断也不审批' }
   };
 
   function policyTierBadge(tier) {
@@ -1368,19 +1368,44 @@
       return head + '<div class="card"><div class="empty"><div class="empty-ico">' + icon('env', 24) + '</div><b>还没有环境</b><p>创建第一个环境，然后就可以在其中添加 SSH 主机。</p><button class="btn btn-primary" type="button" data-action="open-add-env">' + icon('plus', 15) + ' 新增环境</button></div></div>';
     }
     const cards = envs.map(function (env) {
-      const names = {};
+      const tierKey = env.policy_tier || 'strict';
+      const tier = POLICY_TIERS[tierKey] || { desc: '', short: '' };
+      const desc = env.description || '';
+      const hostCount = Number(env.host_count) || 0;
+      const dsCount = Number(env.datasource_count) || 0;
       return '<div class="card env-card" data-key="env-' + esc(env.id) + '">' +
-        '<div class="env-card-top"><span class="stat-icon" style="--stat-tint:var(--accent-soft);--stat-color:var(--accent-2)">' + icon('env', 18) + '</span>' +
-          '<div><h3>' + esc(env.name) + ' ' + policyTierBadge(env.policy_tier) + '</h3><div class="cell-sub">创建于 ' + esc(fmtTime(env.created_at)) + '</div></div></div>' +
-        '<p class="env-card-desc">' + (env.description ? esc(env.description) : '<span class="muted">暂无描述</span>') + '</p>' +
-        '<div class="env-card-foot"><div class="env-counts"><span class="env-count">' + esc(env.host_count) + ' 台主机</span><span class="env-count">' + esc(env.datasource_count || 0) + ' 个数据源</span></div>' +
-          '<div class="row-actions">' +
-            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '">' + icon('server', 13) + ' 主机 ' + icon('arrow', 13) + '</button>' +
-            '<button class="btn btn-soft btn-sm" type="button" data-action="env-view-datasources" data-id="' + esc(env.id) + '">' + icon('database', 13) + ' 数据源 ' + icon('arrow', 13) + '</button>' +
-            '<button class="btn btn-soft btn-sm" type="button" data-action="edit-env-policy" data-id="' + esc(env.id) + '" title="切换规则策略档位">' + icon('shield', 13) + ' 策略档位</button>' +
-            '<button class="icon-btn sm" type="button" data-action="edit-env" data-id="' + esc(env.id) + '" title="编辑环境">' + icon('edit', 15) + '</button>' +
-            '<button class="icon-btn sm danger" type="button" data-action="delete-env" data-id="' + esc(env.id) + '" title="删除环境">' + icon('trash', 15) + '</button>' +
-          '</div></div></div>';
+        '<div class="env-card-top">' +
+          '<span class="stat-icon" style="--stat-tint:var(--accent-soft);--stat-color:var(--accent-2)">' + icon('env', 18) + '</span>' +
+          '<div class="env-card-heading">' +
+            '<div class="env-card-title"><h3 title="' + esc(env.name) + '">' + esc(env.name) + '</h3>' + policyTierBadge(tierKey) + '</div>' +
+            '<div class="cell-sub env-card-time" title="' + esc(fmtFull(env.created_at)) + '">' + icon('clock', 12) + ' 创建于 ' + esc(fmtTime(env.created_at)) + '</div>' +
+          '</div>' +
+          '<div class="env-card-tools">' +
+            '<button class="icon-btn sm" type="button" data-action="edit-env" data-id="' + esc(env.id) + '" title="编辑环境" aria-label="编辑环境">' + icon('edit', 15) + '</button>' +
+            '<button class="icon-btn sm danger" type="button" data-action="delete-env" data-id="' + esc(env.id) + '" title="删除环境" aria-label="删除环境">' + icon('trash', 15) + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<p class="env-card-desc' + (desc ? '' : ' is-empty') + '"' + (desc ? ' title="' + esc(desc) + '"' : '') + '>' + (desc ? esc(desc) : '暂无描述') + '</p>' +
+        '<div class="env-card-stats">' +
+          '<button class="env-stat" type="button" data-action="env-view-hosts" data-id="' + esc(env.id) + '" title="查看「' + esc(env.name) + '」下的主机">' +
+            '<span class="env-stat-ico">' + icon('server', 15) + '</span>' +
+            '<span class="env-stat-main"><b>' + esc(hostCount) + '</b><span>台主机</span></span>' +
+            '<span class="env-stat-go">' + icon('arrow', 13) + '</span>' +
+          '</button>' +
+          '<button class="env-stat" type="button" data-action="env-view-datasources" data-id="' + esc(env.id) + '" title="查看「' + esc(env.name) + '」下的数据源">' +
+            '<span class="env-stat-ico db">' + icon('database', 15) + '</span>' +
+            '<span class="env-stat-main"><b>' + esc(dsCount) + '</b><span>个数据源</span></span>' +
+            '<span class="env-stat-go">' + icon('arrow', 13) + '</span>' +
+          '</button>' +
+        '</div>' +
+        '<div class="env-card-foot">' +
+          '<div class="env-tier-head">' +
+            '<span class="env-tier-title">' + icon('shield', 13) + ' 策略档位</span>' +
+            '<button class="btn btn-soft btn-sm env-tier-btn" type="button" data-action="edit-env-policy" data-id="' + esc(env.id) + '" title="切换规则策略档位">' + icon('edit', 12) + ' 调整</button>' +
+          '</div>' +
+          '<div class="env-tier-desc" title="' + esc(tier.desc || '') + '">' + esc(tier.short || tier.desc || '') + '</div>' +
+        '</div>' +
+      '</div>';
     }).join('');
     return head + '<div class="env-cards-grid">' + cards + '</div>';
   }
@@ -3065,7 +3090,7 @@
   function openEnvModal(env) {
     const editing = !!env;
     const tierSelect = editing
-      ? '<div class="field"><label>策略档位</label><div>' + policyTierBadge(env.policy_tier) + ' <span class="hint">在环境卡片上点击「策略档位」进行切换（生产降级需二次确认）</span></div></div>'
+      ? '<div class="field"><label>策略档位</label><div>' + policyTierBadge(env.policy_tier) + ' <span class="hint">在环境卡片底部的策略档位区域点击「调整」进行切换（生产降级需二次确认）</span></div></div>'
       : '<div class="field"><label>策略档位</label><select class="input" name="policy_tier">' +
           Object.keys(POLICY_TIERS).map(function (k) {
             return '<option value="' + k + '"' + (k === 'strict' ? ' selected' : '') + '>' + esc(POLICY_TIERS[k].label) + ' — ' + esc(POLICY_TIERS[k].desc) + '</option>';
