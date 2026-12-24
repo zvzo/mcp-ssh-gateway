@@ -237,3 +237,51 @@ fn approval_claim_is_atomic_and_expires_due() {
     assert!(!db.claim_approval("a2", &now_str, "admin").unwrap());
     assert!(!db.reject_approval("a2", &now_str, "admin", None).unwrap());
 }
+
+#[test]
+fn command_presets_are_seeded_and_maintainable() {
+    use crate::models::CommandPreset;
+    use crate::models::BUILTIN_COMMAND_PRESETS;
+
+    let db = Db::open_in_memory().unwrap();
+    let presets = db.list_command_presets().unwrap();
+    assert_eq!(presets.len(), BUILTIN_COMMAND_PRESETS.len());
+    assert!(presets.iter().all(|p| p.builtin && p.enabled));
+
+    let status = presets
+        .iter()
+        .find(|p| p.id == "preset-systemctl-status")
+        .unwrap();
+    assert_eq!(status.template, "systemctl status *");
+    assert!(db
+        .update_command_preset(
+            &status.id,
+            "查看服务状态",
+            "自定义说明",
+            "inspect",
+            "systemctl status *",
+            false,
+        )
+        .unwrap());
+    let updated = db.get_command_preset(&status.id).unwrap().unwrap();
+    assert!(!updated.enabled);
+    assert_eq!(updated.description, "自定义说明");
+
+    let custom = CommandPreset {
+        id: new_id(),
+        name: "查看服务详情".into(),
+        description: String::new(),
+        category: "custom".into(),
+        template: "systemctl show *".into(),
+        builtin: false,
+        enabled: true,
+        created_at: now_iso(),
+        updated_at: now_iso(),
+    };
+    db.insert_command_preset(&custom).unwrap();
+    assert!(db.get_command_preset(&custom.id).unwrap().is_some());
+    assert!(db.delete_command_preset(&custom.id).unwrap());
+    assert!(!db.delete_command_preset(&custom.id).unwrap());
+    assert!(db.get_command_preset(&custom.id).unwrap().is_none());
+    assert!(!db.delete_command_preset("missing").unwrap());
+}

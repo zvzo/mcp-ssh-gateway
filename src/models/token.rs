@@ -166,10 +166,9 @@ pub fn normalize_token_grants(
         };
         let mut cmd_allowlist = Vec::new();
         for template in &item.command_allowlist {
-            if template.is_empty() || template.iter().any(|s| s.trim().is_empty()) {
-                return Err("命令白名单模板不能为空".into());
-            }
-            cmd_allowlist.push(template.iter().map(|s| s.trim().to_string()).collect());
+            let normalized = super::command_preset::normalize_argv_template(template)
+                .map_err(|e| format!("无效的命令白名单模板：{e}"))?;
+            cmd_allowlist.push(normalized);
         }
         if command_mode == CommandMode::Allowlist && cmd_allowlist.is_empty() {
             return Err("allowlist 模式必须至少配置一条 argv 白名单模板".into());

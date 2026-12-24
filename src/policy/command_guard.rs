@@ -211,6 +211,21 @@ fn allowlist_matches(argv: &[String], templates: &[Vec<String>]) -> bool {
     })
 }
 
+/// Public view of the built-in read-only boundary (for the management UI).
+pub fn readonly_binaries() -> &'static [&'static str] {
+    READONLY_BINARIES
+}
+
+/// Multi-purpose read-only tools and the subcommands permitted in readonly mode.
+pub fn readonly_subcommands() -> &'static [(&'static str, &'static [&'static str])] {
+    READONLY_SUBCOMMANDS
+}
+
+/// Path fragments and markers rejected in readonly mode.
+pub fn sensitive_fragments() -> &'static [&'static str] {
+    SENSITIVE_FRAGMENTS
+}
+
 /// Enforce the token's hard command boundary. Returns `Err(reason)` when the
 /// command is outside the boundary; callers must deny without consulting
 /// `policy::evaluate_for_env` for permission.

@@ -193,6 +193,7 @@ mod approvals;
 mod audit;
 mod auth;
 mod datasources;
+mod command_presets;
 mod environments;
 mod hosts;
 mod lan_access;
@@ -322,6 +323,17 @@ pub fn router() -> Router<AppState> {
             put(tokens::update_token).delete(tokens::delete_token),
         )
         .route("/api/tokens/{id}/rotate", post(tokens::rotate_token))
+        // SSH command allowlist preset library + built-in readonly catalog
+        .route(
+            "/api/command-presets",
+            get(command_presets::list_command_presets)
+                .post(command_presets::create_command_preset),
+        )
+        .route(
+            "/api/command-presets/{id}",
+            put(command_presets::update_command_preset)
+                .delete(command_presets::delete_command_preset),
+        )
         // Update check & self-upgrade (GitHub Releases)
         .route("/api/update", get(self_update::get_update))
         .route("/api/update/check", post(self_update::check_update))

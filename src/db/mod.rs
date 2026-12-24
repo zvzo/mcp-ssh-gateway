@@ -424,8 +424,20 @@ CREATE TABLE IF NOT EXISTS token_grants (
     PRIMARY KEY (token_id, resource_type, resource_id)
 );
 CREATE INDEX IF NOT EXISTS idx_token_grants_token ON token_grants(token_id);
+CREATE TABLE IF NOT EXISTS command_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'custom',
+    template TEXT NOT NULL,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#,
         )?;
+        command_presets::seed_builtin_presets(&conn)?;
         Ok(())
     }
 
@@ -463,6 +475,7 @@ pub fn crypto_err_to_string(e: CryptoError) -> String {
 
 mod approvals;
 mod audit;
+mod command_presets;
 mod datasources;
 mod hosts;
 mod rules;

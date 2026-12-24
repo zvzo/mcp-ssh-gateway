@@ -72,3 +72,35 @@ fn empty_password_becomes_none() {
     let v = input.validate().unwrap();
     assert!(v.password.is_none());
 }
+
+#[test]
+fn token_grant_templates_are_validated_like_presets() {
+    let base = |template: Vec<String>| TokenGrantInput {
+        resource_type: "environment".into(),
+        resource_id: "*".into(),
+        access: "exec".into(),
+        command_mode: Some("allowlist".into()),
+        command_allowlist: vec![template],
+    };
+    let ok = normalize_token_grants(Some(&[base(vec![
+        "systemctl".into(),
+        "status".into(),
+        "*".into(),
+    ])]))
+    .unwrap();
+    assert_eq!(ok[0].command_allowlist[0].len(), 3);
+
+    assert!(normalize_token_grants(Some(&[base(vec!["*".into(), "*".into()])])).is_err());
+    assert!(normalize_token_grants(Some(&[base(vec![
+        "bash".into(),
+        "-c".into(),
+        "*".into()
+    ])]))
+    .is_err());
+    assert!(normalize_token_grants(Some(&[base(vec![
+        "systemctl".into(),
+        "restart".into(),
+        "$UNIT".into()
+    ])]))
+    .is_err());
+}

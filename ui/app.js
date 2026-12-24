@@ -146,7 +146,7 @@
     'datasource.created': '新增数据源', 'datasource.updated': '更新数据源', 'datasource.deleted': '删除数据源',
     'host.created': '新增主机', 'host.updated': '更新主机', 'host.deleted': '删除主机',
     'rule.created': '新增自定义规则', 'rule.updated': '更新自定义规则', 'rule.deleted': '删除自定义规则', 'rule.builtin_toggled': '启停内置规则',
-    'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'mcp.unauthorized': '未授权访问 MCP', 'mcp.ip_blocked': '拦截局域网 MCP 访问', 'lan.updated': '更新局域网访问设置', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
+    'settings.updated': '更新系统设置', 'update.checked': '检查更新', 'update.available': '发现新版本', 'update.installed': '安装更新', 'update.install_failed': '安装更新失败', 'update.check_failed': '检查更新失败', 'update.settings_updated': '更新自动检查设置', 'update.restart_scheduled': '重启应用更新', 'update.restart_deferred': '延后到下次启动更新', 'mcp_token.created': '新建 MCP 令牌', 'mcp_token.updated': '更新 MCP 令牌', 'mcp_token.rotated': '轮换 MCP 令牌', 'mcp_token.deleted': '删除 MCP 令牌', 'command_preset.created': '新增命令预设', 'command_preset.updated': '更新命令预设', 'command_preset.deleted': '删除命令预设', 'mcp.unauthorized': '未授权访问 MCP', 'mcp.ip_blocked': '拦截局域网 MCP 访问', 'lan.updated': '更新局域网访问设置', 'audit.pruned': '清理审计日志', 'audit.exported': '导出审计日志'
   };
 
   const TOKEN_STATUS = {
@@ -225,6 +225,8 @@
     actionBusy: 0,
     refreshBusy: 0,
     rules: null,
+    commandPresets: null,
+    presetFilter: { q: '', category: '' },
     settings: null,
     tokens: null,
     update: null,
@@ -443,6 +445,14 @@
       throw new ApiError(msg, res.status, (data && data.error && data.error.code) || 'error');
     }
     return data;
+  }
+
+  /** Best-effort GET used for auxiliary data that should never block a page. */
+  function optionalApi(path) {
+    return api(path).catch(function (err) {
+      if (err && err.status === 401) throw err;
+      return null;
+    });
   }
 
   /* ======================================================================
@@ -952,16 +962,19 @@
         if (state.route !== route) return;
         state.environments = data.environments || [];
       } else if (route === 'mcp') {
-        const results = await Promise.all([api('/settings'), api('/tokens'), api('/lan-access')]);
+        const results = await Promise.all([api('/settings'), api('/tokens'), api('/lan-access'), api('/environments'), optionalApi('/command-presets')]);
         if (state.route !== route) return;
         state.settings = results[0];
         state.tokens = results[1];
         state.lanAccess = results[2];
+        state.environments = results[3].environments || [];
+        if (results[4]) state.commandPresets = results[4];
       } else if (route === 'rules') {
-        const results = await Promise.all([api('/rules'), api('/environments')]);
+        const results = await Promise.all([api('/rules'), api('/environments'), optionalApi('/command-presets')]);
         if (state.route !== route) return;
         state.rules = results[0];
         state.environments = results[1].environments || [];
+        if (results[2]) state.commandPresets = results[2];
       } else if (route === 'approvals') {
         await refreshApprovals(silent);
         return;
@@ -2019,24 +2032,96 @@
     return '<div class="test-result ' + cls + '"><div class="test-result-head">' + icon(iconName, 17) + ' ' + esc(title) + '</div><div class="test-result-body">' + body + '</div></div>';
   }
 
+  function renderPresetRow(p) {
+    return '<div class="rule-item preset-item' + (p.enabled ? '' : ' disabled') + '" data-key="preset-' + esc(p.id) + '">' +
+      '<div class="rule-main"><div class="rule-title-row"><b>' + esc(p.name) + '</b>' +
+        (p.builtin ? '<span class="badge outline">内置</span>' : '<span class="badge neutral">自定义</span>') +
+        (p.enabled ? '' : '<span class="badge neutral">已停用</span>') + '</div>' +
+        '<div class="rule-custom-pattern">' + esc(p.template) + '</div>' +
+        (p.description ? '<div class="rule-desc">' + esc(p.description) + '</div>' : '') +
+      '</div>' +
+      '<div class="rule-controls">' +
+        '<label class="switch" title="' + (p.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-change="toggle-command-preset" data-id="' + esc(p.id) + '"' + (p.enabled ? ' checked' : '') + ' /><span class="track"></span></label>' +
+        '<button class="icon-btn sm" type="button" data-action="edit-command-preset" data-id="' + esc(p.id) + '" title="编辑预设">' + icon('edit', 15) + '</button>' +
+        (p.builtin ? '' : '<button class="icon-btn sm danger" type="button" data-action="delete-command-preset" data-id="' + esc(p.id) + '" title="删除预设">' + icon('trash', 15) + '</button>') +
+      '</div></div>';
+  }
+
+  function commandPresetRowsHtml() {
+    const cat = commandPresetCatalog();
+    const f = state.presetFilter || { q: '', category: '' };
+    const q = String(f.q || '').trim().toLowerCase();
+    const presets = cat.presets;
+    const filtered = presets.filter(function (p) {
+      if (f.category && p.category !== f.category) return false;
+      if (!q) return true;
+      const hay = [p.name, p.template, p.description || '', presetCategoryLabel(p.category)].join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    if (!filtered.length) {
+      return '<div class="mini-empty">' + (presets.length ? '没有匹配的预设，试试调整搜索词或分类筛选。' : '还没有命令预设，点击右上角「新增预设」创建。') + '</div>';
+    }
+    const order = cat.categories.map(function (c) { return c.id; });
+    const groups = {};
+    filtered.forEach(function (p) {
+      const key = p.category || 'custom';
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(p);
+    });
+    return Object.keys(groups).sort(function (a, b) {
+      const ia = order.indexOf(a), ib = order.indexOf(b);
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+    }).map(function (key) {
+      return '<div class="preset-group"><div class="preset-group-title">' + esc(presetCategoryLabel(key)) +
+        '<span class="badge neutral">' + groups[key].length + '</span>' +
+        (key === 'service' ? '<span class="hint">会变更服务状态，命中拦截规则时仍需人工审批</span>' : '') +
+        '</div>' + groups[key].map(renderPresetRow).join('') + '</div>';
+    }).join('');
+  }
+
+  function updatePresetsList() {
+    const list = document.getElementById('presets-list');
+    if (list) list.innerHTML = commandPresetRowsHtml();
+  }
+
   function renderRules() {
     const cat = state.rules;
     if (!cat) return loadingHtml();
     const builtin = cat.builtin || [];
     const custom = cat.custom || [];
     const sql = cat.sql || [];
+    const presets = (state.commandPresets && state.commandPresets.presets) || [];
     const enabledBuiltin = builtin.filter(function (r) { return r.enabled; }).length;
     const enabledSql = sql.filter(function (r) { return r.enabled; }).length;
-    const tab = ['builtin', 'sql', 'custom', 'test'].indexOf(state.ruleTab) >= 0 ? state.ruleTab : 'builtin';
-    const head = pageHead('拦截规则', '执行前的安全规则：SSH 命令与数据库 SQL 命中已启用规则时进入人工审批、直接阻止或仅告警；支持内置规则、SQL 规则与自定义规则，并可按环境策略档位调整执行强度。',
+    const enabledPresets = presets.filter(function (p) { return p.enabled; }).length;
+    const tab = ['builtin', 'sql', 'custom', 'test', 'presets'].indexOf(state.ruleTab) >= 0 ? state.ruleTab : 'builtin';
+    const head = pageHead('拦截规则', '执行前的安全规则：SSH 命令与数据库 SQL 命中已启用规则时进入人工审批、直接阻止或仅告警；支持内置规则、SQL 规则、自定义规则与命令白名单预设，并可按环境策略档位调整执行强度。',
       refreshBtn('refresh-route') +
-      '<button class="btn btn-primary" type="button" data-action="open-add-rule">' + icon('plus', 15) + ' 新增规则</button>');
+      (tab === 'presets'
+        ? '<button class="btn btn-primary" type="button" data-action="open-add-command-preset">' + icon('plus', 15) + ' 新增预设</button>'
+        : '<button class="btn btn-primary" type="button" data-action="open-add-rule">' + icon('plus', 15) + ' 新增规则</button>'));
     const tabs = '<div class="tabs">' +
       '<button class="tab' + (tab === 'builtin' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="builtin">' + icon('shield', 14) + ' 内置规则<span class="tab-count token-count">' + enabledBuiltin + ' / ' + builtin.length + '</span></button>' +
       '<button class="tab' + (tab === 'sql' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="sql">' + icon('database', 14) + ' SQL 规则<span class="tab-count token-count">' + enabledSql + ' / ' + sql.length + '</span></button>' +
       '<button class="tab' + (tab === 'custom' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="custom">' + icon('edit', 14) + ' 自定义规则<span class="tab-count token-count">' + custom.length + '</span></button>' +
+      '<button class="tab' + (tab === 'presets' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="presets">' + icon('terminal', 14) + ' 命令预设<span class="tab-count token-count">' + enabledPresets + ' / ' + presets.length + '</span></button>' +
       '<button class="tab' + (tab === 'test' ? ' active' : '') + '" type="button" data-action="rule-tab" data-tab="test">' + icon('search', 14) + ' 规则检测</button>' +
       '</div>';
+    if (tab === 'presets') {
+      const f = state.presetFilter || { q: '', category: '' };
+      const catOpts = '<option value="">全部分类</option>' + commandPresetCatalog().categories.map(function (c) {
+        return '<option value="' + esc(c.id) + '"' + (f.category === c.id ? ' selected' : '') + '>' + esc(c.label) + '</option>';
+      }).join('');
+      const roBody = readonlyCatalogHtml(false);
+      const roCard = '<details class="ro-card"><summary>' + icon('shield', 14) + ' 查看内置只读白名单（只读模式的固定边界）</summary><div class="perm-readonly">' + roBody + '</div></details>';
+      const presetCard = '<div class="card"><div class="card-head"><div><h2>' + icon('terminal', 17) + ' 命令预设库 ' + helpTip('令牌权限选择「命令白名单」时可从预设库勾选模板，也可以手工填写。预设只是允许执行的 argv 范围，不会绕过内置拦截规则与人工审批；内置预设可编辑或停用，自定义预设可删除。') + '</h2></div></div>' +
+        '<div class="card-body">' +
+          '<div class="hint" style="margin-bottom:10px">这里维护供令牌权限面板使用的 argv 白名单模板预设：支持分类、按名称/命令/说明搜索、启停、编辑与新增；内置预设不可删除。模板按 argv 逐段匹配（<code class="inline-code">*</code> 任意单段、<code class="inline-code">[0-9]+</code> 数字段、<code class="inline-code">/var/log/.*</code> 路径），第一段必须是具体命令名。</div>' +
+          '<div class="preset-toolbar"><input class="input" id="preset-search" type="search" placeholder="搜索预设名称、命令模板或说明" autocomplete="off" value="' + esc(f.q || '') + '" /><select class="input" id="preset-category-filter" aria-label="按分类筛选">' + catOpts + '</select></div>' +
+          '<div id="presets-list" data-morph-skip>' + commandPresetRowsHtml() + '</div>' +
+        '</div></div>';
+      return head + tabs + roCard + presetCard;
+    }
     if (tab === 'test') {
       const testKind = state.ruleTestKind === 'sql' ? 'sql' : 'command';
       const testPlaceholder = testKind === 'sql'
@@ -3026,61 +3111,370 @@
    * MCP token management
    * ==================================================================== */
 
+  const COMMAND_MODE_META = {
+    readonly: { label: '只读命令', badge: '只读命令' },
+    allowlist: { label: '命令白名单', badge: '白名单' },
+    unrestricted: { label: '不受限', badge: '不受限' }
+  };
+
   function grantBadges(tk) {
     const grants = Array.isArray(tk.grants) ? tk.grants : [];
-    if (!grants.length) return '<span class="badge outline">未授权对象</span>';
-    const modes = Array.from(new Set(grants.map(function (g) { return g.command_mode || 'readonly'; })));
-    const targets = grants.some(function (g) { return g.resource_id === '*'; })
-      ? '全部环境'
-      : grants.map(function (g) { return g.resource_id; }).join('、');
-    return '<span class="badge outline">授权 ' + esc(targets) + ' · ' + esc(modes.join('/')) + '</span>';
+    if (!grants.length) return '<span class="badge outline">无对象权限</span>';
+    const envNames = {};
+    (state.environments || []).forEach(function (e) { envNames[e.id] = e.name; });
+    const all = grants.some(function (g) { return g.resource_id === '*'; });
+    let targets = '全部环境';
+    if (!all) {
+      const names = [];
+      grants.forEach(function (g) {
+        const n = g.resource_type === 'environment' ? (envNames[g.resource_id] || g.resource_id) : g.resource_id;
+        if (names.indexOf(n) < 0) names.push(n);
+      });
+      targets = names.join('、');
+    }
+    const modes = grants.map(function (g) { return g.command_mode || 'readonly'; });
+    const mode = modes.indexOf('unrestricted') >= 0 ? 'unrestricted'
+      : (modes.indexOf('allowlist') >= 0 ? 'allowlist' : 'readonly');
+    return '<span class="badge outline">' + icon('shield', 11) + esc(targets) + ' · ' + esc((COMMAND_MODE_META[mode] || {}).badge || mode) + '</span>';
   }
 
-  function grantFieldsHtml(grants) {
+  /**
+   * Unified permission editor: 作用范围 (all/specific envs) + 允许的能力
+   * (scopes) + SSH 命令边界. The raw grant access level is derived from the
+   * selected capabilities, so users never pick overlapping read/exec/write
+   * ladders or raw scope strings.
+   */
+  const DEFAULT_PRESET_CATEGORIES = [
+    { id: 'inspect', label: '只读查看' }, { id: 'logs', label: '日志排查' }, { id: 'service', label: '服务管理' },
+    { id: 'network', label: '网络诊断' }, { id: 'container', label: '容器 / K8s' }, { id: 'database', label: '数据库运维' },
+    { id: 'custom', label: '自定义' }
+  ];
+
+  function commandPresetCatalog() {
+    const raw = state.commandPresets || {};
+    const cats = Array.isArray(raw.categories) && raw.categories.length ? raw.categories : DEFAULT_PRESET_CATEGORIES;
+    return {
+      presets: Array.isArray(raw.presets) ? raw.presets : [],
+      categories: cats,
+      readonly: raw.readonly || {}
+    };
+  }
+
+  function presetCategoryLabel(id) {
+    const found = commandPresetCatalog().categories.find(function (c) { return c.id === id; });
+    return found ? found.label : (id || '自定义');
+  }
+
+  function parseAllowlistLines(text) {
+    return String(text || '').split('\n').map(function (s) {
+      return s.trim().replace(/\s+/g, ' ');
+    }).filter(Boolean);
+  }
+
+  /** Built-in readonly catalog (fixed by the gateway, displayed for reference). */
+  function readonlyCatalogHtml(withSearch) {
+    const ro = commandPresetCatalog().readonly;
+    const binaries = Array.isArray(ro.binaries) ? ro.binaries : [];
+    const subcommands = Array.isArray(ro.subcommands) ? ro.subcommands : [];
+    const fragments = Array.isArray(ro.sensitive_fragments) ? ro.sensitive_fragments : [];
+    if (!binaries.length && !subcommands.length) {
+      return '<div class="hint">只读白名单暂未加载。</div>';
+    }
+    const entries = [];
+    binaries.forEach(function (b) { entries.push({ label: b, kind: 'bin' }); });
+    let subCount = 0;
+    subcommands.forEach(function (item) {
+      (item.subcommands || []).forEach(function (sub) {
+        entries.push({
+          label: item.binary === 'journalctl' && sub === '-u' ? 'journalctl -u <unit>' : (item.binary + ' ' + sub),
+          kind: 'sub'
+        });
+        subCount += 1;
+      });
+    });
+    const chips = entries.map(function (item) {
+      return '<span class="ro-chip" data-ro-text="' + esc(item.label.toLowerCase()) + '" title="' +
+        (item.kind === 'sub' ? '多用途工具的只读子命令' : '内置只读命令') + '"><code>' + esc(item.label) + '</code></span>';
+    }).join('');
+    const fragChips = fragments.map(function (f) { return '<code class="ro-frag">' + esc(f) + '</code>'; }).join('');
+    return '<div class="perm-lib-head"><b>' + icon('shield', 13) + ' 内置只读白名单（由网关固定，不是手填）</b>' +
+        '<span>只读模式只放行以下 ' + binaries.length + ' 个单命令与 ' + subCount + ' 个只读子命令，并拒绝 shell 元字符、变量展开与敏感路径；该列表不可在界面修改。</span></div>' +
+      (withSearch ? '<input class="input perm-lib-search" type="search" data-ro-search placeholder="搜索只读命令，例如 systemctl / tail / cat" autocomplete="off" />' : '') +
+      '<div class="perm-chip-list"' + (withSearch ? ' data-ro-list' : '') + '>' + chips + '</div>' +
+      (withSearch ? '<div class="hint" data-ro-empty hidden>没有匹配的只读命令</div>' : '') +
+      (fragments.length ? '<details class="perm-ro-details"><summary>始终拦截的敏感路径 / 凭据标记（' + fragments.length + '）</summary><div class="ro-frag-list">' + fragChips + '</div></details>' : '');
+  }
+
+  /** Preset picker shown inside the allowlist editor. */
+  function presetLibraryHtml() {
+    const cat = commandPresetCatalog();
+    const presets = cat.presets.filter(function (p) { return p.enabled; });
+    const catOpts = '<option value="">全部分类</option>' + cat.categories.map(function (c) {
+      return '<option value="' + esc(c.id) + '">' + esc(c.label) + '</option>';
+    }).join('');
+    const items = presets.map(function (p) {
+      const label = presetCategoryLabel(p.category);
+      const hay = [p.name, p.template, p.description || '', label].join(' ').toLowerCase();
+      return '<label class="perm-preset-item" data-preset-cat="' + esc(p.category) + '" data-preset-hay="' + esc(hay) + '">' +
+        '<input type="checkbox" data-preset-check value="' + esc(p.template) + '" />' +
+        '<span class="perm-preset-body"><span class="perm-preset-line"><b>' + esc(p.name) + '</b><span class="badge outline">' + esc(label) + '</span></span>' +
+        '<code class="perm-preset-template">' + esc(p.template) + '</code>' +
+        (p.description ? '<small>' + esc(p.description) + '</small>' : '') +
+        '</span></label>';
+    }).join('');
+    return '<div class="perm-lib-head"><b>' + icon('terminal', 13) + ' 从预设库选择（' + presets.length + ' 条可用）</b>' +
+        '<span>点击勾选即可加入上方 argv 白名单，也可以直接手填；预设只决定白名单边界，命中拦截规则时仍会审批或阻止。</span></div>' +
+      (state.commandPresets
+        ? '<div class="perm-preset-tools"><input class="input" type="search" data-preset-search placeholder="搜索预设名称、命令或分类" autocomplete="off" />' +
+            '<select class="input" data-preset-category aria-label="按分类筛选">' + catOpts + '</select></div>' +
+          '<div class="perm-preset-list" data-preset-list>' + items + '</div>' +
+          '<div class="hint" data-preset-empty hidden>没有匹配的预设</div>'
+        : '<div class="hint">预设库暂未加载，仍可在上方手动填写模板；刷新页面后可重试。</div>') +
+      '<div class="perm-preset-foot"><button class="btn btn-ghost btn-sm" type="button" data-perm-manage-presets>' + icon('settings', 13) + ' 在后台维护命令预设</button></div>';
+  }
+
+  function permissionFieldsHtml(scopes, grants) {
     const envs = state.environments || [];
     const list = Array.isArray(grants) ? grants : [];
-    const first = list[0] || {};
-    const mode = first.command_mode || 'readonly';
-    const access = first.access || 'exec';
-    const all = !list.length || list.some(function (g) { return g.resource_id === '*'; });
-    const chosen = list.map(function (g) { return g.resource_id; });
-    const allowlist = (list.find(function (g) { return Array.isArray(g.command_allowlist) && g.command_allowlist.length; }) || {}).command_allowlist || [];
-    return '<div class="field"><label>对象级授权 <span class="req">*</span></label><div class="token-scope-grid">' +
-      '<label class="check-row"><input type="checkbox" name="grant_target" value="*"' + (all ? ' checked' : '') + ' /><span><b>全部环境</b><span>覆盖当前及后续创建的环境/主机/数据源</span></span></label>' +
-      envs.map(function (e) {
-        return '<label class="check-row"><input type="checkbox" name="grant_target" value="' + esc(e.id) + '"' + (chosen.indexOf(e.id) >= 0 ? ' checked' : '') + ' /><span><b>' + esc(e.name) + '</b><span>仅授权该环境下的主机与数据源</span></span></label>';
-      }).join('') +
-      '</div><div class="hint">未选择任何授权时，令牌无法访问任何对象（fail-closed）。</div></div>' +
-      '<div class="field"><label>访问级别</label><select class="input" name="grant_access">' +
-      '<option value="read"' + (access === 'read' ? ' selected' : '') + '>只读（read）</option>' +
-      '<option value="exec"' + (access === 'exec' ? ' selected' : '') + '>读取与命令执行（exec）</option>' +
-      '<option value="write"' + (access === 'write' ? ' selected' : '') + '>读取、执行与数据库写入（write）</option>' +
-      '</select></div>' +
-      '<div class="field"><label>命令模式</label><select class="input" name="command_mode">' +
-      '<option value="readonly"' + (mode === 'readonly' ? ' selected' : '') + '>readonly（仅白名单只读命令）</option>' +
-      '<option value="allowlist"' + (mode === 'allowlist' ? ' selected' : '') + '>allowlist（仅 argv 白名单模板）</option>' +
-      '<option value="unrestricted"' + (mode === 'unrestricted' ? ' selected' : '') + '>unrestricted（仅受规则引擎约束，需谨慎）</option>' +
-      '</select><div class="hint">readonly / allowlist 由网关 argv 级硬边界校验；生产环境建议从 readonly 开始。</div></div>' +
-      '<div class="field"><label>argv 白名单模板（allowlist 模式）</label><textarea class="input" name="command_allowlist" rows="3" placeholder="每行一条模板，例如：systemctl status *">' + esc(allowlist.map(function (t) { return t.join(' '); }).join('\n')) + '</textarea><div class="hint">逐段匹配；* 匹配任意单段，[0-9]+ 匹配数字段。</div></div>';
+    const sc = Array.isArray(scopes) ? scopes : [];
+    const chosen = {};
+    let all = false;
+    list.forEach(function (g) {
+      if (g.resource_type !== 'environment') return;
+      if (g.resource_id === '*') all = true;
+      else chosen[g.resource_id] = true;
+    });
+    const ssh = sc.indexOf('ssh') >= 0;
+    const dbWrite = sc.indexOf('db:write') >= 0;
+    const dbRead = dbWrite || sc.indexOf('db:read') >= 0;
+    const firstMode = (list.find(function (g) { return g.command_mode; }) || {}).command_mode || 'readonly';
+    const allowlist = (list.find(function (g) {
+      return g.command_mode === firstMode && Array.isArray(g.command_allowlist) && g.command_allowlist.length;
+    }) || {}).command_allowlist || [];
+    const envChecks = envs.length
+      ? envs.map(function (e) {
+          return '<label class="perm-option"><input type="checkbox" name="grant_env" value="' + esc(e.id) + '"' + (chosen[e.id] ? ' checked' : '') + ' /><span class="perm-option-body"><b>' + esc(e.name) + '</b></span></label>';
+        }).join('')
+      : '<div class="hint">尚未创建环境，可稍后在令牌列表点击「权限」补充授权。</div>';
+    const option = function (type, name, value, checked, title, desc, tag) {
+      return '<label class="perm-option"><input type="' + type + '" name="' + name + '" value="' + value + '"' + (checked ? ' checked' : '') + ' />' +
+        '<span class="perm-option-body"><b>' + title + (tag ? tag : '') + '</b><small>' + desc + '</small></span></label>';
+    };
+    return '<div class="field"><label>作用范围 <span class="req">*</span></label>' +
+        '<div class="perm-seg">' +
+          option('radio', 'grant_scope_mode', 'all', all, '全部环境', '包括以后新增的环境、主机与数据源') +
+          option('radio', 'grant_scope_mode', 'selected', !all, '指定环境', '仅授权下面勾选的环境') +
+        '</div>' +
+        '<div class="perm-env-grid" data-perm-envs' + (all ? ' hidden' : '') + '>' + envChecks + '</div>' +
+      '</div>' +
+      '<div class="field"><label>允许的能力 <span class="req">*</span></label><div class="perm-options">' +
+        option('checkbox', 'cap', 'ssh', ssh, 'SSH 主机运维', '查看主机状态、执行命令与重连') +
+        option('checkbox', 'cap', 'db:read', dbRead, '数据库只读', '查看数据源、库表结构，执行只读查询') +
+        option('checkbox', 'cap', 'db:write', dbWrite, '数据库写入', '执行写入 SQL（execute_write），高风险操作需人工审批；自动包含数据库只读', '<span class="perm-tag danger">高风险</span>') +
+      '</div></div>' +
+      '<div class="field" data-perm-command' + (ssh ? '' : ' hidden') + '><label>SSH 命令边界</label><div class="perm-options">' +
+        option('radio', 'command_mode', 'readonly', firstMode === 'readonly', '只读命令', '只放行内置只读命令，拒绝写入、链式拼接与敏感路径', '<span class="perm-tag">推荐</span>') +
+        option('radio', 'command_mode', 'allowlist', firstMode === 'allowlist', '命令白名单', '只放行匹配下方 argv 模板的命令，可从预设库勾选或手填') +
+        option('radio', 'command_mode', 'unrestricted', firstMode === 'unrestricted', '不受限', '仅受拦截规则与人工审批约束，可执行任意命令') +
+      '</div>' +
+      '<div class="perm-readonly" data-perm-readonly' + (firstMode === 'readonly' ? '' : ' hidden') + '>' + readonlyCatalogHtml(true) + '</div>' +
+      '<div class="perm-allowlist" data-perm-allowlist' + (firstMode === 'allowlist' ? '' : ' hidden') + '>' +
+        '<label class="perm-sub-label">argv 白名单模板 <span class="req">*</span></label>' +
+        '<textarea class="input mono" name="command_allowlist" data-perm-allowlist-input rows="4" placeholder="每行一条模板，例如：systemctl status *">' + esc(allowlist.map(function (t) { return t.join(' '); }).join('\n')) + '</textarea>' +
+        '<div class="hint">逐段匹配：* 匹配任意单段，[0-9]+ 匹配数字段，/var/log/.* 匹配路径；第一段必须是具体命令名（不能是 * 或正则）。</div>' +
+        '<div class="perm-presets" data-perm-presets' + (firstMode === 'allowlist' ? '' : ' hidden') + '>' + presetLibraryHtml() + '</div>' +
+      '</div></div>' +
+      '<div class="perm-summary" data-perm-summary></div>';
   }
 
-  function readGrantsFromForm(form) {
+  function selectedPermCaps(form) {
+    const caps = new FormData(form).getAll('cap').map(String);
+    const ssh = caps.indexOf('ssh') >= 0;
+    const dbWrite = caps.indexOf('db:write') >= 0;
+    const dbRead = dbWrite || caps.indexOf('db:read') >= 0;
+    return { ssh: ssh, dbRead: dbRead, dbWrite: dbWrite };
+  }
+
+  function updatePermissionSummary(form) {
+    const el = form.querySelector('[data-perm-summary]');
+    if (!el) return;
     const fd = new FormData(form);
-    const mode = String(fd.get('command_mode') || 'readonly');
-    const access = String(fd.get('grant_access') || 'exec');
-    const targets = fd.getAll('grant_target').map(String);
-    const allowlist = String(fd.get('command_allowlist') || '').split('\n').map(function (s) {
-      return s.trim();
-    }).filter(Boolean).map(function (s) { return s.split(/\s+/); });
-    return targets.map(function (id) {
+    const scopeMode = String(fd.get('grant_scope_mode') || 'all');
+    let scopeText = '全部环境（含以后新增）';
+    if (scopeMode === 'selected') {
+      const envs = state.environments || [];
+      const names = fd.getAll('grant_env').map(String).map(function (id) {
+        const env = envs.find(function (e) { return e.id === id; });
+        return env ? env.name : id;
+      });
+      scopeText = names.length ? ('指定环境：' + names.join('、')) : '尚未选择环境';
+    }
+    const caps = selectedPermCaps(form);
+    const capNames = [];
+    if (caps.ssh) capNames.push('SSH 运维');
+    if (caps.dbRead) capNames.push('数据库只读');
+    if (caps.dbWrite) capNames.push('数据库写入');
+    let text = '作用范围 <b>' + esc(scopeText) + '</b> · 能力 <b>' + esc(capNames.length ? capNames.join(' + ') : '未选择') + '</b>';
+    if (caps.ssh) {
+      const mode = String(fd.get('command_mode') || 'readonly');
+      text += ' · SSH 命令边界 <b>' + esc((COMMAND_MODE_META[mode] || {}).label || mode) + '</b>';
+      if (mode === 'allowlist') {
+        const n = parseAllowlistLines(String(fd.get('command_allowlist') || '')).length;
+        text += '（<b>' + n + '</b> 条模板' + (n ? '' : '，需至少 1 条') + '）';
+      }
+    }
+    el.innerHTML = icon('shield', 14) + '<span><b>权限预览</b>：' + text + '</span>';
+  }
+
+  function bindPermissionForm(form) {
+    if (!form || form.dataset.permBound === '1') return;
+    form.dataset.permBound = '1';
+    const allowInput = form.querySelector('[data-perm-allowlist-input]');
+    const presetWrap = form.querySelector('[data-perm-presets]');
+    const roWrap = form.querySelector('[data-perm-readonly]');
+
+    const syncPresetChecks = function () {
+      if (!presetWrap) return;
+      const lines = parseAllowlistLines(allowInput ? allowInput.value : '');
+      presetWrap.querySelectorAll('[data-preset-check]').forEach(function (cb) {
+        const tpl = String(cb.value || '').trim().replace(/\s+/g, ' ');
+        cb.checked = !!tpl && lines.indexOf(tpl) >= 0;
+      });
+    };
+
+    const applyPresetFilter = function () {
+      if (!presetWrap) return;
+      const q = String((presetWrap.querySelector('[data-preset-search]') || {}).value || '').trim().toLowerCase();
+      const cat = String((presetWrap.querySelector('[data-preset-category]') || {}).value || '');
+      let visible = 0;
+      presetWrap.querySelectorAll('.perm-preset-item').forEach(function (item) {
+        const ok = (!cat || item.dataset.presetCat === cat) && (!q || String(item.dataset.presetHay || '').indexOf(q) >= 0);
+        item.hidden = !ok;
+        if (ok) visible += 1;
+      });
+      const empty = presetWrap.querySelector('[data-preset-empty]');
+      if (empty) empty.hidden = visible > 0;
+    };
+
+    const sync = function (ev) {
+      const target = ev && ev.target;
+      const write = form.querySelector('input[name="cap"][value="db:write"]');
+      const read = form.querySelector('input[name="cap"][value="db:read"]');
+      const sshInput = form.querySelector('input[name="cap"][value="ssh"]');
+      if (target && target.name === 'cap') {
+        if (target === write && target.checked && read) read.checked = true;
+        if (target === read && !target.checked && write) write.checked = false;
+      }
+      const ssh = !!(sshInput && sshInput.checked);
+      const cmdWrap = form.querySelector('[data-perm-command]');
+      if (cmdWrap) cmdWrap.hidden = !ssh;
+      const mode = ((form.querySelector('input[name="command_mode"]:checked') || {}).value) || 'readonly';
+      const allowWrap = form.querySelector('[data-perm-allowlist]');
+      if (allowWrap) allowWrap.hidden = !(ssh && mode === 'allowlist');
+      if (roWrap) roWrap.hidden = !(ssh && mode === 'readonly');
+      if (presetWrap) presetWrap.hidden = !(ssh && mode === 'allowlist');
+      const scopeMode = ((form.querySelector('input[name="grant_scope_mode"]:checked') || {}).value) || 'all';
+      const envWrap = form.querySelector('[data-perm-envs]');
+      if (envWrap) envWrap.hidden = scopeMode !== 'selected';
+      syncPresetChecks();
+      updatePermissionSummary(form);
+    };
+    form.addEventListener('change', sync);
+
+    if (allowInput) {
+      allowInput.addEventListener('input', function () {
+        syncPresetChecks();
+        updatePermissionSummary(form);
+      });
+    }
+    if (presetWrap) {
+      presetWrap.addEventListener('change', function (ev) {
+        const cb = ev.target && ev.target.matches && ev.target.matches('input[data-preset-check]') ? ev.target : null;
+        if (!cb || !allowInput) return;
+        const tpl = String(cb.value || '').trim().replace(/\s+/g, ' ');
+        if (!tpl) return;
+        const lines = parseAllowlistLines(allowInput.value);
+        const idx = lines.indexOf(tpl);
+        if (cb.checked && idx < 0) lines.push(tpl);
+        else if (!cb.checked && idx >= 0) lines.splice(idx, 1);
+        allowInput.value = lines.join('\n');
+        syncPresetChecks();
+        updatePermissionSummary(form);
+      });
+      const search = presetWrap.querySelector('[data-preset-search]');
+      if (search) search.addEventListener('input', applyPresetFilter);
+      const catSel = presetWrap.querySelector('[data-preset-category]');
+      if (catSel) catSel.addEventListener('change', applyPresetFilter);
+      presetWrap.addEventListener('click', function (ev) {
+        if (!ev.target.closest || !ev.target.closest('[data-perm-manage-presets]')) return;
+        ev.preventDefault();
+        closeModal();
+        state.ruleTab = 'presets';
+        if (state.route === 'rules') renderPage();
+        else location.hash = '#/rules';
+      });
+    }
+    if (roWrap) {
+      const search = roWrap.querySelector('[data-ro-search]');
+      if (search) {
+        search.addEventListener('input', function () {
+          const q = String(search.value || '').trim().toLowerCase();
+          let visible = 0;
+          roWrap.querySelectorAll('.ro-chip').forEach(function (chip) {
+            const ok = !q || String(chip.dataset.roText || '').indexOf(q) >= 0;
+            chip.hidden = !ok;
+            if (ok) visible += 1;
+          });
+          const empty = roWrap.querySelector('[data-ro-empty]');
+          if (empty) empty.hidden = visible > 0;
+        });
+      }
+    }
+    sync();
+  }
+
+  /**
+   * Read the unified permission editor back into the backend contract:
+   * scopes drive tools/list + tool gating, one environment grant per target
+   * carries access (derived: write > ssh/exec > read) and command boundary.
+   */
+  function readPermissionsFromForm(form) {
+    const fd = new FormData(form);
+    const caps = selectedPermCaps(form);
+    if (!caps.ssh && !caps.dbRead) {
+      return { error: '至少选择一项能力（SSH 主机运维或数据库读取/写入）' };
+    }
+    const scopes = [];
+    if (caps.ssh) scopes.push('ssh');
+    if (caps.dbRead) scopes.push('db:read');
+    if (caps.dbWrite) scopes.push('db:write');
+    const scopeMode = String(fd.get('grant_scope_mode') || 'all');
+    let targets = ['*'];
+    if (scopeMode === 'selected') {
+      targets = fd.getAll('grant_env').map(String).filter(Boolean);
+      if (!targets.length) return { error: '作用范围选择「指定环境」时，至少勾选一个环境' };
+    }
+    const mode = caps.ssh ? String(fd.get('command_mode') || 'readonly') : 'readonly';
+    let allowlist = [];
+    if (caps.ssh && mode === 'allowlist') {
+      allowlist = String(fd.get('command_allowlist') || '').split('\n').map(function (s) {
+        return s.trim();
+      }).filter(Boolean).map(function (s) { return s.split(/\s+/); });
+      if (!allowlist.length) {
+        return { error: '命令白名单模式至少需要一条 argv 模板，例如：systemctl status *' };
+      }
+    }
+    const access = caps.dbWrite ? 'write' : (caps.ssh ? 'exec' : 'read');
+    const grants = targets.map(function (id) {
       return {
         resource_type: 'environment',
         resource_id: id,
         access: access,
         command_mode: mode,
-        command_allowlist: mode === 'allowlist' ? allowlist : []
+        command_allowlist: allowlist
       };
     });
+    return { scopes: scopes, grants: grants };
   }
 
   function renderTokensCard() {
@@ -3094,7 +3488,7 @@
       rows = items.map(function (tk) {
         const st = TOKEN_STATUS[tk.status] || { label: tk.status, cls: 'neutral' };
         const actions = editable
-          ? '<button class="btn btn-sm" type="button" data-action="token-grants" data-id="' + esc(tk.id) + '">授权</button>' +
+          ? '<button class="btn btn-sm" type="button" data-action="token-grants" data-id="' + esc(tk.id) + '">权限</button>' +
             '<button class="btn btn-sm" type="button" data-action="token-rotate" data-id="' + esc(tk.id) + '">' + icon('refresh', 14) + ' 轮换</button>' +
             '<button class="btn btn-sm" type="button" data-action="token-toggle" data-id="' + esc(tk.id) + '" data-enabled="' + (tk.enabled ? '1' : '0') + '">' + (tk.enabled ? '停用' : '启用') + '</button>' +
             '<button class="btn btn-sm btn-danger" type="button" data-action="token-delete" data-id="' + esc(tk.id) + '">' + icon('trash', 14) + ' 删除</button>'
@@ -3117,7 +3511,7 @@
       }).join('');
     }
     const banner = editable ? '' : '<div class="form-note warn" style="margin-bottom:14px">' + icon('alert', 15) + '<span>当前 MCP 访问令牌由 <code class="inline-code">--mcp-token</code> / <code class="inline-code">SSH_MCP_TOKEN</code> 覆盖，下列令牌不会生效。</span></div>';
-    return '<div class="card"><div class="card-head"><div><h2>' + icon('key', 17) + ' MCP 令牌管理 ' + helpTip('为不同 AI 客户端分配独立令牌，审计操作者与审批申请人显示为 mcp:名称。明文仅显示一次；停用、轮换或删除后立即失效。最多 ' + esc(t.max_tokens || 50) + ' 个，且至少保留一个启用的令牌。') + '</h2></div>' +
+    return '<div class="card"><div class="card-head"><div><h2>' + icon('key', 17) + ' MCP 令牌管理 ' + helpTip('为不同 AI 客户端分配独立令牌，审计操作者与审批申请人显示为 mcp:名称。明文仅显示一次；停用、轮换或删除后立即失效。最多 ' + esc(t.max_tokens || 50) + ' 个，且至少保留一个启用的令牌。权限面板由「作用范围 + 允许的能力 + SSH 命令边界」统一配置：只读模式展示内置只读白名单，命令白名单模式可从预设库勾选或手填 argv 模板。') + '</h2></div>' +
       '<button class="btn btn-primary btn-sm" type="button" data-action="open-add-token"' + (editable ? '' : ' disabled title="当前由启动参数 / 环境变量覆盖，无法新建"') + '>' + icon('plus', 14) + ' 新建令牌</button></div>' +
       '<div class="card-body">' + banner + '<div class="token-list">' + rows + '</div>' +
       '</div></div>';
@@ -3299,6 +3693,115 @@
     else { text = '接受任意主机密钥，不校验也不固定指纹；仅用于测试环境，存在中间人攻击风险。'; danger = true; }
     hint.textContent = text;
     hint.className = 'hint' + (danger ? ' danger' : '');
+  }
+
+  function openCommandPresetModal(preset) {
+    const editing = !!preset;
+    const p = preset || {};
+    const catOpts = commandPresetCatalog().categories.map(function (c) {
+      return '<option value="' + esc(c.id) + '"' + ((p.category || 'custom') === c.id ? ' selected' : '') + '>' + esc(c.label) + '</option>';
+    }).join('');
+    const body =
+      '<form data-form="command-preset-form" id="command-preset-form" autocomplete="off"><div class="form-stack">' +
+        '<input type="hidden" name="id" value="' + esc(editing ? p.id : '') + '" />' +
+        '<div class="form-grid">' +
+          '<div class="field"><label>预设名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="48" value="' + esc(editing ? p.name : '') + '" placeholder="例如：重启业务服务" /></div>' +
+          '<div class="field"><label>分类</label><select class="input" name="category">' + catOpts + '</select></div>' +
+          '<div class="field span-2"><label>argv 白名单模板 <span class="req">*</span></label><input class="input mono" name="template" required maxlength="200" value="' + esc(editing ? p.template : '') + '" placeholder="例如：systemctl status *" spellcheck="false" />' +
+            '<div class="hint">单行；按 argv 逐段匹配：<code class="inline-code">*</code> 任意单段，<code class="inline-code">[0-9]+</code> 数字段，<code class="inline-code">/var/log/.*</code> 路径；第一段必须是具体命令名（不能是 * 或正则），禁止 shell 元字符。</div></div>' +
+          '<div class="field span-2"><label>说明</label><input class="input" name="description" maxlength="300" value="' + esc(editing ? (p.description || '') : '') + '" placeholder="可选，说明用途与注意事项" /></div>' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" name="enabled"' + (editing ? (p.enabled ? ' checked' : '') : ' checked') + ' /><span><b>启用该预设</b><span>停用后不会出现在令牌权限的预设选择列表中；已保存到令牌上的白名单模板不受影响</span></span></label>' +
+        '<div class="form-error hidden"></div>' +
+      '</div></form>';
+    openModal({
+      title: editing ? '编辑命令预设' : '新增命令预设',
+      subtitle: '预设仅用于令牌「命令白名单」模式的快速勾选；不会绕过拦截规则与人工审批',
+      noAutoFocus: true,
+      body: body,
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="command-preset-form">' + (editing ? '保存修改' : '创建预设') + '</button>',
+      onMount: function (root) {
+        const input = root.querySelector('input[name=name]');
+        if (input) setTimeout(function () { try { input.focus(); } catch (e) { /* ignore */ } }, 40);
+      }
+    });
+  }
+
+  async function handleCommandPresetForm(form) {
+    clearFormError(form);
+    trimFormFields(form);
+    const fd = new FormData(form);
+    const id = trimText(fd.get('id'));
+    const payload = {
+      name: trimText(fd.get('name')),
+      description: trimText(fd.get('description')),
+      category: trimText(fd.get('category')) || 'custom',
+      template: trimText(fd.get('template')),
+      enabled: fd.get('enabled') === 'on'
+    };
+    if (!payload.name) { showFormError(form, '请输入预设名称'); return; }
+    if (!payload.template) { showFormError(form, '请输入 argv 白名单模板，例如：systemctl status *'); return; }
+    if (payload.template.indexOf('\n') >= 0) { showFormError(form, '预设模板只能填写单条命令'); return; }
+    const btn = document.querySelector('button[form="command-preset-form"]');
+    setBtnLoading(btn, true, '保存中…');
+    try {
+      if (id) {
+        await api('/command-presets/' + encodeURIComponent(id), { method: 'PUT', body: payload });
+        toast('命令预设已更新', 'success');
+      } else {
+        await api('/command-presets', { method: 'POST', body: payload });
+        toast('命令预设已创建', 'success');
+      }
+      closeModal();
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      setBtnLoading(btn, false);
+      showFormError(form, err.message || '保存失败');
+    }
+  }
+
+  async function toggleCommandPreset(el) {
+    const preset = ((state.commandPresets && state.commandPresets.presets) || []).find(function (p) { return p.id === el.dataset.id; });
+    if (!preset) { el.checked = !el.checked; return; }
+    const enabled = el.checked;
+    el.disabled = true;
+    try {
+      await api('/command-presets/' + encodeURIComponent(preset.id), {
+        method: 'PUT',
+        body: {
+          name: preset.name,
+          description: preset.description || '',
+          category: preset.category,
+          template: preset.template,
+          enabled: enabled
+        }
+      });
+      toast(enabled ? '已启用命令预设' : '已停用命令预设', 'success');
+      await refreshRoute(true);
+    } catch (err) {
+      if (err && err.status === 401) return;
+      el.checked = !enabled;
+      el.disabled = false;
+      toast(err.message || '操作失败', 'error');
+    }
+  }
+
+  async function handleDeleteCommandPreset(id) {
+    const preset = ((state.commandPresets && state.commandPresets.presets) || []).find(function (p) { return p.id === id; });
+    if (!preset) return;
+    openConfirm({
+      title: '删除命令预设？',
+      message: '确定要删除预设 <b>' + esc(preset.name) + '</b> 吗？',
+      body: '<p class="confirm-text" style="margin-top:8px">模板 <code class="inline-code">' + esc(preset.template) + '</code> 将从预设库移除；已经配置到令牌上的白名单模板不受影响。</p>',
+      confirmLabel: '删除预设',
+      danger: true,
+      refresh: true,
+      onConfirm: async function () {
+        await api('/command-presets/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('命令预设已删除', 'success');
+      }
+    });
   }
 
   function openRuleModal(rule) {
@@ -3545,24 +4048,25 @@
   function openAddTokenModal() {
     const editable = state.tokens && state.tokens.editable;
     if (!editable) { toast('当前由启动参数 / 环境变量覆盖 MCP 令牌，无法新建', 'warning'); return; }
+    const defaultGrants = [{ resource_type: 'environment', resource_id: '*', access: 'exec', command_mode: 'readonly', command_allowlist: [] }];
     openModal({
       title: '新建 MCP 令牌',
       subtitle: '为某个 AI 客户端创建独立令牌，便于区分审计记录与审批申请人',
+      size: 'modal-lg',
       noAutoFocus: true,
       body: '<form data-form="token-form" id="token-form" autocomplete="off"><div class="form-stack">' +
         '<div class="field"><label>令牌名称 <span class="req">*</span></label><input class="input" name="name" required maxlength="48" placeholder="例如：Cursor / Claude Desktop / CI-Bot" /><div class="hint">审计与审批中显示为 <code class="inline-code">mcp:名称</code>，名称唯一。</div></div>' +
         '<div class="field"><label>备注</label><input class="input" name="note" maxlength="200" placeholder="可选，例如：张三开发机上的 Cursor" /></div>' +
-        '<div class="field"><label>权限范围 <span class="req">*</span></label><div class="token-scope-grid">' +
-          '<label class="check-row"><input type="checkbox" name="scope" value="ssh" checked /><span><b>SSH</b><span>主机查看、命令执行与重连</span></span></label>' +
-          '<label class="check-row"><input type="checkbox" name="scope" value="db:read" checked /><span><b>数据库只读</b><span>列出数据源、库表结构与只读查询</span></span></label>' +
-          '<label class="check-row"><input type="checkbox" name="scope" value="db:write" checked /><span><b>数据库写入</b><span>execute_write；危险写操作默认需要人工审批</span></span></label>' +
-        '</div><div class="hint">只读分析客户端可只勾选「数据库只读」。</div></div>' +
-        grantFieldsHtml([]) +
+        permissionFieldsHtml(['ssh', 'db:read'], defaultGrants) +
         '<div class="field"><label>有效期</label><div class="input-affix"><input class="input" type="number" name="expires_in_days" min="0" max="3650" placeholder="留空或 0 表示永不过期" /><span class="affix">天</span></div><div class="hint">留空或 0 表示永不过期（1–3650 天）。</div></div>' +
         '<div class="form-error hidden"></div>' +
         '</div></form>',
       footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-form">' + icon('key', 15) + ' 创建令牌</button>',
-      onMount: function (root) { const i = root.querySelector('input[name=name]'); if (i) setTimeout(function () { i.focus(); }, 40); }
+      onMount: function (root) {
+        const i = root.querySelector('input[name=name]');
+        if (i) setTimeout(function () { i.focus(); }, 40);
+        bindPermissionForm(root.querySelector('#token-form'));
+      }
     });
   }
 
@@ -3570,34 +4074,34 @@
     const tk = ((state.tokens && state.tokens.tokens) || []).find(function (t) { return t.id === id; });
     if (!tk) { toast('令牌不存在', 'warning'); return; }
     openModal({
-      title: '编辑令牌对象级授权',
-      subtitle: '令牌「' + tk.name + '」可见的环境/主机/数据源与命令模式',
+      title: '编辑令牌权限',
+      subtitle: '令牌「' + tk.name + '」· 可访问的环境、能力与 SSH 命令边界',
+      size: 'modal-lg',
+      noAutoFocus: true,
       body: '<form data-form="token-grants-form" id="token-grants-form" data-token-id="' + esc(id) + '" autocomplete="off"><div class="form-stack">' +
-        grantFieldsHtml(tk.grants || []) +
+        permissionFieldsHtml(tk.scopes || [], tk.grants || []) +
         '<div class="form-error hidden"></div>' +
         '</div></form>',
-      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-grants-form">保存授权</button>'
+      footer: '<button class="btn btn-ghost" type="button" data-modal-close>取消</button><button class="btn btn-primary" type="submit" form="token-grants-form">保存权限</button>',
+      onMount: function (root) { bindPermissionForm(root.querySelector('#token-grants-form')); }
     });
   }
 
   async function handleTokenGrantsForm(form, id) {
     clearFormError(form);
-    const grants = readGrantsFromForm(form);
-    if (String(new FormData(form).get('command_mode')) === 'allowlist' && !grants[0].command_allowlist.length) {
-      showFormError(form, 'allowlist 模式必须至少配置一条 argv 白名单模板');
-      return;
-    }
+    const perms = readPermissionsFromForm(form);
+    if (perms.error) { showFormError(form, perms.error); return; }
     const btn = form.querySelector('button[type=submit]');
     setBtnLoading(btn, true, '保存中…');
     try {
-      await api('/tokens/' + encodeURIComponent(id), { method: 'PATCH', body: { grants: grants } });
+      await api('/tokens/' + encodeURIComponent(id), { method: 'PATCH', body: { scopes: perms.scopes, grants: perms.grants } });
       closeModal();
       await refreshRoute(true);
-      toast('令牌授权已更新', 'success');
+      toast('令牌权限已更新', 'success');
     } catch (err) {
       if (err && err.status === 401) return;
       setBtnLoading(btn, false);
-      showFormError(form, err.message || '保存授权失败');
+      showFormError(form, err.message || '保存权限失败');
     }
   }
 
@@ -3607,14 +4111,9 @@
     const name = String(fd.get('name') || '').trim();
     const note = String(fd.get('note') || '').trim();
     const daysRaw = String(fd.get('expires_in_days') || '').trim();
-    const scopes = fd.getAll('scope').map(function (x) { return String(x); });
     if (!name) { showFormError(form, '请输入令牌名称'); return; }
-    if (!scopes.length) { showFormError(form, '至少选择一个权限范围'); return; }
-    const grants = readGrantsFromForm(form);
-    if (grants.length && String(fd.get('command_mode')) === 'allowlist' && !grants[0].command_allowlist.length) {
-      showFormError(form, 'allowlist 模式必须至少配置一条 argv 白名单模板');
-      return;
-    }
+    const perms = readPermissionsFromForm(form);
+    if (perms.error) { showFormError(form, perms.error); return; }
     let days = null;
     if (daysRaw !== '') {
       days = Number(daysRaw);
@@ -3626,7 +4125,7 @@
     const btn = form.querySelector('button[type=submit]');
     setBtnLoading(btn, true, '创建中…');
     try {
-      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days, scopes: scopes, grants: grants } });
+      const res = await api('/tokens', { method: 'POST', body: { name: name, note: note || null, expires_in_days: days, scopes: perms.scopes, grants: perms.grants } });
       showNewTokenModal(res.token, res.item, 'MCP 访问令牌已创建', '请立即复制保存；关闭后将不再显示完整明文');
       toast('令牌「' + ((res.item && res.item.name) || name) + '」已创建', 'success');
     } catch (err) {
@@ -4262,7 +4761,7 @@
       case 'logout': {
         try { await api('/auth/logout', { method: 'POST' }); } catch (err) { /* ignore */ }
         state.authenticated = false;
-        state.overview = null; state.overviewEnv = ''; state.actionBusy = 0; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.ruleTestEnv = ''; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.update = null; stopUpdatePolling(); closeHelpPops();
+        state.overview = null; state.overviewEnv = ''; state.actionBusy = 0; state.hosts = []; state.datasources = []; state.policyCollapsed = true; state.dsMoreOpen = false; state.auditMoreOpen = false; state.ruleTab = 'builtin'; state.ruleTestKind = 'command'; state.ruleTestEnv = ''; state.mcpTab = 'connect'; state.lanAccess = null; state.approvals.loaded = false; state.audit.loaded = false; state.settings = null; state.rules = null; state.tokens = null; state.commandPresets = null; state.presetFilter = { q: '', category: '' }; state.update = null; stopUpdatePolling(); closeHelpPops();
         renderLogin();
         break;
       }
@@ -4312,7 +4811,7 @@
       case 'lan-edit': openLanAccessModal(); break;
       case 'rule-tab': {
         const tab = el.dataset.tab;
-        state.ruleTab = (tab === 'custom' || tab === 'test' || tab === 'sql') ? tab : 'builtin';
+        state.ruleTab = (tab === 'custom' || tab === 'test' || tab === 'sql' || tab === 'presets') ? tab : 'builtin';
         renderPage();
         break;
       }
@@ -4390,6 +4889,13 @@
         break;
       }
       case 'open-add-rule': openRuleModal(null); break;
+      case 'open-add-command-preset': openCommandPresetModal(null); break;
+      case 'edit-command-preset': {
+        const preset = ((state.commandPresets && state.commandPresets.presets) || []).find(function (p) { return p.id === id; });
+        if (preset) openCommandPresetModal(preset);
+        break;
+      }
+      case 'delete-command-preset': await handleDeleteCommandPreset(id); break;
       case 'edit-rule': {
         const rule = ((state.rules && state.rules.custom) || []).find(function (r) { return r.id === id; });
         if (rule) openRuleModal(rule);
@@ -4481,6 +4987,13 @@
     if (t.dataset && t.dataset.change === 'toggle-builtin-rule') { await toggleBuiltinRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-sql-rule') { await toggleSqlRule(t); return; }
     if (t.dataset && t.dataset.change === 'toggle-custom-rule') { await toggleCustomRule(t); return; }
+    if (t.dataset && t.dataset.change === 'toggle-command-preset') { await toggleCommandPreset(t); return; }
+    if (t.id === 'preset-category-filter') {
+      state.presetFilter = state.presetFilter || { q: '', category: '' };
+      state.presetFilter.category = t.value;
+      updatePresetsList();
+      return;
+    }
     if (t.dataset && t.dataset.change === 'update-auto-check') { await handleUpdateAutoChange(t); return; }
     if (t.dataset && t.dataset.change === 'update-preview') { await handleUpdatePreviewChange(t); return; }
   }
@@ -4498,6 +5011,11 @@
       state.dsPage = 0;
       updateDsTableOnly();
     }
+    if (t.id === 'preset-search') {
+      state.presetFilter = state.presetFilter || { q: '', category: '' };
+      state.presetFilter.q = t.value;
+      updatePresetsList();
+    }
   }
 
   async function onSubmit(e) {
@@ -4514,6 +5032,7 @@
         case 'env-form': await handleEnvForm(form); break;
         case 'env-policy-form': await handleEnvPolicyForm(form); break;
         case 'rule-form': await handleRuleForm(form); break;
+        case 'command-preset-form': await handleCommandPresetForm(form); break;
         case 'rule-test-form': await handleRuleTest(form); break;
         case 'quick-exec-form': await handleQuickExec(form); break;
         case 'audit-filter-form': await handleAuditFilter(form); break;

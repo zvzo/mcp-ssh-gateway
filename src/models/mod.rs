@@ -3,6 +3,7 @@
 //! re-exported here so callers keep using `crate::models::*`.
 
 mod approval;
+mod command_preset;
 mod datasource;
 mod execution;
 mod host;
@@ -10,6 +11,7 @@ mod rules;
 mod token;
 
 pub use approval::*;
+pub use command_preset::*;
 pub use datasource::*;
 pub use execution::*;
 pub use host::*;

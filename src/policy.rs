@@ -20,6 +20,9 @@ mod command_guard;
 mod extra_rules;
 
 pub use command_guard::check_command_mode;
+pub use command_guard::readonly_binaries;
+pub use command_guard::readonly_subcommands;
+pub use command_guard::sensitive_fragments;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleTierActions {
