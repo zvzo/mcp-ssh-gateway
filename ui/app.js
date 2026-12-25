@@ -1410,7 +1410,7 @@
   const DB_DEFAULT_PORTS = { postgres: 5432, mysql: 3306, mssql: 1433, mongodb: 27017, redis: 6379 };
   const DB_LAN_DEFAULT_PORTS = { postgres: 15432, mysql: 13306, redis: 16379 };
   const DB_LAN_IP_MODES = { inherit: '继承全局局域网设置', all: '允许所有来源 IP', whitelist: '仅允许自定义白名单', blacklist: '自定义黑名单（其余允许）' };
-  const DB_LAN_ACCESS_MODES = { readonly: '只读（会话级）', readwrite: '读写直通' };
+  const DB_LAN_ACCESS_MODES = { readonly: '只读（实时拦截）', readwrite: '读写直通' };
   const DB_MODE_BADGES = { readonly: { label: '只读', cls: 'info', icon: 'lock' }, readwrite: { label: '读写', cls: 'purple', icon: 'edit' } };
   const DB_STATE_FILTERS = { all: '全部状态', online: '在线（含异常）', degraded: '保活异常', offline: '离线 / 重连中', connecting: '连接中', disconnected: '未连接', disabled: '已停用' };
 
@@ -1793,7 +1793,7 @@
           '<div class="field"><div class="segmented">' +
             '<label><input type="radio" name="mode" value="readonly"' + ((d.mode || 'readonly') === 'readonly' ? ' checked' : '') + ' /><span>' + icon('lock', 14) + ' 只读</span></label>' +
             '<label><input type="radio" name="mode" value="readwrite"' + (d.mode === 'readwrite' ? ' checked' : '') + ' /><span>' + icon('edit', 14) + ' 读写（写操作默认审批）</span></label>' +
-          '</div><div class="hint">只读模式拒绝写入；读写模式下危险 SQL 需人工审批。</div></div>' +
+          '</div><div class="hint">只读模式拒绝写入（立即生效，已建立的局域网直连同样被强制只读）；读写模式下危险 SQL 需人工审批。</div></div>' +
         '</div>' +
         '<details class="form-advanced' + (DB_LAN_DEFAULT_PORTS[dbType] ? '' : ' hidden') + '" id="ds-lan-details"' + (d.lan_enabled ? ' open' : '') + '>' +
           '<summary><span class="form-advanced-title">局域网直连网关（开发调试）</span><span class="form-advanced-sub">独立凭据 · 不经 SQL 过滤 · 供局域网设备直连数据库</span><span class="form-advanced-chev">' + icon('chevron', 16) + '</span></summary>' +
@@ -1810,7 +1810,7 @@
                 '<div class="field"><label>上游连接池大小</label><input class="input" type="number" name="lan_pool_size" min="1" max="16" value="' + esc(editing ? (d.lan_pool_size || 1) : 1) + '" /><div class="hint">一次性凭据场景建议保持 1，避免重复登录上游。</div></div>' +
               '</div>' +
               '<div class="form-section-title">权限与来源控制</div><div class="form-grid">' +
-                '<div class="field"><label>直连访问模式</label><select class="input" name="lan_access_mode" id="ds-lan-mode">' + opts(DB_LAN_ACCESS_MODES, editing ? (d.lan_access_mode || 'readwrite') : 'readwrite') + '</select><div class="hint">直连不经 SQL 过滤，仅作会话级只读/读写限制；Redis 仅支持读写直通。</div></div>' +
+                '<div class="field"><label>直连访问模式</label><select class="input" name="lan_access_mode" id="ds-lan-mode">' + opts(DB_LAN_ACCESS_MODES, editing ? (d.lan_access_mode || 'readwrite') : 'readwrite') + '</select><div class="hint">只读模式实时生效（每条语句前重新校验并拦截写语句，无需重连）；数据源访问模式设为只读时直连同样强制只读。Redis 仅支持读写直通，且开启直连时数据源须为读写模式。</div></div>' +
                 '<div class="field"><label>来源 IP 控制</label><select class="input" name="lan_ip_mode" id="ds-lan-ip-mode">' + opts(DB_LAN_IP_MODES, editing ? (d.lan_ip_mode || 'inherit') : 'inherit') + '</select></div>' +
                 '<div class="field ds-lan-whitelist-field' + (['whitelist', 'blacklist'].indexOf(editing ? (d.lan_ip_mode || 'inherit') : 'inherit') >= 0 ? '' : ' hidden') + '"><label>自定义白名单 / 黑名单</label><textarea class="input mono" name="lan_whitelist" rows="2" spellcheck="false" placeholder="每行一个 IP、CIDR、通配符或范围；自定义白名单模式必填">' + esc((d.lan_whitelist || []).join('\n')) + '</textarea></div>' +
               '</div>' +
@@ -1936,6 +1936,7 @@
       if (!p.lan_password && !p.lan_has_password) return '开启局域网直连网关必须设置独立的局域网连接密码';
       if (!(p.lan_pool_size >= 1 && p.lan_pool_size <= 16)) return '上游连接池大小必须在 1–16 之间';
       if (p.db_type === 'redis' && p.lan_access_mode === 'readonly') return 'Redis 局域网直连仅支持读写直通模式';
+      if (p.db_type === 'redis' && p.mode === 'readonly') return 'Redis 数据源访问模式为只读时不能开启局域网直连网关（直连仅支持读写直通），请改为读写模式或关闭局域网网关';
       if (p.lan_ip_mode === 'whitelist' && !(p.lan_whitelist || []).length) return '自定义白名单模式下至少需要填写一条允许的 IP、网段或范围';
     }
     return '';

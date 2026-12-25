@@ -1,6 +1,6 @@
 //! PostgreSQL v3 wire-protocol client, persistent session and LAN proxy.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -16,6 +16,7 @@ use tokio::time::timeout;
 use crate::crypto::constant_time_eq;
 use crate::models::DataSourceRow;
 
+use super::lan_guard::check_lan_readonly_sql;
 use super::wire::{
     permissive_tls_connector, server_name_for_host, MaybeTlsStream, PooledWire, WireExecData,
     WireQueryData, WireSession,
@@ -492,7 +493,6 @@ pub struct PgLanAuthConfig {
     pub row: DataSourceRow,
     pub lan_username: String,
     pub lan_password: String,
-    pub lan_read_only: bool,
     pub wait_timeout: Duration,
 }
 
@@ -666,6 +666,11 @@ pub async fn serve_pg_client(
     let mut created_stmts: HashSet<String> = HashSet::new();
     let mut pending_ext: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut ext_in_error = false;
+    // Raw (unprefixed) statement -> SQL text and portal -> statement maps used
+    // to re-check prepared statements against the live read-only mode.
+    let mut stmt_sql: HashMap<String, String> = HashMap::new();
+    let mut portal_stmt: HashMap<String, String> = HashMap::new();
+    let mut pending_ext_error: Option<String> = None;
 
     loop {
         let (tag, body) = match read_pg_frame(&mut client).await {
@@ -676,6 +681,32 @@ pub async fn serve_pg_client(
         match tag {
             b'X' => break,
             b'Q' => {
+                pending_ext_error = None;
+                let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let _ = client
+                            .write_all(&pg_error_frame("FATAL", "57P01", &msg))
+                            .await;
+                        let _ = client.shutdown().await;
+                        break;
+                    }
+                };
+                if read_only {
+                    let sql = String::from_utf8_lossy(
+                        body.strip_suffix(&[0]).unwrap_or(&body),
+                    )
+                    .into_owned();
+                    if let Err(msg) = check_lan_readonly_sql(&sql, false) {
+                        let mut out = pg_error_frame("ERROR", "25006", &msg);
+                        out.extend_from_slice(&encode_pg_frame(b'Z', &[tx_status]));
+                        if client.write_all(&out).await.is_err() {
+                            break;
+                        }
+                        client.flush().await.ok();
+                        continue;
+                    }
+                }
                 // Ensure upstream session is borrowed.
                 let mut guard = match pinned.take() {
                     Some(g) => g,
@@ -697,7 +728,7 @@ pub async fn serve_pg_client(
                     let WireSession::Postgres(pg) = guard.as_mut() else {
                         return Err("内部错误：连接类型不匹配".to_string());
                     };
-                    pg.set_session_read_only(cfg.lan_read_only).await?;
+                    pg.set_session_read_only(read_only).await?;
                     pg.write_raw(&encode_pg_frame(b'Q', &body)).await?;
                     loop {
                         let (rtag, rbody) = pg.read_frame().await?;
@@ -752,13 +783,164 @@ pub async fn serve_pg_client(
                     pinned = Some(guard);
                 }
             }
-            b'P' | b'B' | b'D' | b'E' | b'C' => {
+            b'P' => {
+                if pending_ext_error.is_some() {
+                    continue;
+                }
+                let parsed = parse_pg_parse_body(&body);
+                if let Some((name, sql)) = &parsed {
+                    stmt_sql.insert(name.clone(), sql.clone());
+                }
+                let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        pending_ext.clear();
+                        let _ = client
+                            .write_all(&pg_error_frame("FATAL", "57P01", &msg))
+                            .await;
+                        let _ = client.shutdown().await;
+                        break;
+                    }
+                };
+                if read_only {
+                    if let Some((_, sql)) = &parsed {
+                        if let Err(msg) = check_lan_readonly_sql(sql, false) {
+                            pending_ext.clear();
+                            pending_ext_error = Some(msg);
+                            continue;
+                        }
+                    }
+                }
+                let rewritten = rewrite_ext_frame(tag, &body, &prefix, &mut created_stmts);
+                pending_ext.push((tag, rewritten));
+            }
+            b'B' => {
+                if pending_ext_error.is_some() {
+                    continue;
+                }
+                let parsed = parse_pg_bind_body(&body);
+                if let Some((portal, stmt)) = &parsed {
+                    portal_stmt.insert(portal.clone(), stmt.clone());
+                }
+                let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        pending_ext.clear();
+                        let _ = client
+                            .write_all(&pg_error_frame("FATAL", "57P01", &msg))
+                            .await;
+                        let _ = client.shutdown().await;
+                        break;
+                    }
+                };
+                if read_only {
+                    if let Some((_, stmt)) = &parsed {
+                        let reason = match stmt_sql.get(stmt) {
+                            Some(sql) => check_lan_readonly_sql(sql, false).err(),
+                            None => Some(
+                                "当前连接为只读模式，无法校验未跟踪的预编译语句".to_string(),
+                            ),
+                        };
+                        if let Some(msg) = reason {
+                            pending_ext.clear();
+                            pending_ext_error = Some(msg);
+                            continue;
+                        }
+                    }
+                }
+                let rewritten = rewrite_ext_frame(tag, &body, &prefix, &mut created_stmts);
+                pending_ext.push((tag, rewritten));
+            }
+            b'E' => {
+                if pending_ext_error.is_some() {
+                    continue;
+                }
+                let parsed = parse_pg_execute_portal(&body);
+                let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        pending_ext.clear();
+                        let _ = client
+                            .write_all(&pg_error_frame("FATAL", "57P01", &msg))
+                            .await;
+                        let _ = client.shutdown().await;
+                        break;
+                    }
+                };
+                if read_only {
+                    if let Some(portal) = &parsed {
+                        let reason = match portal_stmt
+                            .get(portal)
+                            .and_then(|stmt| stmt_sql.get(stmt))
+                        {
+                            Some(sql) => check_lan_readonly_sql(sql, false).err(),
+                            None => Some(
+                                "当前连接为只读模式，无法校验未跟踪的预编译语句".to_string(),
+                            ),
+                        };
+                        if let Some(msg) = reason {
+                            pending_ext.clear();
+                            pending_ext_error = Some(msg);
+                            continue;
+                        }
+                    }
+                }
+                let rewritten = rewrite_ext_frame(tag, &body, &prefix, &mut created_stmts);
+                pending_ext.push((tag, rewritten));
+            }
+            b'D' => {
+                if pending_ext_error.is_some() {
+                    continue;
+                }
+                let rewritten = rewrite_ext_frame(tag, &body, &prefix, &mut created_stmts);
+                pending_ext.push((tag, rewritten));
+            }
+            b'C' => {
+                if pending_ext_error.is_some() {
+                    continue;
+                }
+                if let Some((kind, name)) = parse_pg_close_name(&body) {
+                    if kind == b'S' {
+                        stmt_sql.remove(&name);
+                        portal_stmt.retain(|_, stmt| stmt != &name);
+                    } else if kind == b'P' {
+                        portal_stmt.remove(&name);
+                    }
+                }
                 let rewritten = rewrite_ext_frame(tag, &body, &prefix, &mut created_stmts);
                 pending_ext.push((tag, rewritten));
             }
             b'H' | b'S' => {
                 let is_sync = tag == b'S';
+                if pending_ext_error.is_some() {
+                    if is_sync {
+                        let msg = pending_ext_error.take().unwrap_or_default();
+                        pending_ext.clear();
+                        let mut out = pg_error_frame("ERROR", "25006", &msg);
+                        out.extend_from_slice(&encode_pg_frame(b'Z', &[tx_status]));
+                        if client.write_all(&out).await.is_err() {
+                            break;
+                        }
+                        client.flush().await.ok();
+                    }
+                    continue;
+                }
                 pending_ext.push((tag, body));
+                let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        pending_ext.clear();
+                        if is_sync {
+                            let mut out = pg_error_frame("ERROR", "08006", &msg);
+                            out.extend_from_slice(&encode_pg_frame(b'Z', &[tx_status]));
+                            if client.write_all(&out).await.is_err() {
+                                break;
+                            }
+                            client.flush().await.ok();
+                        }
+                        continue;
+                    }
+                };
                 let mut guard = match pinned.take() {
                     Some(g) => g,
                     None => match pool.acquire(cfg.wait_timeout).await {
@@ -783,7 +965,7 @@ pub async fn serve_pg_client(
                     let WireSession::Postgres(pg) = guard.as_mut() else {
                         return Err("内部错误：连接类型不匹配".to_string());
                     };
-                    pg.set_session_read_only(cfg.lan_read_only).await?;
+                    pg.set_session_read_only(read_only).await?;
                     let mut raw = Vec::new();
                     for (t, b) in &batch {
                         raw.extend_from_slice(&encode_pg_frame(*t, b));
@@ -936,6 +1118,42 @@ async fn read_until_one_of(
             return Ok(false);
         }
     }
+}
+
+/// Parse the statement name and SQL text from a PostgreSQL `Parse` ('P') frame.
+fn parse_pg_parse_body(body: &[u8]) -> Option<(String, String)> {
+    let z1 = body.iter().position(|&b| b == 0)?;
+    let name = String::from_utf8_lossy(&body[..z1]).into_owned();
+    let rest = &body[z1 + 1..];
+    let z2 = rest.iter().position(|&b| b == 0)?;
+    let sql = String::from_utf8_lossy(&rest[..z2]).into_owned();
+    Some((name, sql))
+}
+
+/// Parse portal name and statement name from a PostgreSQL `Bind` ('B') frame.
+fn parse_pg_bind_body(body: &[u8]) -> Option<(String, String)> {
+    let z1 = body.iter().position(|&b| b == 0)?;
+    let portal = String::from_utf8_lossy(&body[..z1]).into_owned();
+    let rest = &body[z1 + 1..];
+    let z2 = rest.iter().position(|&b| b == 0)?;
+    let stmt = String::from_utf8_lossy(&rest[..z2]).into_owned();
+    Some((portal, stmt))
+}
+
+fn parse_pg_execute_portal(body: &[u8]) -> Option<String> {
+    let z = body.iter().position(|&b| b == 0)?;
+    Some(String::from_utf8_lossy(&body[..z]).into_owned())
+}
+
+/// Parse Close ('C') frame: kind byte is 'S' (statement) or 'P' (portal).
+fn parse_pg_close_name(body: &[u8]) -> Option<(u8, String)> {
+    if body.len() < 2 {
+        return None;
+    }
+    let kind = body[0];
+    let rest = &body[1..];
+    let z = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    Some((kind, String::from_utf8_lossy(&rest[..z]).into_owned()))
 }
 
 /// Prefix non-empty statement/portal names in extended query messages so

@@ -461,6 +461,12 @@ impl DataSourceInput {
         if lan_enabled && db_type == DbType::Redis && lan_access_mode == DbAccessMode::Readonly {
             return Err("Redis 局域网直连网关仅支持读写直通模式（readwrite）".into());
         }
+        if lan_enabled && db_type == DbType::Redis && mode == DbAccessMode::Readonly {
+            return Err(
+                "Redis 数据源访问模式为只读（readonly）时不能开启局域网直连网关（Redis 直连仅支持读写直通）；请将访问模式改为 readwrite 或关闭局域网网关"
+                    .into(),
+            );
+        }
         let lan_ip_mode = DbLanIpMode::parse(self.lan_ip_mode.as_deref().unwrap_or("inherit"))?;
         let lan_whitelist = match self.lan_whitelist.as_ref() {
             Some(lines) => crate::netaccess::normalize_rule_list(lines)

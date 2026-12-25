@@ -123,6 +123,88 @@ pub struct RedisLanAuthConfig {
     pub wait_timeout: Duration,
 }
 
+/// Commands that never mutate Redis data and may run in read-only mode.
+fn redis_read_command_allowed(args: &[Vec<u8>]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let op = first.to_ascii_uppercase();
+    if op == b"CONFIG" {
+        return args
+            .get(1)
+            .map(|a| a.eq_ignore_ascii_case(b"GET"))
+            .unwrap_or(false);
+    }
+    matches!(
+        op.as_slice(),
+        b"GET"
+            | b"MGET"
+            | b"STRLEN"
+            | b"EXISTS"
+            | b"TYPE"
+            | b"TTL"
+            | b"PTTL"
+            | b"KEYS"
+            | b"SCAN"
+            | b"RANDOMKEY"
+            | b"HGET"
+            | b"HMGET"
+            | b"HGETALL"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HLEN"
+            | b"HEXISTS"
+            | b"HSCAN"
+            | b"HRANDFIELD"
+            | b"LRANGE"
+            | b"LLEN"
+            | b"LINDEX"
+            | b"LPOS"
+            | b"SMEMBERS"
+            | b"SCARD"
+            | b"SISMEMBER"
+            | b"SMISMEMBER"
+            | b"SRANDMEMBER"
+            | b"SSCAN"
+            | b"ZRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZRANGEBYLEX"
+            | b"ZREVRANGEBYLEX"
+            | b"ZCARD"
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZSCAN"
+            | b"ZRANDMEMBER"
+            | b"XRANGE"
+            | b"XREVRANGE"
+            | b"XLEN"
+            | b"XREAD"
+            | b"XPENDING"
+            | b"XINFO"
+            | b"PFCOUNT"
+            | b"GEODIST"
+            | b"GEOPOS"
+            | b"GEOHASH"
+            | b"GEOSEARCH"
+            | b"DBSIZE"
+            | b"INFO"
+            | b"TIME"
+            | b"LASTSAVE"
+            | b"COMMAND"
+            | b"CLIENT"
+            | b"MEMORY"
+            | b"LATENCY"
+            | b"SLOWLOG"
+            | b"ROLE"
+    )
+}
+
 pub async fn serve_redis_client(
     client: TcpStream,
     cfg: RedisLanAuthConfig,
@@ -343,6 +425,29 @@ pub async fn serve_redis_client(
                     let _ = cw.flush().await;
                 }
             }
+            continue;
+        }
+
+        let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+            Ok(v) => v,
+            Err(msg) => {
+                if cw
+                    .write_all(format!("-ERR {msg}\r\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = cw.flush().await;
+                break;
+            }
+        };
+        if read_only && !redis_read_command_allowed(&cmd.args) {
+            let msg = "-ERR 当前连接为只读模式，禁止执行写命令\r\n";
+            if cw.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = cw.flush().await;
             continue;
         }
 

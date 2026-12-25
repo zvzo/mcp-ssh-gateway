@@ -55,7 +55,9 @@ wire::WirePoolSet (按 (数据源, database) 分池的持久化上游会话, 保
 - **生命周期**：`gateway::bootstrap` 启动时调用 `reconcile_all_lan_listeners()`；`/api/datasources` 的创建、编辑、删除调用 `reconcile_lan_listener()` 热更新；禁用或删除时先 `abort()` 并 `await` 监听任务，确保端口及时释放。
 - **凭据隔离**：`lan_username` / `lan_password_enc` 与上游 `username` / `password_enc` 和 MCP 令牌完全独立，分别加密；开启 LAN 必须同时开启 `keepalive_enabled` 并设置独立 LAN 密码；编辑时空白 LAN 密码保留旧凭据。LAN 客户端通过本地认证前不会触发上游登录。
 - **按库分池与切库**：`DbSourceManager::wire_pool_for_database()` 使用 `DataSourceRow::resolve_database()` 校验目标库与 `allowed_databases`，在 `SourceConn::pool_connect` 锁内按 `(数据源, database)` 懒建一条持久化上游会话；PostgreSQL startup `database`、MySQL `COM_INIT_DB`、Redis `SELECT` 均切换到对应库的池，MCP 非默认库查询也走同一路径，不再每次新建上游连接。supervisor 保活遍历所有库池，配置变更/断开/停用统一 `WirePoolSet::clear()`。
-- **绕过 MCP 护栏**：LAN 路径不进入 `sqlguard`、审批流与 `masked_columns` 脱敏，只保留 LAN 认证、`netaccess` IP 策略、会话读写模式、端口冲突检查与并发上限；连接与拒绝事件记入 `db_gateway.*` / `security / db_gateway.*` 审计。
+- **只读守卫（实时）**：`lan_proxy::lan_effective_read_only()` 每条语句前读取最新数据源行，有效只读 = `datasource.mode == readonly || lan_access_mode == readonly`（数据源或 LAN 停用则断连），模式变更对已打开连接立即生效；`lan_guard::check_lan_readonly_sql()` 在协议层拦截写语句、多语句与切换只读属性的语句（PG simple `Q` + extended `P/B/E` 并跟踪 `stmt_sql`/`portal_stmt`，MySQL `COM_QUERY`/`COM_STMT_PREPARE` 并按 `prepared_stmts` 校验 `COM_STMT_EXECUTE`，Redis 仅放行只读命令白名单），被拒语句返回协议错误且不转发上游；READ ONLY 状态的下发仅在非事务中且与上游当前状态不一致时执行。
+- **绕过 MCP 护栏**：LAN 路径不进入 `sqlguard` 审批流与 `masked_columns` 脱敏，保留 LAN 认证、`netaccess` IP 策略、会话读写模式（网关层实时只读守卫）、端口冲突检查与并发上限；连接与拒绝事件记入 `db_gateway.*` / `security / db_gateway.*` 审计。
+- **MCP 侧一致性**：`execute_write_audited` 在通过审批/规则检查后、实际执行前再次读取数据源，复验 `enabled` 与 `mode == readwrite`，避免审批与执行之间的模式变更竞态；只读查询仍由 `sqlguard` 与只读事务保障。
 - **保活复用边界**：`PooledWire` 在协议回到 idle 边界时 `return_clean()`，损坏则 `discard()`；`WirePool::clear()` 提升 generation 并丢弃借出中的旧会话。上游未就绪时不发起新的重复登录，直接向 LAN 客户端返回对应协议的 FATAL/ERR 响应。
 
 ## 扩展 MCP 能力

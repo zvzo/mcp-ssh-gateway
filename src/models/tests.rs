@@ -188,6 +188,12 @@ fn lan_gateway_validation_enforces_independent_credentials_and_policy() {
     redis.lan_access_mode = Some("readonly".into());
     assert!(redis.validate().is_err());
     redis.lan_access_mode = Some("readwrite".into());
+    // Redis LAN direct pass-through requires a readwrite datasource mode too.
+    assert!(redis
+        .validate()
+        .unwrap_err()
+        .contains("访问模式为只读"));
+    redis.mode = Some("readwrite".into());
     assert_eq!(redis.validate().unwrap().lan_port, 15432);
 
     // Pool size is bounded.

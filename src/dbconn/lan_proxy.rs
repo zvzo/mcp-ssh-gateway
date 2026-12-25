@@ -142,6 +142,23 @@ fn gateway_audit(
 }
 
 impl DbSourceManager {
+    /// Evaluate the effective LAN read-only mode from the latest persisted
+    /// datasource configuration. Called per client statement so switching the
+    /// datasource `mode` or LAN access mode to read-only applies immediately to
+    /// already-open LAN connections without reconnecting.
+    pub(super) fn lan_effective_read_only(&self, source_id: &str) -> Result<bool, String> {
+        let row = self
+            .db
+            .get_datasource(source_id)
+            .map_err(|e| format!("读取数据源配置失败：{e}"))?
+            .ok_or_else(|| "数据源不存在或已被删除".to_string())?;
+        if !row.enabled || !row.lan_enabled {
+            return Err("数据源或局域网网关已停用".into());
+        }
+        Ok(row.mode() == DbAccessMode::Readonly
+            || row.lan_access_mode() == DbAccessMode::Readonly)
+    }
+
     pub fn lan_runtime(&self, row: &DataSourceRow) -> DataSourceLanRuntime {
         if let Some(conn) = self.entries.read().get(&row.id) {
             return conn.lan.view(row);
@@ -327,7 +344,8 @@ impl DbSourceManager {
                         .unwrap_or_default();
                     let wait_timeout =
                         Duration::from_secs(fresh_row.timeout_seconds.clamp(5, 120) as u64);
-                    let lan_read_only = fresh_row.lan_access_mode() == DbAccessMode::Readonly;
+                    let lan_read_only = fresh_row.mode() == DbAccessMode::Readonly
+                        || fresh_row.lan_access_mode() == DbAccessMode::Readonly;
                     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
                     let manager = Arc::clone(&mgr_c);
                     let source_row = fresh_row.clone();
@@ -358,7 +376,6 @@ impl DbSourceManager {
                                     row: source_row,
                                     lan_username: fresh_row.lan_username.clone(),
                                     lan_password,
-                                    lan_read_only,
                                     wait_timeout,
                                 },
                                 client_id,
@@ -373,7 +390,6 @@ impl DbSourceManager {
                                     row: source_row,
                                     lan_username: fresh_row.lan_username.clone(),
                                     lan_password,
-                                    lan_read_only,
                                     wait_timeout,
                                 },
                                 client_id,

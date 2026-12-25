@@ -1742,6 +1742,7 @@ impl DbSourceManager {
     }
 }
 
+mod lan_guard;
 mod lan_proxy;
 mod mysql_wire;
 mod pg_wire;

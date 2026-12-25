@@ -504,17 +504,26 @@ fn pg_startup_database(body: &[u8]) -> String {
 
 /// Minimal upstream PostgreSQL v3 server that records each login and the
 /// database requested in StartupMessage, so tests can assert session reuse.
-async fn spawn_fake_pg_upstream() -> (u16, Arc<AtomicUsize>, Arc<StdMutex<Vec<String>>>) {
+async fn spawn_fake_pg_upstream(
+) -> (
+    u16,
+    Arc<AtomicUsize>,
+    Arc<StdMutex<Vec<String>>>,
+    Arc<AtomicUsize>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let logins = Arc::new(AtomicUsize::new(0));
     let databases = Arc::new(StdMutex::new(Vec::new()));
+    let queries = Arc::new(AtomicUsize::new(0));
     let logins_c = Arc::clone(&logins);
     let databases_c = Arc::clone(&databases);
+    let queries_c = Arc::clone(&queries);
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let logins = Arc::clone(&logins_c);
             let databases = Arc::clone(&databases_c);
+            let queries = Arc::clone(&queries_c);
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
                 if sock.read_exact(&mut len_buf).await.is_err() {
@@ -581,6 +590,7 @@ async fn spawn_fake_pg_upstream() -> (u16, Arc<AtomicUsize>, Arc<StdMutex<Vec<St
                     match hdr[0] {
                         b'X' => break,
                         b'Q' => {
+                            queries.fetch_add(1, Ordering::SeqCst);
                             let mut out = pg_frame(b'C', b"SELECT 1\0");
                             out.extend_from_slice(&pg_frame(b'Z', b"I"));
                             if sock.write_all(&out).await.is_err() {
@@ -595,14 +605,14 @@ async fn spawn_fake_pg_upstream() -> (u16, Arc<AtomicUsize>, Arc<StdMutex<Vec<St
             });
         }
     });
-    (port, logins, databases)
+    (port, logins, databases, queries)
 }
 
 #[tokio::test]
 async fn wire_pool_set_keeps_databases_isolated_and_clear_invalidates_all() {
     use super::wire::{WirePoolSet, WireSession};
 
-    let (upstream_port, logins, databases) = spawn_fake_pg_upstream().await;
+    let (upstream_port, logins, databases, _) = spawn_fake_pg_upstream().await;
     let dir = TempDir::new().unwrap();
     let (_crypto, _) = Crypto::load_or_create(dir.path()).unwrap();
     let db = Db::open_in_memory().unwrap();
@@ -634,7 +644,7 @@ async fn wire_pool_set_keeps_databases_isolated_and_clear_invalidates_all() {
 
 #[tokio::test]
 async fn lan_gateway_reuses_per_database_upstream_sessions() {
-    let (upstream_port, logins, databases) = spawn_fake_pg_upstream().await;
+    let (upstream_port, logins, databases, _) = spawn_fake_pg_upstream().await;
     let lan_port = {
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         probe.local_addr().unwrap().port()
@@ -700,5 +710,128 @@ async fn lan_gateway_reuses_per_database_upstream_sessions() {
         vec!["postgres", "app_test"]
     );
 
+    manager.shutdown().await;
+}
+
+async fn read_pg_until_ready(client: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    loop {
+        let (tag, body) = read_pg_frame(client).await;
+        frames.push((tag, body));
+        if tag == b'Z' {
+            break;
+        }
+    }
+    frames
+}
+
+#[tokio::test]
+async fn lan_gateway_applies_readonly_mode_immediately() {
+    let (upstream_port, _logins, _databases, queries) = spawn_fake_pg_upstream().await;
+    let lan_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("gateway");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+    let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+    let env = db.create_environment("dev", None).unwrap();
+    let mut row = pg_test_row(
+        &env.id,
+        lan_port,
+        Some(crypto.encrypt("lan-only-secret").unwrap()),
+    );
+    row.port = upstream_port;
+    row.mode = DbAccessMode::Readwrite.as_str().into();
+    row.lan_access_mode = DbAccessMode::Readwrite.as_str().into();
+    db.insert_datasource(&row).unwrap();
+    let manager = DbSourceManager::new(db.clone(), crypto, data_dir);
+    manager.reconcile_lan_listener(&row).await.unwrap();
+
+    let mut client = TcpStream::connect(("127.0.0.1", lan_port))
+        .await
+        .unwrap();
+    pg_startup(&mut client, "dev", "orders").await;
+    let (tag, _) = read_pg_frame(&mut client).await;
+    assert_eq!(tag, b'R');
+    write_pg_frame(&mut client, b'p', b"lan-only-secret\0").await;
+    loop {
+        let (tag, _) = read_pg_frame(&mut client).await;
+        assert_ne!(tag, b'E', "unexpected auth failure");
+        if tag == b'Z' {
+            break;
+        }
+    }
+
+    let q0 = queries.load(Ordering::SeqCst);
+    write_pg_frame(&mut client, b'Q', b"SELECT 1\0").await;
+    let frames = read_pg_until_ready(&mut client).await;
+    assert!(frames.iter().any(|(t, _)| *t == b'C'));
+    assert!(!frames.iter().any(|(t, _)| *t == b'E'));
+    assert_eq!(queries.load(Ordering::SeqCst), q0 + 1);
+
+    // Flip LAN mode to read-only in the persisted config without reconnecting.
+    let mut ro = row.clone();
+    ro.lan_access_mode = DbAccessMode::Readonly.as_str().into();
+    db.update_datasource(&ro).unwrap();
+    manager.reconcile_lan_listener(&ro).await.unwrap();
+    let q1 = queries.load(Ordering::SeqCst);
+
+    write_pg_frame(&mut client, b'Q', b"INSERT INTO t(a) VALUES (1)\0").await;
+    let frames = read_pg_until_ready(&mut client).await;
+    let err = frames
+        .iter()
+        .find(|(t, _)| *t == b'E')
+        .expect("read-only mode must reject INSERT on an open connection");
+    assert!(String::from_utf8_lossy(&err.1).contains("25006"));
+    assert_eq!(
+        queries.load(Ordering::SeqCst),
+        q1,
+        "rejected write must not reach the upstream database"
+    );
+
+    // Attempting to disable read-only from SQL is also blocked.
+    write_pg_frame(
+        &mut client,
+        b'Q',
+        b"SET default_transaction_read_only = off\0",
+    )
+    .await;
+    let frames = read_pg_until_ready(&mut client).await;
+    let err = frames
+        .iter()
+        .find(|(t, _)| *t == b'E')
+        .expect("read-only toggle must be rejected");
+    assert!(String::from_utf8_lossy(&err.1).contains("25006"));
+    assert_eq!(queries.load(Ordering::SeqCst), q1);
+
+    // Switching back to read-write applies immediately too.
+    db.update_datasource(&row).unwrap();
+    manager.reconcile_lan_listener(&row).await.unwrap();
+    let q2 = queries.load(Ordering::SeqCst);
+    write_pg_frame(&mut client, b'Q', b"INSERT INTO t(a) VALUES (1)\0").await;
+    let frames = read_pg_until_ready(&mut client).await;
+    assert!(frames.iter().any(|(t, _)| *t == b'C'));
+    assert_eq!(queries.load(Ordering::SeqCst), q2 + 1);
+
+    // Datasource mode=readonly also forces the LAN connection read-only.
+    let mut ds_ro = row.clone();
+    ds_ro.mode = DbAccessMode::Readonly.as_str().into();
+    db.update_datasource(&ds_ro).unwrap();
+    manager.reconcile_lan_listener(&ds_ro).await.unwrap();
+    let q3 = queries.load(Ordering::SeqCst);
+    write_pg_frame(&mut client, b'Q', b"UPDATE t SET a = 2 WHERE id = 1\0").await;
+    let frames = read_pg_until_ready(&mut client).await;
+    let err = frames
+        .iter()
+        .find(|(t, _)| *t == b'E')
+        .expect("datasource readonly must block LAN writes");
+    assert!(String::from_utf8_lossy(&err.1).contains("25006"));
+    assert_eq!(queries.load(Ordering::SeqCst), q3);
+
+    write_pg_frame(&mut client, b'X', b"").await;
+    drop(client);
     manager.shutdown().await;
 }

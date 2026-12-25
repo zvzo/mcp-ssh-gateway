@@ -1,5 +1,6 @@
 //! MySQL / MariaDB 4.1 wire-protocol client, persistent session and LAN proxy.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rand::RngCore;
@@ -13,6 +14,7 @@ use tokio::time::timeout;
 use crate::crypto::constant_time_eq;
 use crate::models::DataSourceRow;
 
+use super::lan_guard::check_lan_readonly_sql;
 use super::wire::{
     permissive_tls_connector, server_name_for_host, MaybeTlsStream, PooledWire, WireExecData,
     WireQueryData, WireSession,
@@ -39,6 +41,8 @@ pub struct MySqlWireSession {
     stream: MaybeTlsStream,
     database: Option<String>,
     session_read_only: bool,
+    /// Prepared statement id -> whether its SQL was classified as read-only.
+    prepared_stmts: HashMap<u32, bool>,
     broken: bool,
 }
 
@@ -49,6 +53,16 @@ impl MySqlWireSession {
 
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    pub fn is_session_read_only(&self) -> bool {
+        self.session_read_only
+    }
+
+    /// Whether the prepared statement `stmt_id` was prepared from a SQL
+    /// statement that passes the read-only guard (None if unknown).
+    pub fn prepared_stmt_readonly_safe(&self, stmt_id: u32) -> Option<bool> {
+        self.prepared_stmts.get(&stmt_id).copied()
     }
 
     #[allow(dead_code)]
@@ -216,6 +230,7 @@ impl MySqlWireSession {
             stream,
             database,
             session_read_only: false,
+            prepared_stmts: HashMap::new(),
             broken: false,
         };
         timeout(t, sess.ping())
@@ -427,6 +442,16 @@ impl MySqlWireSession {
         client: &mut TcpStream,
     ) -> Result<bool, String> {
         let cmd_byte = cmd_payload.first().copied().unwrap_or(0);
+        if cmd_byte == 0x19 && cmd_payload.len() >= 5 {
+            let stmt_id = u32::from_le_bytes(cmd_payload[1..5].try_into().unwrap());
+            self.prepared_stmts.remove(&stmt_id);
+        }
+        let prepared_ro_ok = cmd_byte == 0x16
+            && check_lan_readonly_sql(
+                &String::from_utf8_lossy(&cmd_payload[1..]),
+                true,
+            )
+            .is_ok();
         if let Err(e) = write_mysql_packet(&mut self.stream, 0, cmd_payload).await {
             self.broken = true;
             return Err(e);
@@ -453,7 +478,10 @@ impl MySqlWireSession {
             match first.first().copied() {
                 Some(0x00) => {
                     if cmd_byte == 0x16 && first.len() >= 12 {
-                        // COM_STMT_PREPARE_OK: num_columns(2) at [5..7], num_params(2) at [7..9]
+                        // COM_STMT_PREPARE_OK: statement_id at [1..5],
+                        // num_columns(2) at [5..7], num_params(2) at [7..9].
+                        let stmt_id = u32::from_le_bytes(first[1..5].try_into().unwrap());
+                        self.prepared_stmts.insert(stmt_id, prepared_ro_ok);
                         let num_cols = u16::from_le_bytes([first[5], first[6]]);
                         let num_params = u16::from_le_bytes([first[7], first[8]]);
                         if num_params > 0 {
@@ -567,7 +595,6 @@ pub struct MySqlLanAuthConfig {
     pub row: DataSourceRow,
     pub lan_username: String,
     pub lan_password: String,
-    pub lan_read_only: bool,
     pub wait_timeout: Duration,
 }
 
@@ -678,6 +705,18 @@ pub async fn serve_mysql_client(
             // COM_QUIT
             break;
         }
+        let read_only = match cfg.manager.lan_effective_read_only(&cfg.row.id) {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = write_mysql_packet(
+                    &mut client,
+                    cseq.wrapping_add(1),
+                    &build_err_packet(2013, "HY000", &msg),
+                )
+                .await;
+                break;
+            }
+        };
         if cmd == 0x0e {
             // COM_PING
             if write_mysql_packet(&mut client, cseq.wrapping_add(1), &build_ok_packet(0, 0, 2))
@@ -739,8 +778,46 @@ pub async fn serve_mysql_client(
             continue;
         }
 
+        if read_only {
+            match cmd {
+                0x03 | 0x16 => {
+                    // COM_QUERY / COM_STMT_PREPARE: enforce the read-only SQL policy.
+                    let sql = String::from_utf8_lossy(&cmd_pkt[1..]);
+                    if let Err(msg) = check_lan_readonly_sql(&sql, true) {
+                        let err = build_err_packet(1792, "25006", &msg);
+                        if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                0x17 | 0x19 | 0x1a | 0x1d | 0x04 => {}
+                _ => {
+                    let err = build_err_packet(
+                        1792,
+                        "25006",
+                        "当前连接为只读模式，禁止执行该数据库命令",
+                    );
+                    if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let mut from_pinned = false;
         let mut guard = match pinned.take() {
-            Some(g) => g,
+            Some(g) => {
+                from_pinned = true;
+                g
+            }
             None => match pool.acquire(cfg.wait_timeout).await {
                 Ok(g) => g,
                 Err(e) => {
@@ -756,11 +833,45 @@ pub async fn serve_mysql_client(
             },
         };
 
+        if read_only && cmd == 0x17 {
+            let stmt_id = if cmd_pkt.len() >= 5 {
+                u32::from_le_bytes(cmd_pkt[1..5].try_into().unwrap())
+            } else {
+                0
+            };
+            let allowed = matches!(
+                guard.as_ref(),
+                WireSession::MySql(ms) if ms.prepared_stmt_readonly_safe(stmt_id) == Some(true)
+            );
+            if !allowed {
+                if from_pinned {
+                    pinned = Some(guard);
+                } else {
+                    guard.return_clean().await;
+                }
+                let err = build_err_packet(
+                    1792,
+                    "25006",
+                    "当前连接为只读模式，禁止执行写操作（预编译语句）",
+                );
+                if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let in_trans_snapshot = in_trans;
         let res = async {
             let WireSession::MySql(ms) = guard.as_mut() else {
                 return Err("内部错误：连接类型不匹配".to_string());
             };
-            ms.set_session_read_only(cfg.lan_read_only).await?;
+            if !in_trans_snapshot && ms.is_session_read_only() != read_only {
+                ms.set_session_read_only(read_only).await?;
+            }
             let now_in_trans = ms.forward_command(&cmd_pkt, &mut client).await?;
             Ok::<bool, String>(now_in_trans)
         }

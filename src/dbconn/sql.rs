@@ -1692,9 +1692,49 @@ impl DbSourceManager {
                             ),
                         ))
                     } else {
-                        let (_, limit) = self.query_limits(row, None, None);
-                        self.execute_write_inner(row, eff.as_deref(), sql, a.kind.label(), limit)
-                            .await
+                        // Re-read the datasource immediately before execution so a
+                        // mode/enabled change made after the tool resolved the row
+                        // still blocks the write (MCP requests are short-lived but
+                        // approvals / concurrent admin edits can race).
+                        match self.db.get_datasource(&row.id) {
+                            Ok(Some(fresh)) => {
+                                if !fresh.enabled {
+                                    Err(DbError::new(
+                                        DbErrorKind::Config,
+                                        format!("数据源「{}」已停用，无法执行写入", fresh.name),
+                                    ))
+                                } else if fresh.mode() != DbAccessMode::Readwrite {
+                                    Err(DbError::new(
+                                        DbErrorKind::Config,
+                                        format!(
+                                            "数据源「{}」为只读模式（readonly），禁止执行写操作；请管理员在「数据库」页将其切换为读写模式",
+                                            fresh.name
+                                        ),
+                                    ))
+                                } else {
+                                    let (_, limit) = self.query_limits(&fresh, None, None);
+                                    self.execute_write_inner(
+                                        &fresh,
+                                        eff.as_deref(),
+                                        sql,
+                                        a.kind.label(),
+                                        limit,
+                                    )
+                                    .await
+                                }
+                            }
+                            Ok(None) => Err(DbError::new(
+                                DbErrorKind::Config,
+                                format!(
+                                    "数据源「{}」不存在或已被删除，禁止执行写操作",
+                                    row.name
+                                ),
+                            )),
+                            Err(e) => Err(DbError::new(
+                                DbErrorKind::Internal,
+                                format!("读取数据源配置失败：{e}"),
+                            )),
+                        }
                     }
                 }
             },
