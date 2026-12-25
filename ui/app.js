@@ -29,7 +29,7 @@
     if (dark) document.documentElement.setAttribute('data-theme', 'dark');
     else document.documentElement.removeAttribute('data-theme');
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', dark ? '#0b1220' : '#0b1626');
+    if (meta) meta.setAttribute('content', dark ? '#0c0f14' : '#f6f7f9');
     if (persist) { try { localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light'); } catch (e) { /* ignore */ } }
     updateThemeButtons();
   }
@@ -604,8 +604,9 @@
       '<div class="login">' +
         '<section class="login-panel">' +
           '<div class="login-card">' +
-            '<div class="login-brand">' + BRAND_MARK + '<div class="login-brand-name">SSH MCP Gateway</div></div>' +
+            '<div class="login-brand">' + BRAND_MARK + '<div><div class="login-brand-name">SSH MCP Gateway</div><div class="login-brand-sub">Control Plane</div></div></div>' +
             '<h2>管理员登录</h2>' +
+            '<p class="login-lead">SSH 主机、数据库与审批策略管理控制台</p>' +
             '<form data-form="login" id="login-form" autocomplete="off" novalidate>' +
               '<div class="field"><label for="login-password">管理员密码</label>' +
                 '<div class="input-affix">' + icon('lock', 17) + '<input class="input" id="login-password" name="password" type="password" placeholder="输入管理员密码" autocomplete="current-password" /></div>' +
