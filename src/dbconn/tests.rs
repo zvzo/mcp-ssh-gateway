@@ -3,10 +3,11 @@ use crate::db::Db;
 use crate::models::DataSourceRow;
 use crate::models::DataSourceRuntime;
 use crate::models::DbAccessMode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
 use super::{source_connection_changed, DbErrorKind, DbSourceManager};
@@ -474,5 +475,230 @@ async fn lan_gateway_listener_authenticates_with_independent_credentials() {
     manager.reconcile_lan_listener(&disabled).await.unwrap();
     assert!(!manager.lan_runtime(&disabled).active);
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    manager.shutdown().await;
+}
+
+fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = (body.len() + 4) as i32;
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn pg_startup_database(body: &[u8]) -> String {
+    let mut parts = body.split(|&b| b == 0);
+    while let Some(k) = parts.next() {
+        if k.is_empty() {
+            break;
+        }
+        if let Some(v) = parts.next() {
+            if k == b"database" {
+                return String::from_utf8_lossy(v).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Minimal upstream PostgreSQL v3 server that records each login and the
+/// database requested in StartupMessage, so tests can assert session reuse.
+async fn spawn_fake_pg_upstream() -> (u16, Arc<AtomicUsize>, Arc<StdMutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let logins = Arc::new(AtomicUsize::new(0));
+    let databases = Arc::new(StdMutex::new(Vec::new()));
+    let logins_c = Arc::clone(&logins);
+    let databases_c = Arc::clone(&databases);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let logins = Arc::clone(&logins_c);
+            let databases = Arc::clone(&databases_c);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len < 8 {
+                    return;
+                }
+                let mut body = vec![0u8; len - 4];
+                if sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let code = u32::from_be_bytes(body[..4].try_into().unwrap());
+                let startup_params = if code == 80877103 {
+                    if sock.write_all(b"N").await.is_err() {
+                        return;
+                    }
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len < 8 {
+                        return;
+                    }
+                    let mut b = vec![0u8; len - 4];
+                    if sock.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    b[4..].to_vec()
+                } else if code == 196608 {
+                    body[4..].to_vec()
+                } else {
+                    return;
+                };
+
+                let db = pg_startup_database(&startup_params);
+                logins.fetch_add(1, Ordering::SeqCst);
+                databases.lock().unwrap().push(db);
+
+                let mut init = Vec::new();
+                init.extend_from_slice(&pg_frame(b'R', &0i32.to_be_bytes()));
+                let mut param = b"server_version\0".to_vec();
+                param.extend_from_slice(b"15.0\0");
+                init.extend_from_slice(&pg_frame(b'S', &param));
+                init.extend_from_slice(&pg_frame(b'K', &[0u8; 8]));
+                init.extend_from_slice(&pg_frame(b'Z', b"I"));
+                if sock.write_all(&init).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                    if len < 4 {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len - 4];
+                    if sock.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match hdr[0] {
+                        b'X' => break,
+                        b'Q' => {
+                            let mut out = pg_frame(b'C', b"SELECT 1\0");
+                            out.extend_from_slice(&pg_frame(b'Z', b"I"));
+                            if sock.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {
+                            let _ = sock.write_all(&pg_frame(b'Z', b"I")).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, logins, databases)
+}
+
+#[tokio::test]
+async fn wire_pool_set_keeps_databases_isolated_and_clear_invalidates_all() {
+    use super::wire::{WirePoolSet, WireSession};
+
+    let (upstream_port, logins, databases) = spawn_fake_pg_upstream().await;
+    let dir = TempDir::new().unwrap();
+    let (_crypto, _) = Crypto::load_or_create(dir.path()).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let env = db.create_environment("dev", None).unwrap();
+    let mut row = pg_test_row(&env.id, 1, None);
+    row.port = upstream_port;
+
+    let sets = WirePoolSet::new();
+    let default_pool = sets.get_or_create("postgres");
+    let app_pool = sets.get_or_create("app_test");
+    let s1 = WireSession::connect_to(&row, None, Some("postgres"))
+        .await
+        .unwrap();
+    let s2 = WireSession::connect_to(&row, None, Some("app_test"))
+        .await
+        .unwrap();
+    default_pool.push_fresh(s1).await;
+    app_pool.push_fresh(s2).await;
+    assert_eq!(sets.live_count(), 2);
+    assert_eq!(sets.keys().len(), 2);
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+    assert_eq!(*databases.lock().unwrap(), vec!["postgres", "app_test"]);
+
+    sets.clear().await;
+    assert_eq!(sets.live_count(), 0);
+    assert!(sets.keys().is_empty());
+    assert!(sets.get("app_test").is_none());
+}
+
+#[tokio::test]
+async fn lan_gateway_reuses_per_database_upstream_sessions() {
+    let (upstream_port, logins, databases) = spawn_fake_pg_upstream().await;
+    let lan_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("gateway");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+    let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+    let env = db.create_environment("dev", None).unwrap();
+    let mut row = pg_test_row(
+        &env.id,
+        lan_port,
+        Some(crypto.encrypt("lan-only-secret").unwrap()),
+    );
+    row.port = upstream_port;
+    row.database_name = String::new();
+    db.insert_datasource(&row).unwrap();
+    let manager = DbSourceManager::new(db.clone(), crypto, data_dir);
+    manager.reconcile_lan_listener(&row).await.unwrap();
+
+    // Helper: connect a LAN client with the given startup database and read the
+    // auth challenge + final AuthenticationOk -> ReadyForQuery sequence.
+    let connect_lan = |db_name: &'static str| {
+        async move {
+            let mut client = TcpStream::connect(("127.0.0.1", lan_port))
+                .await
+                .unwrap();
+            pg_startup(&mut client, "dev", db_name).await;
+            let (tag, body) = read_pg_frame(&mut client).await;
+            assert_eq!(tag, b'R');
+            assert_eq!(body, 3i32.to_be_bytes());
+            write_pg_frame(&mut client, b'p', b"lan-only-secret\0").await;
+            loop {
+                let (tag, _) = read_pg_frame(&mut client).await;
+                if tag == b'Z' {
+                    break;
+                }
+                assert!(
+                    tag != b'E',
+                    "unexpected FATAL for database {db_name}"
+                );
+            }
+            write_pg_frame(&mut client, b'X', b"").await;
+            drop(client);
+        }
+    };
+
+    // First login for the default database.
+    connect_lan("postgres").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+
+    // Switching to a new database creates its own upstream session once.
+    connect_lan("app_test").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+
+    // Reusing the same database must not log in again (one-time credentials).
+    connect_lan("app_test").await;
+    connect_lan("postgres").await;
+    assert_eq!(logins.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *databases.lock().unwrap(),
+        vec!["postgres", "app_test"]
+    );
+
     manager.shutdown().await;
 }

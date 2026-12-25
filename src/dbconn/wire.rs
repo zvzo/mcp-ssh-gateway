@@ -1,7 +1,7 @@
 //! Shared wire-protocol transport, TLS helper and persistent upstream session
 //! pool for database keepalive, MCP SQL tools and the LAN direct-connect gateway.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use parking_lot::Mutex as SyncMutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -166,15 +167,25 @@ pub enum WireSession {
 
 impl WireSession {
     pub async fn connect(row: &DataSourceRow, password: Option<&str>) -> Result<Self, String> {
+        Self::connect_to(row, password, None).await
+    }
+
+    /// Connect an upstream persistent wire session, optionally targeting a
+    /// database other than the datasource's default one.
+    pub async fn connect_to(
+        row: &DataSourceRow,
+        password: Option<&str>,
+        database: Option<&str>,
+    ) -> Result<Self, String> {
         match row.db_type() {
             DbType::Postgres => Ok(Self::Postgres(
-                PgWireSession::connect(row, password).await?,
+                PgWireSession::connect_to(row, password, database).await?,
             )),
             DbType::MySql => Ok(Self::MySql(
-                MySqlWireSession::connect(row, password).await?,
+                MySqlWireSession::connect_to(row, password, database).await?,
             )),
             DbType::Redis => Ok(Self::Redis(
-                RedisWireSession::connect(row, password).await?,
+                RedisWireSession::connect_to(row, password, database).await?,
             )),
             other => Err(format!(
                 "{} 不支持持久化线协议会话",
@@ -399,5 +410,68 @@ impl Drop for PooledWire {
         if self.session.take().is_some() {
             self.pool.discard_session();
         }
+    }
+}
+
+/// Per-datasource collection of persistent upstream session pools, keyed by
+/// normalized database name. Each `(datasource, database)` pair owns its own
+/// upstream connection(s), so switching databases never desynchronizes another
+/// database's pooled session and each database only logs in once.
+pub(super) struct WirePoolSet {
+    pools: SyncMutex<HashMap<String, Arc<WirePool>>>,
+}
+
+impl WirePoolSet {
+    pub fn new() -> Self {
+        Self {
+            pools: SyncMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, database: &str) -> Option<Arc<WirePool>> {
+        self.pools.lock().get(database).cloned()
+    }
+
+    pub fn get_or_create(&self, database: &str) -> Arc<WirePool> {
+        self.pools
+            .lock()
+            .entry(database.to_string())
+            .or_insert_with(WirePool::new)
+            .clone()
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.pools
+            .lock()
+            .values()
+            .map(|p| p.live_count())
+            .sum()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.pools.lock().keys().cloned().collect()
+    }
+
+    pub async fn remove(&self, database: &str) -> Option<Arc<WirePool>> {
+        let pool = self.pools.lock().remove(database);
+        if let Some(p) = &pool {
+            p.clear().await;
+        }
+        pool
+    }
+
+    /// Invalidate all databases (bumping every pool generation so in-flight
+    /// borrowers discard their sessions) and forget the pool entries.
+    pub async fn clear(&self) {
+        let pools: Vec<Arc<WirePool>> = self.pools.lock().drain().map(|(_, p)| p).collect();
+        for p in pools {
+            p.clear().await;
+        }
+    }
+}
+
+impl Default for WirePoolSet {
+    fn default() -> Self {
+        Self::new()
     }
 }

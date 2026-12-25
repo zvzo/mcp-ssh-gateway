@@ -450,7 +450,10 @@ struct SourceConn {
     notify: Notify,
     state_notify: Notify,
     supervisor: AsyncMutex<Option<JoinHandle<()>>>,
-    pub(super) wire_pool: Arc<wire::WirePool>,
+    /// Serializes on-demand upstream login per datasource so concurrent LAN /
+    /// MCP requests for the same database never spend duplicate credentials.
+    pool_connect: AsyncMutex<()>,
+    pub(super) wire_pools: Arc<wire::WirePoolSet>,
     pub(super) lan: lan_proxy::LanSlot,
 }
 
@@ -467,7 +470,8 @@ impl SourceConn {
             notify: Notify::new(),
             state_notify: Notify::new(),
             supervisor: AsyncMutex::new(None),
-            wire_pool: wire::WirePool::new(),
+            pool_connect: AsyncMutex::new(()),
+            wire_pools: Arc::new(wire::WirePoolSet::new()),
             lan: lan_proxy::LanSlot::new(),
         }
     }
@@ -705,7 +709,7 @@ impl DbSourceManager {
             conn.notify.notify_one();
             conn.state_notify.notify_waiters();
             conn.lan.stop().await;
-            conn.wire_pool.clear().await;
+            conn.wire_pools.clear().await;
             if let Some(task) = conn.supervisor.lock().await.take() {
                 task.abort();
             }
@@ -722,40 +726,132 @@ impl DbSourceManager {
         }
         for conn in conns {
             conn.lan.stop().await;
-            conn.wire_pool.clear().await;
+            conn.wire_pools.clear().await;
             if let Some(task) = conn.supervisor.lock().await.take() {
                 task.abort();
             }
         }
     }
 
-    /// Borrow a persistent wire session for MCP SQL tools when the datasource
-    /// already holds a live kept-alive wire connection for `target_db`.
+    /// Resolve, authorize and return the persistent upstream pool for a single
+    /// `(datasource, database)` pair. Logs in at most once per database and
+    /// reuses the live session afterwards, so one-time upstream credentials are
+    /// never spent on repeated database switches.
+    pub(super) async fn wire_pool_for_database(
+        &self,
+        row: &DataSourceRow,
+        requested: Option<&str>,
+    ) -> Result<Arc<wire::WirePool>, DbError> {
+        if !row.db_type().supports_lan_gateway() {
+            return Err(DbError::new(
+                DbErrorKind::Config,
+                "该类型不支持持久化线协议会话",
+            ));
+        }
+        let db_key = row
+            .resolve_database(requested)
+            .map_err(|e| DbError::new(DbErrorKind::Config, e))?
+            .unwrap_or_default();
+        let conn = self.entry(&row.id);
+        if !row.enabled
+            || conn.removed.load(Ordering::SeqCst)
+            || conn.manual_disconnect.load(Ordering::SeqCst)
+        {
+            return Err(DbError::new(
+                DbErrorKind::Disabled,
+                "数据源未连接或已停用",
+            ));
+        }
+        if let Some(pool) = conn.wire_pools.get(&db_key) {
+            if pool.live_count() > 0 {
+                return Ok(pool);
+            }
+        }
+        let _connect_guard = conn.pool_connect.lock().await;
+        if let Some(pool) = conn.wire_pools.get(&db_key) {
+            if pool.live_count() > 0 {
+                return Ok(pool);
+            }
+        }
+        let password = self
+            .decrypt_password(row)
+            .map_err(|e| DbError::new(DbErrorKind::Config, e))?;
+        let t = Duration::from_secs(row.connect_timeout_secs.clamp(1, 60) as u64 + 2);
+        let session = timeout(
+            t,
+            wire::WireSession::connect_to(row, password.as_deref(), Some(&db_key)),
+        )
+        .await
+        .map_err(|_| DbError::new(DbErrorKind::Connection, "连接数据库超时"))?
+        .map_err(|e| DbError::new(DbErrorKind::Connection, e))?;
+        let pool = conn.wire_pools.get_or_create(&db_key);
+        pool.push_fresh(session).await;
+        let default_key = row
+            .resolve_database(None)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        if db_key == default_key {
+            let target = row.lan_pool_size.clamp(1, 16) as usize;
+            for _ in 1..target {
+                if conn.manual_disconnect.load(Ordering::SeqCst)
+                    || self.shutdown.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                match timeout(
+                    t,
+                    wire::WireSession::connect_to(row, password.as_deref(), Some(&db_key)),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => pool.push_fresh(s).await,
+                    _ => break,
+                }
+            }
+        }
+        conn.set_rt(|r| {
+            r.state = "online";
+            r.connected_at = Some(Utc::now());
+            r.last_keepalive_at = Some(Utc::now());
+            r.last_error = None;
+            r.keepalive_failures = 0;
+        });
+        self.audit(
+            row,
+            "connect",
+            "info",
+            "success",
+            "system",
+            None,
+            json!({
+                "trigger": "ondemand",
+                "database": db_key,
+                "endpoint": row.endpoint_label(),
+                "db_type": row.db_type,
+                "pool_live": pool.live_count(),
+            }),
+        );
+        Ok(pool)
+    }
+
+    /// Borrow a persistent wire session for MCP SQL tools for `target_db`.
+    /// Returns `None` only for datasource types without persistent wire
+    /// sessions (so callers can use their native probe).
     pub(super) async fn try_acquire_wire_for_sql(
         &self,
         row: &DataSourceRow,
         target_db: Option<&str>,
     ) -> Option<Result<wire::PooledWire, DbError>> {
-        let conn = self.entries.read().get(&row.id).cloned()?;
-        if conn.wire_pool.live_count() == 0 {
+        if !row.db_type().supports_lan_gateway() {
             return None;
         }
-        if row.db_type() == DbType::Postgres {
-            let default_db = if row.database_name.is_empty() {
-                "postgres"
-            } else {
-                row.database_name.as_str()
-            };
-            if let Some(req) = target_db {
-                if req != default_db {
-                    return None;
-                }
-            }
-        }
+        let pool = match self.wire_pool_for_database(row, target_db).await {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
         let wait = Duration::from_secs(row.timeout_seconds.clamp(5, 60) as u64);
         Some(
-            conn.wire_pool
-                .acquire(wait)
+            pool.acquire(wait)
                 .await
                 .map_err(|e| DbError::new(DbErrorKind::Connection, e)),
         )
@@ -1118,8 +1214,8 @@ impl DbSourceManager {
                 } else {
                     "disabled"
                 };
-                let had_live = probe.take().is_some() || conn.wire_pool.live_count() > 0;
-                conn.wire_pool.clear().await;
+                let had_live = probe.take().is_some() || conn.wire_pools.live_count() > 0;
+                conn.wire_pools.clear().await;
                 if had_live {
                     conn.set_rt(|r| {
                         r.state = want;
@@ -1149,7 +1245,7 @@ impl DbSourceManager {
 
             if !row.enabled {
                 probe = None;
-                conn.wire_pool.clear().await;
+                conn.wire_pools.clear().await;
                 conn.desired.store(false, Ordering::SeqCst);
                 conn.set_rt(|r| {
                     r.state = "disabled";
@@ -1164,18 +1260,18 @@ impl DbSourceManager {
             let manual = conn.manual_pending.swap(false, Ordering::SeqCst);
             if dirty {
                 probe = None;
-                conn.wire_pool.clear().await;
+                conn.wire_pools.clear().await;
             }
 
             let needs_connect = if uses_wire_pool {
-                conn.wire_pool.live_count() == 0
+                conn.wire_pools.live_count() == 0
             } else {
                 probe.is_none()
             };
 
             if needs_connect {
                 probe = None;
-                conn.wire_pool.clear().await;
+                conn.wire_pools.clear().await;
                 {
                     let r = conn.runtime.read();
                     if r.state != "connecting" && r.state != "reconnecting" {
@@ -1227,7 +1323,12 @@ impl DbSourceManager {
                                 });
                                 continue;
                             }
-                            conn.wire_pool.push_fresh(first_sess).await;
+                            let default_key = row
+                                .resolve_database(None)
+                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            let default_pool = conn.wire_pools.get_or_create(&default_key);
+                            default_pool.push_fresh(first_sess).await;
                             // Best-effort pre-warm extra slots when pool_size > 1;
                             // if upstream uses a strict 1-login credential, keep slot #1 alive.
                             let target_pool = row.lan_pool_size.clamp(1, 16) as usize;
@@ -1245,7 +1346,7 @@ impl DbSourceManager {
                                 )
                                 .await;
                                 match extra {
-                                    Ok(Ok(s)) => conn.wire_pool.push_fresh(s).await,
+                                    Ok(Ok(s)) => default_pool.push_fresh(s).await,
                                     _ => break,
                                 }
                             }
@@ -1276,7 +1377,7 @@ impl DbSourceManager {
                                         "latency_ms": latency,
                                         "endpoint": row.endpoint_label(),
                                         "db_type": row.db_type,
-                                        "pool_live": conn.wire_pool.live_count(),
+                                        "pool_live": conn.wire_pools.live_count(),
                                     }),
                                 );
                             }
@@ -1513,34 +1614,62 @@ impl DbSourceManager {
             let ping_timeout =
                 Duration::from_secs((row.keepalive_interval_secs as u64).clamp(3, 15));
             let res: Result<Result<u32, String>, ()> = if uses_wire_pool {
-                if conn.wire_pool.live_count() == 0 {
+                let keys = conn.wire_pools.keys();
+                if keys.is_empty() {
                     Ok(Err("持久化连接已断开".to_string()))
-                } else if let Some(mut guard) = conn.wire_pool.try_acquire().await {
-                    let ping_res = timeout(ping_timeout, guard.as_mut().ping(Duration::from_secs(10))).await;
-                    match ping_res {
-                        Ok(Ok(lat)) => {
-                            guard.return_clean().await;
-                            Ok(Ok(lat))
+                } else {
+                    let mut max_latency = 0u32;
+                    let mut error: Option<String> = None;
+                    let mut timed_out = false;
+                    let mut busy_only = true;
+                    for db in keys {
+                        let Some(pool) = conn.wire_pools.get(&db) else {
+                            continue;
+                        };
+                        if pool.live_count() == 0 {
+                            conn.wire_pools.remove(&db).await;
+                            error = Some(format!("数据库 {db} 的持久化连接已断开"));
+                            continue;
                         }
-                        Ok(Err(e)) => {
-                            guard.discard();
-                            Ok(Err(e))
-                        }
-                        Err(_) => {
-                            guard.discard();
-                            Err(())
+                        let Some(mut guard) = pool.try_acquire().await else {
+                            // This database's sessions are busy serving LAN / MCP;
+                            // active traffic keeps the upstream socket alive.
+                            continue;
+                        };
+                        busy_only = false;
+                        match timeout(ping_timeout, guard.as_mut().ping(Duration::from_secs(10)))
+                            .await
+                        {
+                            Ok(Ok(lat)) => {
+                                guard.return_clean().await;
+                                max_latency = max_latency.max(lat);
+                            }
+                            Ok(Err(e)) => {
+                                guard.discard();
+                                error = Some(e);
+                            }
+                            Err(_) => {
+                                guard.discard();
+                                timed_out = true;
+                            }
                         }
                     }
-                } else {
-                    // All pooled sessions are currently busy serving LAN clients / MCP;
-                    // active traffic keeps the upstream socket alive, so skip this tick.
-                    conn.set_rt(|r| {
-                        r.state = "online";
-                        r.keepalive_failures = 0;
-                        r.last_keepalive_at = Some(Utc::now());
-                        r.last_error = None;
-                    });
-                    continue;
+                    if busy_only && error.is_none() {
+                        conn.set_rt(|r| {
+                            r.state = "online";
+                            r.keepalive_failures = 0;
+                            r.last_keepalive_at = Some(Utc::now());
+                            r.last_error = None;
+                        });
+                        continue;
+                    }
+                    if timed_out {
+                        Err(())
+                    } else if let Some(e) = error {
+                        Ok(Err(e))
+                    } else {
+                        Ok(Ok(max_latency))
+                    }
                 }
             } else {
                 let Some(p) = probe.as_mut() else { continue };
@@ -1594,9 +1723,9 @@ impl DbSourceManager {
                         "endpoint": row.endpoint_label(),
                     }),
                 );
-                if failures >= row.keepalive_max_missed || (uses_wire_pool && conn.wire_pool.live_count() == 0) {
+                if failures >= row.keepalive_max_missed || (uses_wire_pool && conn.wire_pools.live_count() == 0) {
                     probe = None;
-                    conn.wire_pool.clear().await;
+                    conn.wire_pools.clear().await;
                     backoff = Duration::from_secs(1);
                     conn.set_rt(|r| {
                         r.state = "reconnecting";
@@ -1608,7 +1737,7 @@ impl DbSourceManager {
             }
         }
         drop(probe);
-        conn.wire_pool.clear().await;
+        conn.wire_pools.clear().await;
         tracing::debug!("datasource supervisor stopped");
     }
 }

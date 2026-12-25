@@ -18,7 +18,7 @@ use crate::models::DataSourceRow;
 
 use super::wire::{
     permissive_tls_connector, server_name_for_host, MaybeTlsStream, PooledWire, WireExecData,
-    WirePool, WireQueryData, WireSession,
+    WireQueryData, WireSession,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -41,14 +41,29 @@ impl PgWireSession {
         self.broken
     }
 
+    #[allow(dead_code)]
     pub async fn connect(row: &DataSourceRow, password: Option<&str>) -> Result<Self, String> {
+        Self::connect_to(row, password, None).await
+    }
+
+    pub async fn connect_to(
+        row: &DataSourceRow,
+        password: Option<&str>,
+        database_override: Option<&str>,
+    ) -> Result<Self, String> {
         let connect_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
         let t = Duration::from_secs(connect_secs);
-        let database = if row.database_name.is_empty() {
-            "postgres".to_string()
-        } else {
-            row.database_name.clone()
-        };
+        let database = database_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if row.database_name.trim().is_empty() {
+                    "postgres".to_string()
+                } else {
+                    row.database_name.trim().to_string()
+                }
+            });
 
         let addr = format!("{}:{}", row.host, row.port);
         let mut tcp = timeout(t, TcpStream::connect(&addr))
@@ -473,7 +488,8 @@ impl PgWireSession {
 // ---------------------------------------------------------------------------
 
 pub struct PgLanAuthConfig {
-    pub datasource_name: String,
+    pub manager: std::sync::Arc<super::DbSourceManager>,
+    pub row: DataSourceRow,
     pub lan_username: String,
     pub lan_password: String,
     pub lan_read_only: bool,
@@ -481,10 +497,10 @@ pub struct PgLanAuthConfig {
 }
 
 /// Serve one LAN PostgreSQL client connection, multiplexing queries and
-/// pinning transactions onto the persistent upstream `WirePool`.
+/// pinning transactions onto the persistent upstream `WirePool` bound to the
+/// client's requested database.
 pub async fn serve_pg_client(
     mut client: TcpStream,
-    pool: std::sync::Arc<WirePool>,
     cfg: PgLanAuthConfig,
     client_id: u64,
 ) -> Result<(), String> {
@@ -571,8 +587,35 @@ pub async fn serve_pg_client(
         return Err(format!("auth_failed:user={client_user}"));
     }
 
-    // 3. Snapshot upstream parameters without keeping upstream locked.
-    let (upstream_db, param_frames, backend_key) = {
+    // 3. Resolve and authorize the requested database, then borrow the
+    // persistent upstream pool bound to that exact database.
+    let requested_db = if client_db.is_empty() {
+        None
+    } else {
+        Some(client_db)
+    };
+    if let Err(msg) = cfg.row.resolve_database(requested_db) {
+        let err = pg_error_frame("FATAL", "3D000", &msg);
+        let _ = client.write_all(&err).await;
+        let _ = client.shutdown().await;
+        return Err(msg);
+    }
+    let pool = match cfg
+        .manager
+        .wire_pool_for_database(&cfg.row, requested_db)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = e.message;
+            let err = pg_error_frame("FATAL", "08006", &msg);
+            let _ = client.write_all(&err).await;
+            let _ = client.shutdown().await;
+            return Err(msg);
+        }
+    };
+
+    let (param_frames, backend_key) = {
         let guard = match pool.acquire(cfg.wait_timeout).await {
             Ok(g) => g,
             Err(e) => {
@@ -589,26 +632,11 @@ pub async fn serve_pg_client(
             let _ = client.shutdown().await;
             return Err(msg);
         };
-        let db = pg.database().to_string();
         let params = pg.parameter_statuses.clone();
         let bkey = pg.backend_key.clone();
         guard.return_clean().await;
-        (db, params, bkey)
+        (params, bkey)
     };
-
-    if !client_db.is_empty() && client_db != upstream_db {
-        let err = pg_error_frame(
-            "FATAL",
-            "3D000",
-            &format!(
-                "数据源「{}」的局域网网关端口当前绑定数据库「{}」，不支持切换到「{}」",
-                cfg.datasource_name, upstream_db, client_db
-            ),
-        );
-        let _ = client.write_all(&err).await;
-        let _ = client.shutdown().await;
-        return Err(format!("数据库名不匹配：{client_db} != {upstream_db}"));
-    }
 
     // Send AuthenticationOk + upstream ParameterStatus + BackendKeyData + ReadyForQuery('I').
     let mut init_buf = Vec::new();

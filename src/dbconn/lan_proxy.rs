@@ -329,7 +329,8 @@ impl DbSourceManager {
                         Duration::from_secs(fresh_row.timeout_seconds.clamp(5, 120) as u64);
                     let lan_read_only = fresh_row.lan_access_mode() == DbAccessMode::Readonly;
                     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-                    let wire_pool = Arc::clone(&conn_c.wire_pool);
+                    let manager = Arc::clone(&mgr_c);
+                    let source_row = fresh_row.clone();
 
                     gateway_audit(
                         &mgr_c,
@@ -352,9 +353,9 @@ impl DbSourceManager {
                         DbType::Postgres => {
                             serve_pg_client(
                                 stream,
-                                wire_pool,
                                 PgLanAuthConfig {
-                                    datasource_name: fresh_row.name.clone(),
+                                    manager,
+                                    row: source_row,
                                     lan_username: fresh_row.lan_username.clone(),
                                     lan_password,
                                     lan_read_only,
@@ -367,13 +368,12 @@ impl DbSourceManager {
                         DbType::MySql => {
                             serve_mysql_client(
                                 stream,
-                                wire_pool,
                                 MySqlLanAuthConfig {
-                                    datasource_name: fresh_row.name.clone(),
+                                    manager,
+                                    row: source_row,
                                     lan_username: fresh_row.lan_username.clone(),
                                     lan_password,
                                     lan_read_only,
-                                    allowed_databases: fresh_row.allowed_databases.clone(),
                                     wait_timeout,
                                 },
                                 client_id,
@@ -383,8 +383,9 @@ impl DbSourceManager {
                         DbType::Redis => {
                             serve_redis_client(
                                 stream,
-                                wire_pool,
                                 RedisLanAuthConfig {
+                                    manager,
+                                    row: source_row,
                                     lan_username: fresh_row.lan_username.clone(),
                                     lan_password,
                                     wait_timeout,

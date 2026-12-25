@@ -23,7 +23,16 @@ impl RedisWireSession {
         self.broken
     }
 
+    #[allow(dead_code)]
     pub async fn connect(row: &DataSourceRow, password: Option<&str>) -> Result<Self, String> {
+        Self::connect_to(row, password, None).await
+    }
+
+    pub async fn connect_to(
+        row: &DataSourceRow,
+        password: Option<&str>,
+        database_override: Option<&str>,
+    ) -> Result<Self, String> {
         let connect_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
         let t = Duration::from_secs(connect_secs);
         let addr = format!("{}:{}", row.host, row.port);
@@ -55,7 +64,11 @@ impl RedisWireSession {
             }
         }
 
-        if let Ok(db_idx) = row.database_name.trim().parse::<u32>() {
+        let db_name = database_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| row.database_name.trim());
+        if let Ok(db_idx) = db_name.parse::<u32>() {
             if db_idx > 0 {
                 let idx_s = db_idx.to_string();
                 let raw = encode_resp_array(&[b"SELECT", idx_s.as_bytes()]);
@@ -103,6 +116,8 @@ impl RedisWireSession {
 }
 
 pub struct RedisLanAuthConfig {
+    pub manager: Arc<super::DbSourceManager>,
+    pub row: DataSourceRow,
     pub lan_username: String,
     pub lan_password: String,
     pub wait_timeout: Duration,
@@ -110,7 +125,6 @@ pub struct RedisLanAuthConfig {
 
 pub async fn serve_redis_client(
     client: TcpStream,
-    pool: Arc<WirePool>,
     cfg: RedisLanAuthConfig,
 ) -> Result<(), String> {
     let _ = client.set_nodelay(true);
@@ -118,6 +132,7 @@ pub async fn serve_redis_client(
     let mut reader = BufReader::new(cr);
 
     let mut authenticated = false;
+    let mut pool: Option<Arc<WirePool>> = None;
     let mut pinned: Option<PooledWire> = None;
     let mut in_multi = false;
 
@@ -282,6 +297,68 @@ pub async fn serve_redis_client(
             continue;
         }
 
+        if op == b"SELECT" && cmd.args.len() == 2 && !in_multi {
+            let target = String::from_utf8_lossy(&cmd.args[1]).trim().to_string();
+            let requested = if target.is_empty() {
+                None
+            } else {
+                Some(target.as_str())
+            };
+            let err_msg = if pinned.is_some() {
+                Some("SELECT not allowed inside a transaction".to_string())
+            } else {
+                cfg.row.resolve_database(requested).err()
+            };
+            if let Some(msg) = err_msg {
+                if cw
+                    .write_all(format!("-ERR {msg}\r\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = cw.flush().await;
+                continue;
+            }
+            match cfg
+                .manager
+                .wire_pool_for_database(&cfg.row, requested)
+                .await
+            {
+                Ok(next_pool) => {
+                    pool = Some(next_pool);
+                    if cw.write_all(b"+OK\r\n").await.is_err() {
+                        break;
+                    }
+                    let _ = cw.flush().await;
+                }
+                Err(e) => {
+                    if cw
+                        .write_all(format!("-ERR {}\r\n", e.message).as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = cw.flush().await;
+                }
+            }
+            continue;
+        }
+
+        if pool.is_none() {
+            match cfg.manager.wire_pool_for_database(&cfg.row, None).await {
+                Ok(p) => pool = Some(p),
+                Err(e) => {
+                    let _ = cw
+                        .write_all(format!("-ERR {}\r\n", e.message).as_bytes())
+                        .await;
+                    let _ = cw.flush().await;
+                    continue;
+                }
+            }
+        }
+        let pool = pool.as_ref().expect("pool resolved");
         let mut guard = match pinned.take() {
             Some(g) => g,
             None => match pool.acquire(cfg.wait_timeout).await {

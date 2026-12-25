@@ -15,7 +15,7 @@ use crate::models::DataSourceRow;
 
 use super::wire::{
     permissive_tls_connector, server_name_for_host, MaybeTlsStream, PooledWire, WireExecData,
-    WirePool, WireQueryData, WireSession,
+    WireQueryData, WireSession,
 };
 
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
@@ -38,7 +38,6 @@ const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
 pub struct MySqlWireSession {
     stream: MaybeTlsStream,
     database: Option<String>,
-    server_version: String,
     session_read_only: bool,
     broken: bool,
 }
@@ -52,7 +51,16 @@ impl MySqlWireSession {
         self.broken
     }
 
+    #[allow(dead_code)]
     pub async fn connect(row: &DataSourceRow, password: Option<&str>) -> Result<Self, String> {
+        Self::connect_to(row, password, None).await
+    }
+
+    pub async fn connect_to(
+        row: &DataSourceRow,
+        password: Option<&str>,
+        database_override: Option<&str>,
+    ) -> Result<Self, String> {
         let connect_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
         let t = Duration::from_secs(connect_secs);
         let addr = format!("{}:{}", row.host, row.port);
@@ -69,11 +77,18 @@ impl MySqlWireSession {
             .map_err(|e| format!("读取 MySQL 握手失败：{e}"))?;
         let hs = parse_handshake_v10(&greeting)?;
 
-        let database = if row.database_name.is_empty() {
-            None
-        } else {
-            Some(row.database_name.clone())
-        };
+        let database = database_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let d = row.database_name.trim();
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.to_string())
+                }
+            });
 
         let mut caps = CLIENT_LONG_PASSWORD
             | CLIENT_FOUND_ROWS
@@ -200,7 +215,6 @@ impl MySqlWireSession {
         let mut sess = Self {
             stream,
             database,
-            server_version: hs.server_version,
             session_read_only: false,
             broken: false,
         };
@@ -549,43 +563,24 @@ impl MySqlWireSession {
 // ---------------------------------------------------------------------------
 
 pub struct MySqlLanAuthConfig {
-    pub datasource_name: String,
+    pub manager: std::sync::Arc<super::DbSourceManager>,
+    pub row: DataSourceRow,
     pub lan_username: String,
     pub lan_password: String,
     pub lan_read_only: bool,
-    pub allowed_databases: Vec<String>,
     pub wait_timeout: Duration,
 }
 
 pub async fn serve_mysql_client(
     mut client: TcpStream,
-    pool: std::sync::Arc<WirePool>,
     cfg: MySqlLanAuthConfig,
     client_id: u64,
 ) -> Result<(), String> {
     let _ = client.set_nodelay(true);
 
-    let server_version = {
-        let guard = match pool.acquire(cfg.wait_timeout).await {
-            Ok(g) => g,
-            Err(e) => {
-                let err = build_err_packet(2013, "HY000", &e);
-                let _ = write_mysql_packet(&mut client, 0, &err).await;
-                let _ = client.shutdown().await;
-                return Err(e);
-            }
-        };
-        let WireSession::MySql(ms) = guard.as_ref() else {
-            let msg = "内部错误：连接类型不匹配".to_string();
-            let err = build_err_packet(2013, "HY000", &msg);
-            let _ = write_mysql_packet(&mut client, 0, &err).await;
-            let _ = client.shutdown().await;
-            return Err(msg);
-        };
-        let ver = ms.server_version.clone();
-        guard.return_clean().await;
-        ver
-    };
+    // Fixed advertised version avoids opening an upstream session before the
+    // LAN client has passed local authentication.
+    let server_version = "8.0.36";
 
     // 1. Send Initial Handshake v10 (mysql_native_password, no TLS on LAN port).
     let mut scramble = [0u8; 20];
@@ -638,33 +633,37 @@ pub async fn serve_mysql_client(
         return Err(format!("auth_failed:user={}", parsed.username));
     }
 
-    if let Some(req_db) = parsed.database.as_deref().filter(|s| !s.is_empty()) {
-        if !cfg.allowed_databases.is_empty()
-            && !cfg
-                .allowed_databases
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(req_db))
-        {
-            let err = build_err_packet(
-                1044,
-                "42000",
-                &format!(
-                    "数据库 {req_db} 不在数据源「{}」允许访问的列表中",
-                    cfg.datasource_name
-                ),
-            );
+    let requested_db = parsed.database.as_deref().filter(|s| !s.is_empty());
+    if let Err(msg) = cfg.row.resolve_database(requested_db) {
+        let err = build_err_packet(
+            1044,
+            "42000",
+            &format!("数据库 {} 不允许访问：{msg}", requested_db.unwrap_or("")),
+        );
+        let _ = write_mysql_packet(&mut client, next_seq, &err).await;
+        let _ = client.shutdown().await;
+        return Err(format!("db_forbidden:{}", requested_db.unwrap_or("")));
+    }
+    let mut pool = match cfg
+        .manager
+        .wire_pool_for_database(&cfg.row, requested_db)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = e.message;
+            let err = build_err_packet(2013, "HY000", &msg);
             let _ = write_mysql_packet(&mut client, next_seq, &err).await;
             let _ = client.shutdown().await;
-            return Err(format!("db_forbidden:{req_db}"));
+            return Err(msg);
         }
-    }
+    };
 
     write_mysql_packet(&mut client, next_seq, &build_ok_packet(0, 0, 2)).await?;
 
     // 3. Command multiplexing loop.
     let mut pinned: Option<PooledWire> = None;
     let mut in_trans = false;
-    let mut current_db = parsed.database;
 
     loop {
         let (cseq, cmd_pkt) = match read_mysql_packet(&mut client).await {
@@ -690,23 +689,54 @@ pub async fn serve_mysql_client(
             continue;
         }
         if cmd == 0x02 {
-            // COM_INIT_DB
+            // COM_INIT_DB: switch to the persistent upstream pool bound to the
+            // target database instead of mutating a shared upstream session.
             let target_db = String::from_utf8_lossy(&cmd_pkt[1..]).trim().to_string();
-            if !cfg.allowed_databases.is_empty()
-                && !cfg
-                    .allowed_databases
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&target_db))
-            {
-                let err = build_err_packet(
-                    1044,
-                    "42000",
-                    &format!("数据库 {target_db} 不在允许访问的列表中"),
-                );
-                let _ = write_mysql_packet(&mut client, cseq.wrapping_add(1), &err).await;
+            let requested = if target_db.is_empty() {
+                None
+            } else {
+                Some(target_db.as_str())
+            };
+            let err_msg = if pinned.is_some() || in_trans {
+                Some("事务中不支持切换数据库".to_string())
+            } else {
+                cfg.row.resolve_database(requested).err()
+            };
+            if let Some(msg) = err_msg {
+                let err = build_err_packet(1044, "42000", &msg);
+                if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
-            current_db = Some(target_db);
+            match cfg
+                .manager
+                .wire_pool_for_database(&cfg.row, requested)
+                .await
+            {
+                Ok(next_pool) => {
+                    pool = next_pool;
+                    if write_mysql_packet(&mut client, cseq.wrapping_add(1), &build_ok_packet(0, 0, 2))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let err = build_err_packet(2013, "HY000", &e.message);
+                    if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            continue;
         }
 
         let mut guard = match pinned.take() {
@@ -731,26 +761,7 @@ pub async fn serve_mysql_client(
                 return Err("内部错误：连接类型不匹配".to_string());
             };
             ms.set_session_read_only(cfg.lan_read_only).await?;
-            // Sync selected database if client requested one and not pinned mid-tx.
-            if !in_trans {
-                if let Some(db) = current_db.as_deref().filter(|s| !s.is_empty()) {
-                    if ms.database() != Some(db) && cmd != 0x02 {
-                        let mut init_cmd = Vec::with_capacity(1 + db.len());
-                        init_cmd.push(0x02);
-                        init_cmd.extend_from_slice(db.as_bytes());
-                        write_mysql_packet(&mut ms.stream, 0, &init_cmd).await?;
-                        let (_s, p) = read_mysql_packet(&mut ms.stream).await?;
-                        if p.first() == Some(&0xff) {
-                            return Err(parse_err_packet(&p));
-                        }
-                        ms.database = Some(db.to_string());
-                    }
-                }
-            }
             let now_in_trans = ms.forward_command(&cmd_pkt, &mut client).await?;
-            if cmd == 0x02 {
-                ms.database = current_db.clone();
-            }
             Ok::<bool, String>(now_in_trans)
         }
         .await;
@@ -807,7 +818,6 @@ pub async fn serve_mysql_client(
 // ---------------------------------------------------------------------------
 
 struct ServerHandshake {
-    server_version: String,
     server_caps: u32,
     scramble: Vec<u8>,
     auth_plugin: String,
@@ -828,7 +838,6 @@ fn parse_handshake_v10(pkt: &[u8]) -> Result<ServerHandshake, String> {
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| "MySQL 握手报文缺少版本号".to_string())?;
-    let server_version = String::from_utf8_lossy(&rest[..z]).into_owned();
     let mut pos = 1 + z + 1 + 4; // skip version + NUL + connection_id
     if pos + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10 > pkt.len() {
         return Err("MySQL 握手报文过短".into());
@@ -860,7 +869,6 @@ fn parse_handshake_v10(pkt: &[u8]) -> Result<ServerHandshake, String> {
     };
 
     Ok(ServerHandshake {
-        server_version,
         server_caps,
         scramble,
         auth_plugin,
