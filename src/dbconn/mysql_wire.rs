@@ -1,0 +1,1222 @@
+//! MySQL / MariaDB 4.1 wire-protocol client, persistent session and LAN proxy.
+
+use std::time::Duration;
+
+use rand::RngCore;
+use serde_json::{json, Value};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+use crate::crypto::constant_time_eq;
+use crate::models::DataSourceRow;
+
+use super::wire::{
+    permissive_tls_connector, server_name_for_host, MaybeTlsStream, PooledWire, WireExecData,
+    WirePool, WireQueryData, WireSession,
+};
+
+const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+const CLIENT_SSL: u32 = 0x0000_0800;
+const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+
+const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
+const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
+
+pub struct MySqlWireSession {
+    stream: MaybeTlsStream,
+    database: Option<String>,
+    server_version: String,
+    session_read_only: bool,
+    broken: bool,
+}
+
+impl MySqlWireSession {
+    pub fn database(&self) -> Option<&str> {
+        self.database.as_deref()
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub async fn connect(row: &DataSourceRow, password: Option<&str>) -> Result<Self, String> {
+        let connect_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
+        let t = Duration::from_secs(connect_secs);
+        let addr = format!("{}:{}", row.host, row.port);
+        let tcp = timeout(t, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("连接 MySQL 超时（{connect_secs} 秒）"))?
+            .map_err(|e| format!("连接 MySQL 失败：{e}"))?;
+        let _ = tcp.set_nodelay(true);
+
+        let mut stream = MaybeTlsStream::Plain(tcp);
+        let (_seq, greeting) = timeout(t, read_mysql_packet(&mut stream))
+            .await
+            .map_err(|_| "MySQL 握手超时".to_string())?
+            .map_err(|e| format!("读取 MySQL 握手失败：{e}"))?;
+        let hs = parse_handshake_v10(&greeting)?;
+
+        let database = if row.database_name.is_empty() {
+            None
+        } else {
+            Some(row.database_name.clone())
+        };
+
+        let mut caps = CLIENT_LONG_PASSWORD
+            | CLIENT_FOUND_ROWS
+            | CLIENT_LONG_FLAG
+            | CLIENT_PROTOCOL_41
+            | CLIENT_TRANSACTIONS
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_MULTI_STATEMENTS
+            | CLIENT_MULTI_RESULTS
+            | CLIENT_PS_MULTI_RESULTS
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        if database.is_some() {
+            caps |= CLIENT_CONNECT_WITH_DB;
+        }
+
+        let mut next_seq: u8 = 1;
+        let use_tls = (hs.server_caps & CLIENT_SSL) != 0;
+        if use_tls {
+            caps |= CLIENT_SSL;
+            let mut ssl_req = Vec::with_capacity(32);
+            ssl_req.extend_from_slice(&caps.to_le_bytes());
+            ssl_req.extend_from_slice(&16_777_216u32.to_le_bytes());
+            ssl_req.push(45); // utf8mb4_general_ci
+            ssl_req.extend_from_slice(&[0u8; 23]);
+            timeout(t, write_mysql_packet(&mut stream, next_seq, &ssl_req))
+                .await
+                .map_err(|_| "MySQL SSL 请求超时".to_string())?
+                .map_err(|e| format!("MySQL SSL 请求失败：{e}"))?;
+            next_seq = next_seq.wrapping_add(1);
+
+            let MaybeTlsStream::Plain(raw_tcp) = stream else {
+                unreachable!()
+            };
+            let connector = permissive_tls_connector();
+            let sni = server_name_for_host(&row.host);
+            let tls = timeout(t, connector.connect(sni, raw_tcp))
+                .await
+                .map_err(|_| "MySQL TLS 握手超时".to_string())?
+                .map_err(|e| format!("MySQL TLS 握手失败：{e}"))?;
+            stream = MaybeTlsStream::Tls(Box::new(tls));
+        }
+
+        let pw = password.unwrap_or("");
+        let mut plugin = hs.auth_plugin.clone();
+        let auth_resp = compute_mysql_auth(&plugin, pw, &hs.scramble);
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&caps.to_le_bytes());
+        resp.extend_from_slice(&16_777_216u32.to_le_bytes());
+        resp.push(45);
+        resp.extend_from_slice(&[0u8; 23]);
+        resp.extend_from_slice(row.username.as_bytes());
+        resp.push(0);
+        write_lenenc_int(&mut resp, auth_resp.len() as u64);
+        resp.extend_from_slice(&auth_resp);
+        if let Some(db) = &database {
+            resp.extend_from_slice(db.as_bytes());
+            resp.push(0);
+        }
+        resp.extend_from_slice(plugin.as_bytes());
+        resp.push(0);
+
+        timeout(t, write_mysql_packet(&mut stream, next_seq, &resp))
+            .await
+            .map_err(|_| "发送 MySQL 登录报文超时".to_string())?
+            .map_err(|e| format!("发送 MySQL 登录报文失败：{e}"))?;
+
+        loop {
+            let (seq, pkt) = timeout(t, read_mysql_packet(&mut stream))
+                .await
+                .map_err(|_| "MySQL 认证超时".to_string())?
+                .map_err(|e| format!("MySQL 认证失败：{e}"))?;
+            if pkt.is_empty() {
+                return Err("MySQL 返回空认证报文".into());
+            }
+            match pkt[0] {
+                0x00 => break,
+                0xff => return Err(format!("连接 MySQL 失败：{}", parse_err_packet(&pkt))),
+                0xfe => {
+                    // AuthSwitchRequest
+                    let rest = &pkt[1..];
+                    let z = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                    plugin = String::from_utf8_lossy(&rest[..z]).into_owned();
+                    let seed = rest
+                        .get(z + 1..)
+                        .unwrap_or(&[])
+                        .strip_suffix(&[0])
+                        .unwrap_or(rest.get(z + 1..).unwrap_or(&[]));
+                    let sw_resp = compute_mysql_auth(&plugin, pw, seed);
+                    write_mysql_packet(&mut stream, seq.wrapping_add(1), &sw_resp)
+                        .await
+                        .map_err(|e| format!("发送 MySQL 认证切换响应失败：{e}"))?;
+                }
+                0x01 => {
+                    // AuthMoreData (caching_sha2_password)
+                    let flag = pkt.get(1).copied().unwrap_or(0);
+                    if flag == 0x03 {
+                        // Fast auth succeeded, wait for OK packet.
+                        continue;
+                    } else if flag == 0x04 {
+                        if use_tls {
+                            let mut plain_pw = Vec::with_capacity(pw.len() + 1);
+                            plain_pw.extend_from_slice(pw.as_bytes());
+                            plain_pw.push(0);
+                            write_mysql_packet(&mut stream, seq.wrapping_add(1), &plain_pw)
+                                .await
+                                .map_err(|e| format!("发送 MySQL 明文密码失败：{e}"))?;
+                        } else {
+                            return Err(
+                                "MySQL caching_sha2_password 在非 TLS 连接下需要启用 TLS 或切换为 mysql_native_password".into(),
+                            );
+                        }
+                    } else {
+                        return Err(format!("不支持的 MySQL AuthMoreData 状态：0x{flag:02x}"));
+                    }
+                }
+                other => {
+                    return Err(format!("MySQL 认证响应异常（0x{other:02x}）"));
+                }
+            }
+        }
+
+        let mut sess = Self {
+            stream,
+            database,
+            server_version: hs.server_version,
+            session_read_only: false,
+            broken: false,
+        };
+        timeout(t, sess.ping())
+            .await
+            .map_err(|_| "MySQL 探测超时".to_string())?
+            .map_err(|e| format!("MySQL 探测失败：{e}"))?;
+        Ok(sess)
+    }
+
+    pub async fn ping(&mut self) -> Result<(), String> {
+        if let Err(e) = write_mysql_packet(&mut self.stream, 0, &[0x0e]).await {
+            self.broken = true;
+            return Err(e);
+        }
+        let (_seq, pkt) = match read_mysql_packet(&mut self.stream).await {
+            Ok(p) => p,
+            Err(e) => {
+                self.broken = true;
+                return Err(e);
+            }
+        };
+        if pkt.first() == Some(&0xff) {
+            return Err(parse_err_packet(&pkt));
+        }
+        Ok(())
+    }
+
+    pub async fn set_session_read_only(&mut self, read_only: bool) -> Result<(), String> {
+        if self.session_read_only == read_only {
+            return Ok(());
+        }
+        let sql = if read_only {
+            "SET SESSION TRANSACTION READ ONLY"
+        } else {
+            "SET SESSION TRANSACTION READ WRITE"
+        };
+        self.execute_simple(sql).await?;
+        self.session_read_only = read_only;
+        Ok(())
+    }
+
+    pub async fn query_simple(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<WireQueryData, String> {
+        self.set_session_read_only(false).await?;
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        if let Err(e) = write_mysql_packet(&mut self.stream, 0, &cmd).await {
+            self.broken = true;
+            return Err(e);
+        }
+        let (_seq, first) = match read_mysql_packet(&mut self.stream).await {
+            Ok(p) => p,
+            Err(e) => {
+                self.broken = true;
+                return Err(e);
+            }
+        };
+        if first.is_empty() {
+            return Err("MySQL 返回空响应".into());
+        }
+        match first[0] {
+            0x00 => Ok(WireQueryData {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                truncated: false,
+            }),
+            0xff => Err(parse_err_packet(&first)),
+            _ => {
+                let (col_count, _) = read_lenenc_int(&first);
+                let mut columns = Vec::with_capacity(col_count as usize);
+                let mut col_types = Vec::with_capacity(col_count as usize);
+                for _ in 0..col_count {
+                    let (_seq, col_pkt) = match read_mysql_packet(&mut self.stream).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.broken = true;
+                            return Err(e);
+                        }
+                    };
+                    let (name, col_type) = parse_column_def(&col_pkt);
+                    columns.push(name);
+                    col_types.push(col_type);
+                }
+                // EOF packet after column definitions.
+                let (_seq, eof_cols) = match read_mysql_packet(&mut self.stream).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.broken = true;
+                        return Err(e);
+                    }
+                };
+                if eof_cols.first() == Some(&0xff) {
+                    return Err(parse_err_packet(&eof_cols));
+                }
+
+                let mut rows = Vec::new();
+                let mut truncated = false;
+                loop {
+                    let (_seq, row_pkt) = match read_mysql_packet(&mut self.stream).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.broken = true;
+                            return Err(e);
+                        }
+                    };
+                    if row_pkt.first() == Some(&0xfe) && row_pkt.len() < 9 {
+                        break;
+                    }
+                    if row_pkt.first() == Some(&0xff) {
+                        return Err(parse_err_packet(&row_pkt));
+                    }
+                    if rows.len() >= max_rows {
+                        truncated = true;
+                    } else {
+                        rows.push(parse_text_row(&row_pkt, &col_types));
+                    }
+                }
+                Ok(WireQueryData {
+                    columns,
+                    rows,
+                    truncated,
+                })
+            }
+        }
+    }
+
+    pub async fn execute_simple(&mut self, sql: &str) -> Result<WireExecData, String> {
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        if let Err(e) = write_mysql_packet(&mut self.stream, 0, &cmd).await {
+            self.broken = true;
+            return Err(e);
+        }
+        let mut affected = 0u64;
+        loop {
+            let (_seq, pkt) = match read_mysql_packet(&mut self.stream).await {
+                Ok(p) => p,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            };
+            if pkt.is_empty() {
+                return Err("MySQL 返回空响应".into());
+            }
+            match pkt[0] {
+                0x00 => {
+                    let (aff, _) = read_lenenc_int(&pkt[1..]);
+                    affected = affected.saturating_add(aff);
+                    let status = ok_status_flags(&pkt);
+                    if (status & SERVER_MORE_RESULTS_EXISTS) == 0 {
+                        break;
+                    }
+                }
+                0xff => return Err(parse_err_packet(&pkt)),
+                _ => {
+                    // Query returned a resultset; drain columns and rows.
+                    let (col_count, _) = read_lenenc_int(&pkt);
+                    for _ in 0..col_count {
+                        let _ = read_mysql_packet(&mut self.stream)
+                            .await
+                            .map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                    }
+                    let _ = read_mysql_packet(&mut self.stream)
+                        .await
+                        .map_err(|e| {
+                            self.broken = true;
+                            e
+                        })?;
+                    let more;
+                    loop {
+                        let (_s, rp) = read_mysql_packet(&mut self.stream)
+                            .await
+                            .map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                        if rp.first() == Some(&0xfe) && rp.len() < 9 {
+                            let status = eof_status_flags(&rp);
+                            more = (status & SERVER_MORE_RESULTS_EXISTS) != 0;
+                            break;
+                        }
+                        if rp.first() == Some(&0xff) {
+                            return Err(parse_err_packet(&rp));
+                        }
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(WireExecData {
+            affected_rows: affected,
+        })
+    }
+
+    async fn forward_command(
+        &mut self,
+        cmd_payload: &[u8],
+        client: &mut TcpStream,
+    ) -> Result<bool, String> {
+        let cmd_byte = cmd_payload.first().copied().unwrap_or(0);
+        if let Err(e) = write_mysql_packet(&mut self.stream, 0, cmd_payload).await {
+            self.broken = true;
+            return Err(e);
+        }
+        if cmd_byte == 0x19 {
+            // COM_STMT_CLOSE has no response packet in MySQL protocol.
+            return Ok(false);
+        }
+
+        let mut in_trans = false;
+        loop {
+            let (seq, first) = match read_mysql_packet(&mut self.stream).await {
+                Ok(p) => p,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            };
+            write_mysql_packet(client, seq, &first)
+                .await
+                .map_err(|e| format!("转发 MySQL 响应失败：{e}"))?;
+
+            let mut more_results = false;
+            match first.first().copied() {
+                Some(0x00) => {
+                    if cmd_byte == 0x16 && first.len() >= 12 {
+                        // COM_STMT_PREPARE_OK: num_columns(2) at [5..7], num_params(2) at [7..9]
+                        let num_cols = u16::from_le_bytes([first[5], first[6]]);
+                        let num_params = u16::from_le_bytes([first[7], first[8]]);
+                        if num_params > 0 {
+                            for _ in 0..num_params {
+                                let (s, p) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                    self.broken = true;
+                                    e
+                                })?;
+                                write_mysql_packet(client, s, &p).await?;
+                            }
+                            let (s, eof) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                            write_mysql_packet(client, s, &eof).await?;
+                        }
+                        if num_cols > 0 {
+                            for _ in 0..num_cols {
+                                let (s, p) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                    self.broken = true;
+                                    e
+                                })?;
+                                write_mysql_packet(client, s, &p).await?;
+                            }
+                            let (s, eof) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                            write_mysql_packet(client, s, &eof).await?;
+                        }
+                    } else {
+                        let status = ok_status_flags(&first);
+                        in_trans = (status & SERVER_STATUS_IN_TRANS) != 0;
+                        more_results = (status & SERVER_MORE_RESULTS_EXISTS) != 0;
+                    }
+                }
+                Some(0xff) => {
+                    // ERR ends the command.
+                }
+                Some(0xfe) if first.len() < 9 => {
+                    let status = eof_status_flags(&first);
+                    in_trans = (status & SERVER_STATUS_IN_TRANS) != 0;
+                    more_results = (status & SERVER_MORE_RESULTS_EXISTS) != 0;
+                }
+                Some(_) => {
+                    if cmd_byte == 0x04 {
+                        // COM_FIELD_LIST: column definitions until EOF.
+                        loop {
+                            let (s, p) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                            write_mysql_packet(client, s, &p).await?;
+                            if (p.first() == Some(&0xfe) && p.len() < 9) || p.first() == Some(&0xff)
+                            {
+                                break;
+                            }
+                        }
+                    } else {
+                        // Standard resultset (text or binary).
+                        let (col_count, _) = read_lenenc_int(&first);
+                        for _ in 0..col_count {
+                            let (s, p) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                self.broken = true;
+                                e
+                            })?;
+                            write_mysql_packet(client, s, &p).await?;
+                        }
+                        let (s, eof) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                            self.broken = true;
+                            e
+                        })?;
+                        write_mysql_packet(client, s, &eof).await?;
+                        if eof.first() != Some(&0xff) {
+                            loop {
+                                let (s, rp) =
+                                    read_mysql_packet(&mut self.stream).await.map_err(|e| {
+                                        self.broken = true;
+                                        e
+                                    })?;
+                                write_mysql_packet(client, s, &rp).await?;
+                                if rp.first() == Some(&0xfe) && rp.len() < 9 {
+                                    let status = eof_status_flags(&rp);
+                                    in_trans = (status & SERVER_STATUS_IN_TRANS) != 0;
+                                    more_results = (status & SERVER_MORE_RESULTS_EXISTS) != 0;
+                                    break;
+                                }
+                                if rp.first() == Some(&0xff) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if !more_results {
+                break;
+            }
+        }
+        Ok(in_trans)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LAN Client Proxy for MySQL
+// ---------------------------------------------------------------------------
+
+pub struct MySqlLanAuthConfig {
+    pub datasource_name: String,
+    pub lan_username: String,
+    pub lan_password: String,
+    pub lan_read_only: bool,
+    pub allowed_databases: Vec<String>,
+    pub wait_timeout: Duration,
+}
+
+pub async fn serve_mysql_client(
+    mut client: TcpStream,
+    pool: std::sync::Arc<WirePool>,
+    cfg: MySqlLanAuthConfig,
+    client_id: u64,
+) -> Result<(), String> {
+    let _ = client.set_nodelay(true);
+
+    let server_version = {
+        let guard = match pool.acquire(cfg.wait_timeout).await {
+            Ok(g) => g,
+            Err(e) => {
+                let err = build_err_packet(2013, "HY000", &e);
+                let _ = write_mysql_packet(&mut client, 0, &err).await;
+                let _ = client.shutdown().await;
+                return Err(e);
+            }
+        };
+        let WireSession::MySql(ms) = guard.as_ref() else {
+            let msg = "内部错误：连接类型不匹配".to_string();
+            let err = build_err_packet(2013, "HY000", &msg);
+            let _ = write_mysql_packet(&mut client, 0, &err).await;
+            let _ = client.shutdown().await;
+            return Err(msg);
+        };
+        let ver = ms.server_version.clone();
+        guard.return_clean().await;
+        ver
+    };
+
+    // 1. Send Initial Handshake v10 (mysql_native_password, no TLS on LAN port).
+    let mut scramble = [0u8; 20];
+    rand::rngs::OsRng.fill_bytes(&mut scramble);
+    let caps: u32 = CLIENT_LONG_PASSWORD
+        | CLIENT_FOUND_ROWS
+        | CLIENT_LONG_FLAG
+        | CLIENT_CONNECT_WITH_DB
+        | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_MULTI_STATEMENTS
+        | CLIENT_MULTI_RESULTS
+        | CLIENT_PS_MULTI_RESULTS
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+    let greeting = build_handshake_v10(&server_version, client_id as u32, caps, &scramble);
+    write_mysql_packet(&mut client, 0, &greeting).await?;
+
+    // 2. Read client HandshakeResponse41.
+    let (seq, auth_pkt) = read_mysql_packet(&mut client).await?;
+    let parsed = parse_handshake_response41(&auth_pkt)?;
+    let mut auth_resp = parsed.auth_response;
+    let mut next_seq = seq.wrapping_add(1);
+    if parsed.plugin != "mysql_native_password" && !cfg.lan_password.is_empty() {
+        let mut sw = Vec::new();
+        sw.push(0xfe);
+        sw.extend_from_slice(b"mysql_native_password\0");
+        sw.extend_from_slice(&scramble);
+        sw.push(0);
+        write_mysql_packet(&mut client, next_seq, &sw).await?;
+        let (rseq, rbody) = read_mysql_packet(&mut client).await?;
+        auth_resp = rbody;
+        next_seq = rseq.wrapping_add(1);
+    }
+
+    let user_ok = cfg.lan_username.is_empty() || parsed.username == cfg.lan_username;
+    let expected = mysql_native_scramble(&cfg.lan_password, &scramble);
+    let pw_ok = !cfg.lan_password.is_empty()
+        && auth_resp.len() == expected.len()
+        && constant_time_bytes_eq(&auth_resp, &expected);
+    if !user_ok || !pw_ok {
+        let err = build_err_packet(
+            1045,
+            "28000",
+            "Access denied: 局域网数据库网关用户名或连接密码错误",
+        );
+        let _ = write_mysql_packet(&mut client, next_seq, &err).await;
+        let _ = client.shutdown().await;
+        return Err(format!("auth_failed:user={}", parsed.username));
+    }
+
+    if let Some(req_db) = parsed.database.as_deref().filter(|s| !s.is_empty()) {
+        if !cfg.allowed_databases.is_empty()
+            && !cfg
+                .allowed_databases
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(req_db))
+        {
+            let err = build_err_packet(
+                1044,
+                "42000",
+                &format!(
+                    "数据库 {req_db} 不在数据源「{}」允许访问的列表中",
+                    cfg.datasource_name
+                ),
+            );
+            let _ = write_mysql_packet(&mut client, next_seq, &err).await;
+            let _ = client.shutdown().await;
+            return Err(format!("db_forbidden:{req_db}"));
+        }
+    }
+
+    write_mysql_packet(&mut client, next_seq, &build_ok_packet(0, 0, 2)).await?;
+
+    // 3. Command multiplexing loop.
+    let mut pinned: Option<PooledWire> = None;
+    let mut in_trans = false;
+    let mut current_db = parsed.database;
+
+    loop {
+        let (cseq, cmd_pkt) = match read_mysql_packet(&mut client).await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if cmd_pkt.is_empty() {
+            break;
+        }
+        let cmd = cmd_pkt[0];
+        if cmd == 0x01 {
+            // COM_QUIT
+            break;
+        }
+        if cmd == 0x0e {
+            // COM_PING
+            if write_mysql_packet(&mut client, cseq.wrapping_add(1), &build_ok_packet(0, 0, 2))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        if cmd == 0x02 {
+            // COM_INIT_DB
+            let target_db = String::from_utf8_lossy(&cmd_pkt[1..]).trim().to_string();
+            if !cfg.allowed_databases.is_empty()
+                && !cfg
+                    .allowed_databases
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&target_db))
+            {
+                let err = build_err_packet(
+                    1044,
+                    "42000",
+                    &format!("数据库 {target_db} 不在允许访问的列表中"),
+                );
+                let _ = write_mysql_packet(&mut client, cseq.wrapping_add(1), &err).await;
+                continue;
+            }
+            current_db = Some(target_db);
+        }
+
+        let mut guard = match pinned.take() {
+            Some(g) => g,
+            None => match pool.acquire(cfg.wait_timeout).await {
+                Ok(g) => g,
+                Err(e) => {
+                    let err = build_err_packet(2013, "HY000", &e);
+                    if write_mysql_packet(&mut client, cseq.wrapping_add(1), &err)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
+
+        let res = async {
+            let WireSession::MySql(ms) = guard.as_mut() else {
+                return Err("内部错误：连接类型不匹配".to_string());
+            };
+            ms.set_session_read_only(cfg.lan_read_only).await?;
+            // Sync selected database if client requested one and not pinned mid-tx.
+            if !in_trans {
+                if let Some(db) = current_db.as_deref().filter(|s| !s.is_empty()) {
+                    if ms.database() != Some(db) && cmd != 0x02 {
+                        let mut init_cmd = Vec::with_capacity(1 + db.len());
+                        init_cmd.push(0x02);
+                        init_cmd.extend_from_slice(db.as_bytes());
+                        write_mysql_packet(&mut ms.stream, 0, &init_cmd).await?;
+                        let (_s, p) = read_mysql_packet(&mut ms.stream).await?;
+                        if p.first() == Some(&0xff) {
+                            return Err(parse_err_packet(&p));
+                        }
+                        ms.database = Some(db.to_string());
+                    }
+                }
+            }
+            let now_in_trans = ms.forward_command(&cmd_pkt, &mut client).await?;
+            if cmd == 0x02 {
+                ms.database = current_db.clone();
+            }
+            Ok::<bool, String>(now_in_trans)
+        }
+        .await;
+
+        match res {
+            Ok(now_in_trans) => {
+                in_trans = now_in_trans;
+                if in_trans {
+                    pinned = Some(guard);
+                } else {
+                    guard.return_clean().await;
+                }
+            }
+            Err(e) => {
+                let broken = matches!(guard.as_ref(), WireSession::MySql(ms) if ms.is_broken());
+                if broken {
+                    guard.discard();
+                } else {
+                    guard.return_clean().await;
+                }
+                let _ = write_mysql_packet(
+                    &mut client,
+                    cseq.wrapping_add(1),
+                    &build_err_packet(2013, "HY000", &e),
+                )
+                .await;
+                break;
+            }
+        }
+    }
+
+    if let Some(mut guard) = pinned.take() {
+        let ok = match guard.as_mut() {
+            WireSession::MySql(ms) => {
+                if in_trans {
+                    ms.execute_simple("ROLLBACK").await.is_ok()
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if ok {
+            guard.return_clean().await;
+        } else {
+            guard.discard();
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// MySQL Packet & Auth Helpers
+// ---------------------------------------------------------------------------
+
+struct ServerHandshake {
+    server_version: String,
+    server_caps: u32,
+    scramble: Vec<u8>,
+    auth_plugin: String,
+}
+
+fn parse_handshake_v10(pkt: &[u8]) -> Result<ServerHandshake, String> {
+    if pkt.is_empty() {
+        return Err("MySQL 握手报文为空".into());
+    }
+    if pkt[0] == 0xff {
+        return Err(parse_err_packet(pkt));
+    }
+    if pkt[0] != 0x0a {
+        return Err(format!("不支持的 MySQL 握手协议版本：{}", pkt[0]));
+    }
+    let rest = &pkt[1..];
+    let z = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| "MySQL 握手报文缺少版本号".to_string())?;
+    let server_version = String::from_utf8_lossy(&rest[..z]).into_owned();
+    let mut pos = 1 + z + 1 + 4; // skip version + NUL + connection_id
+    if pos + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10 > pkt.len() {
+        return Err("MySQL 握手报文过短".into());
+    }
+    let mut scramble = pkt[pos..pos + 8].to_vec();
+    pos += 8 + 1; // + filler
+    let caps_low = u16::from_le_bytes([pkt[pos], pkt[pos + 1]]) as u32;
+    pos += 2 + 1 + 2; // + charset + status
+    let caps_high = u16::from_le_bytes([pkt[pos], pkt[pos + 1]]) as u32;
+    pos += 2;
+    let server_caps = caps_low | (caps_high << 16);
+    let auth_len = pkt[pos] as usize;
+    pos += 1 + 10; // reserved
+
+    let part2_len = auth_len.saturating_sub(8).max(13);
+    if pos < pkt.len() {
+        let avail = (pkt.len() - pos).min(part2_len);
+        let slice = &pkt[pos..pos + avail];
+        let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
+        scramble.extend_from_slice(trimmed);
+        pos += avail;
+    }
+    let auth_plugin = if (server_caps & CLIENT_PLUGIN_AUTH) != 0 && pos < pkt.len() {
+        let rest = &pkt[pos..];
+        let pz = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        String::from_utf8_lossy(&rest[..pz]).into_owned()
+    } else {
+        "mysql_native_password".to_string()
+    };
+
+    Ok(ServerHandshake {
+        server_version,
+        server_caps,
+        scramble,
+        auth_plugin,
+    })
+}
+
+fn build_handshake_v10(version: &str, conn_id: u32, caps: u32, scramble: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x0a);
+    out.extend_from_slice(version.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&conn_id.to_le_bytes());
+    out.extend_from_slice(&scramble[..8]);
+    out.push(0);
+    out.extend_from_slice(&(caps as u16).to_le_bytes());
+    out.push(45); // utf8mb4
+    out.extend_from_slice(&2u16.to_le_bytes()); // SERVER_STATUS_AUTOCOMMIT
+    out.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+    out.push(21); // auth_plugin_data_len
+    out.extend_from_slice(&[0u8; 10]);
+    out.extend_from_slice(&scramble[8..20]);
+    out.push(0);
+    out.extend_from_slice(b"mysql_native_password\0");
+    out
+}
+
+struct ClientHandshake {
+    username: String,
+    auth_response: Vec<u8>,
+    database: Option<String>,
+    plugin: String,
+}
+
+fn parse_handshake_response41(pkt: &[u8]) -> Result<ClientHandshake, String> {
+    if pkt.len() < 32 {
+        return Err("MySQL 客户端握手报文过短".into());
+    }
+    let caps = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+    let mut pos = 32;
+    let z = pkt[pos..]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| "MySQL 握手缺少用户名".to_string())?;
+    let username = String::from_utf8_lossy(&pkt[pos..pos + z]).into_owned();
+    pos += z + 1;
+
+    let auth_response = if (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
+        let (len, used) = read_lenenc_int(&pkt[pos..]);
+        pos += used;
+        let len = (len as usize).min(pkt.len().saturating_sub(pos));
+        let slice = pkt[pos..pos + len].to_vec();
+        pos += len;
+        slice
+    } else if (caps & CLIENT_SECURE_CONNECTION) != 0 {
+        let len = pkt.get(pos).copied().unwrap_or(0) as usize;
+        pos += 1;
+        let len = len.min(pkt.len().saturating_sub(pos));
+        let slice = pkt[pos..pos + len].to_vec();
+        pos += len;
+        slice
+    } else {
+        let z = pkt[pos..].iter().position(|&b| b == 0).unwrap_or(0);
+        let slice = pkt[pos..pos + z].to_vec();
+        pos += z + 1;
+        slice
+    };
+
+    let database = if (caps & CLIENT_CONNECT_WITH_DB) != 0 && pos < pkt.len() {
+        let z = pkt[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(pkt.len() - pos);
+        let db = String::from_utf8_lossy(&pkt[pos..pos + z]).into_owned();
+        pos += (z + 1).min(pkt.len() - pos);
+        if db.is_empty() {
+            None
+        } else {
+            Some(db)
+        }
+    } else {
+        None
+    };
+
+    let plugin = if (caps & CLIENT_PLUGIN_AUTH) != 0 && pos < pkt.len() {
+        let z = pkt[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(pkt.len() - pos);
+        String::from_utf8_lossy(&pkt[pos..pos + z]).into_owned()
+    } else {
+        "mysql_native_password".to_string()
+    };
+
+    Ok(ClientHandshake {
+        username,
+        auth_response,
+        database,
+        plugin,
+    })
+}
+
+fn mysql_native_scramble(password: &str, seed: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = Sha1::digest(password.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut hasher = Sha1::new();
+    hasher.update(seed);
+    hasher.update(stage2);
+    let mask = hasher.finalize();
+    stage1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+fn caching_sha2_scramble(password: &str, seed: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = Sha256::digest(password.as_bytes());
+    let stage2 = Sha256::digest(stage1);
+    let mut hasher = Sha256::new();
+    hasher.update(stage2);
+    hasher.update(seed);
+    let mask = hasher.finalize();
+    stage1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+fn compute_mysql_auth(plugin: &str, password: &str, seed: &[u8]) -> Vec<u8> {
+    match plugin {
+        "caching_sha2_password" => caching_sha2_scramble(password, seed),
+        "mysql_clear_password" => {
+            let mut v = password.as_bytes().to_vec();
+            v.push(0);
+            v
+        }
+        _ => mysql_native_scramble(password, seed),
+    }
+}
+
+fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let a_hex = hex::encode(a);
+    let b_hex = hex::encode(b);
+    constant_time_eq(&a_hex, &b_hex)
+}
+
+async fn read_mysql_packet<S: AsyncReadExt + Unpin>(stream: &mut S) -> Result<(u8, Vec<u8>), String> {
+    let mut full = Vec::new();
+    let mut last_seq;
+    loop {
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("读取 MySQL 报文头失败：{e}"))?;
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        last_seq = hdr[3];
+        if len > 0 {
+            let start = full.len();
+            full.resize(start + len, 0);
+            stream
+                .read_exact(&mut full[start..start + len])
+                .await
+                .map_err(|e| format!("读取 MySQL 报文体失败：{e}"))?;
+        }
+        if len < 0x00ff_ffff {
+            break;
+        }
+    }
+    Ok((last_seq, full))
+}
+
+async fn write_mysql_packet<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    mut seq: u8,
+    payload: &[u8],
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    loop {
+        let chunk_len = (payload.len() - offset).min(0x00ff_ffff);
+        let hdr = [
+            (chunk_len & 0xff) as u8,
+            ((chunk_len >> 8) & 0xff) as u8,
+            ((chunk_len >> 16) & 0xff) as u8,
+            seq,
+        ];
+        stream
+            .write_all(&hdr)
+            .await
+            .map_err(|e| format!("写入 MySQL 报文头失败：{e}"))?;
+        if chunk_len > 0 {
+            stream
+                .write_all(&payload[offset..offset + chunk_len])
+                .await
+                .map_err(|e| format!("写入 MySQL 报文体失败：{e}"))?;
+        }
+        offset += chunk_len;
+        seq = seq.wrapping_add(1);
+        if chunk_len < 0x00ff_ffff {
+            break;
+        }
+    }
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("刷新 MySQL 报文失败：{e}"))
+}
+
+fn build_ok_packet(affected: u64, last_insert_id: u64, status: u16) -> Vec<u8> {
+    let mut out = vec![0x00];
+    write_lenenc_int(&mut out, affected);
+    write_lenenc_int(&mut out, last_insert_id);
+    out.extend_from_slice(&status.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn build_err_packet(code: u16, sql_state: &str, message: &str) -> Vec<u8> {
+    let mut out = vec![0xff];
+    out.extend_from_slice(&code.to_le_bytes());
+    out.push(b'#');
+    let mut state = sql_state.as_bytes().to_vec();
+    state.resize(5, b'0');
+    out.extend_from_slice(&state[..5]);
+    out.extend_from_slice(message.as_bytes());
+    out
+}
+
+fn parse_err_packet(pkt: &[u8]) -> String {
+    if pkt.len() < 3 {
+        return "MySQL 返回错误".into();
+    }
+    let code = u16::from_le_bytes([pkt[1], pkt[2]]);
+    let msg_start = if pkt.get(3) == Some(&b'#') && pkt.len() >= 9 {
+        9
+    } else {
+        3
+    };
+    let msg = String::from_utf8_lossy(&pkt[msg_start..]);
+    format!("ERROR {code}: {msg}")
+}
+
+fn ok_status_flags(pkt: &[u8]) -> u16 {
+    if pkt.is_empty() || pkt[0] != 0x00 {
+        return 0;
+    }
+    let (_, u1) = read_lenenc_int(&pkt[1..]);
+    let (_, u2) = read_lenenc_int(&pkt[1 + u1..]);
+    let pos = 1 + u1 + u2;
+    if pos + 2 <= pkt.len() {
+        u16::from_le_bytes([pkt[pos], pkt[pos + 1]])
+    } else {
+        0
+    }
+}
+
+fn eof_status_flags(pkt: &[u8]) -> u16 {
+    if pkt.len() >= 5 && pkt[0] == 0xfe {
+        u16::from_le_bytes([pkt[3], pkt[4]])
+    } else {
+        0
+    }
+}
+
+fn write_lenenc_int(buf: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        buf.push(n as u8);
+    } else if n < 65536 {
+        buf.push(0xfc);
+        buf.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 16_777_216 {
+        buf.push(0xfd);
+        buf.push((n & 0xff) as u8);
+        buf.push(((n >> 8) & 0xff) as u8);
+        buf.push(((n >> 16) & 0xff) as u8);
+    } else {
+        buf.push(0xfe);
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn read_lenenc_int(data: &[u8]) -> (u64, usize) {
+    if data.is_empty() {
+        return (0, 0);
+    }
+    match data[0] {
+        v @ 0..=250 => (v as u64, 1),
+        0xfc if data.len() >= 3 => (u16::from_le_bytes([data[1], data[2]]) as u64, 3),
+        0xfd if data.len() >= 4 => (
+            (data[1] as u64) | ((data[2] as u64) << 8) | ((data[3] as u64) << 16),
+            4,
+        ),
+        0xfe if data.len() >= 9 => (u64::from_le_bytes(data[1..9].try_into().unwrap()), 9),
+        _ => (0, 1),
+    }
+}
+
+fn skip_lenenc_str(data: &[u8], pos: &mut usize) -> String {
+    if *pos >= data.len() {
+        return String::new();
+    }
+    if data[*pos] == 0xfb {
+        *pos += 1;
+        return String::new();
+    }
+    let (len, used) = read_lenenc_int(&data[*pos..]);
+    *pos += used;
+    let end = (*pos + len as usize).min(data.len());
+    let s = String::from_utf8_lossy(&data[*pos..end]).into_owned();
+    *pos = end;
+    s
+}
+
+fn parse_column_def(pkt: &[u8]) -> (String, u8) {
+    let mut pos = 0;
+    let _catalog = skip_lenenc_str(pkt, &mut pos);
+    let _schema = skip_lenenc_str(pkt, &mut pos);
+    let _table = skip_lenenc_str(pkt, &mut pos);
+    let _org_table = skip_lenenc_str(pkt, &mut pos);
+    let name = skip_lenenc_str(pkt, &mut pos);
+    let _org_name = skip_lenenc_str(pkt, &mut pos);
+    // fixed-length fields: 0x0c (1) + charset (2) + col_len (4) + col_type (1)
+    let col_type = pkt.get(pos + 7).copied().unwrap_or(0xfd);
+    (name, col_type)
+}
+
+fn parse_text_row(pkt: &[u8], col_types: &[u8]) -> Vec<Value> {
+    let mut pos = 0;
+    let mut out = Vec::with_capacity(col_types.len());
+    for &ctype in col_types {
+        if pos >= pkt.len() {
+            break;
+        }
+        if pkt[pos] == 0xfb {
+            pos += 1;
+            out.push(Value::Null);
+            continue;
+        }
+        let raw = skip_lenenc_str(pkt, &mut pos);
+        let val = match ctype {
+            0x01 | 0x02 | 0x03 | 0x08 | 0x09 => raw
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or_else(|_| Value::String(raw)),
+            0x04 | 0x05 => raw
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| json!(f))
+                .unwrap_or_else(|| Value::String(raw)),
+            0xf5 => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::String(raw)),
+            _ => Value::String(raw),
+        };
+        out.push(val);
+    }
+    out
+}

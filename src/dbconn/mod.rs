@@ -149,20 +149,11 @@ impl Probe {
                 if let Some(pw) = password {
                     opts = opts.password(pw);
                 }
-                // Probe with a single direct connection first so connection errors
-                // (refused, auth failed, TLS) surface verbatim instead of sqlx's
-                // generic "pool timed out while waiting for an open connection".
-                let single: sqlx::PgConnection = timeout(t, sqlx::Connection::connect_with(&opts))
-                    .await
-                    .map_err(|_| format!("连接 PostgreSQL 超时（{connect_secs} 秒）"))?
-                    .map_err(|e| {
-                        format!("连接 PostgreSQL 失败：{}", one_line(&e.to_string(), 300))
-                    })?;
-                let _ = sqlx::Connection::close(single).await;
                 let pool = timeout(
                     t,
                     sqlx::postgres::PgPoolOptions::new()
                         .max_connections(1)
+                        .min_connections(1)
                         .acquire_timeout(t)
                         .connect_with(opts),
                 )
@@ -194,18 +185,11 @@ impl Probe {
                 if let Some(pw) = password {
                     opts = opts.password(pw);
                 }
-                let single: sqlx::MySqlConnection =
-                    timeout(t, sqlx::Connection::connect_with(&opts))
-                        .await
-                        .map_err(|_| format!("连接 MySQL 超时（{connect_secs} 秒）"))?
-                        .map_err(|e| {
-                            format!("连接 MySQL 失败：{}", one_line(&e.to_string(), 300))
-                        })?;
-                let _ = sqlx::Connection::close(single).await;
                 let pool = timeout(
                     t,
                     sqlx::mysql::MySqlPoolOptions::new()
                         .max_connections(1)
+                        .min_connections(1)
                         .acquire_timeout(t)
                         .connect_with(opts),
                 )
@@ -466,6 +450,8 @@ struct SourceConn {
     notify: Notify,
     state_notify: Notify,
     supervisor: AsyncMutex<Option<JoinHandle<()>>>,
+    pub(super) wire_pool: Arc<wire::WirePool>,
+    pub(super) lan: lan_proxy::LanSlot,
 }
 
 impl SourceConn {
@@ -481,6 +467,8 @@ impl SourceConn {
             notify: Notify::new(),
             state_notify: Notify::new(),
             supervisor: AsyncMutex::new(None),
+            wire_pool: wire::WirePool::new(),
+            lan: lan_proxy::LanSlot::new(),
         }
     }
 
@@ -716,6 +704,8 @@ impl DbSourceManager {
             conn.desired.store(false, Ordering::SeqCst);
             conn.notify.notify_one();
             conn.state_notify.notify_waiters();
+            conn.lan.stop().await;
+            conn.wire_pool.clear().await;
             if let Some(task) = conn.supervisor.lock().await.take() {
                 task.abort();
             }
@@ -731,10 +721,44 @@ impl DbSourceManager {
             conn.notify.notify_one();
         }
         for conn in conns {
+            conn.lan.stop().await;
+            conn.wire_pool.clear().await;
             if let Some(task) = conn.supervisor.lock().await.take() {
                 task.abort();
             }
         }
+    }
+
+    /// Borrow a persistent wire session for MCP SQL tools when the datasource
+    /// already holds a live kept-alive wire connection for `target_db`.
+    pub(super) async fn try_acquire_wire_for_sql(
+        &self,
+        row: &DataSourceRow,
+        target_db: Option<&str>,
+    ) -> Option<Result<wire::PooledWire, DbError>> {
+        let conn = self.entries.read().get(&row.id).cloned()?;
+        if conn.wire_pool.live_count() == 0 {
+            return None;
+        }
+        if row.db_type() == DbType::Postgres {
+            let default_db = if row.database_name.is_empty() {
+                "postgres"
+            } else {
+                row.database_name.as_str()
+            };
+            if let Some(req) = target_db {
+                if req != default_db {
+                    return None;
+                }
+            }
+        }
+        let wait = Duration::from_secs(row.timeout_seconds.clamp(5, 60) as u64);
+        Some(
+            conn.wire_pool
+                .acquire(wait)
+                .await
+                .map_err(|e| DbError::new(DbErrorKind::Connection, e)),
+        )
     }
 
     // ------------------------------------------------------------------
@@ -912,6 +936,61 @@ impl DbSourceManager {
     ) -> Result<DbTestResult, DbError> {
         let started = Instant::now();
         let connect_secs = row.connect_timeout_secs.clamp(1, 60) as u64;
+        // When testing the already-saved configuration of an online datasource,
+        // probe the kept-alive session instead of spending another one-time
+        // upstream credential on a fresh login.
+        let saved_config_matches = self
+            .db
+            .get_datasource(&row.id)
+            .ok()
+            .flatten()
+            .map(|saved| !source_connection_changed(&saved, row))
+            .unwrap_or(false);
+        if saved_config_matches && row.db_type().supports_lan_gateway() {
+            if let Some(borrowed) = self.try_acquire_wire_for_sql(row, None).await {
+                let mut guard = borrowed?;
+                let res = timeout(
+                    Duration::from_secs(connect_secs + 5),
+                    guard.as_mut().ping(Duration::from_secs(connect_secs)),
+                )
+                .await;
+                let ok = matches!(res, Ok(Ok(_)));
+                if guard.as_ref().is_broken() {
+                    guard.discard();
+                } else {
+                    guard.return_clean().await;
+                }
+                let latency_ms = started.elapsed().as_millis() as u64;
+                if write_audit {
+                    self.audit(
+                        row,
+                        "test",
+                        if ok { "info" } else { "warn" },
+                        if ok { "success" } else { "error" },
+                        actor,
+                        source_ip,
+                        json!({
+                            "latency_ms": latency_ms,
+                            "endpoint": row.endpoint_label(),
+                            "db_type": row.db_type,
+                            "via": "keepalive_session",
+                        }),
+                    );
+                }
+                return if ok {
+                    Ok(DbTestResult {
+                        ok: true,
+                        latency_ms,
+                        message: "保活连接探测成功".into(),
+                    })
+                } else {
+                    Err(DbError::new(
+                        DbErrorKind::Connection,
+                        "保活连接探测失败，请检查上游数据库状态或重新连接",
+                    ))
+                };
+            }
+        }
         let password = self
             .decrypt_password(row)
             .map_err(|e| DbError::new(DbErrorKind::Config, e))?;
@@ -1028,6 +1107,8 @@ impl DbSourceManager {
                 }
             };
 
+            let uses_wire_pool = row.db_type().supports_lan_gateway();
+
             if conn.manual_disconnect.load(Ordering::SeqCst) {
                 conn.desired.store(false, Ordering::SeqCst);
             }
@@ -1037,7 +1118,9 @@ impl DbSourceManager {
                 } else {
                     "disabled"
                 };
-                if probe.take().is_some() {
+                let had_live = probe.take().is_some() || conn.wire_pool.live_count() > 0;
+                conn.wire_pool.clear().await;
+                if had_live {
                     conn.set_rt(|r| {
                         r.state = want;
                         r.connected_at = None;
@@ -1066,6 +1149,7 @@ impl DbSourceManager {
 
             if !row.enabled {
                 probe = None;
+                conn.wire_pool.clear().await;
                 conn.desired.store(false, Ordering::SeqCst);
                 conn.set_rt(|r| {
                     r.state = "disabled";
@@ -1080,9 +1164,18 @@ impl DbSourceManager {
             let manual = conn.manual_pending.swap(false, Ordering::SeqCst);
             if dirty {
                 probe = None;
+                conn.wire_pool.clear().await;
             }
 
-            if probe.is_none() {
+            let needs_connect = if uses_wire_pool {
+                conn.wire_pool.live_count() == 0
+            } else {
+                probe.is_none()
+            };
+
+            if needs_connect {
+                probe = None;
+                conn.wire_pool.clear().await;
                 {
                     let r = conn.runtime.read();
                     if r.state != "connecting" && r.state != "reconnecting" {
@@ -1094,131 +1187,293 @@ impl DbSourceManager {
                     r.reconnect_attempts = r.reconnect_attempts.saturating_add(1);
                 });
                 let started = Instant::now();
-                let attempt = match self.decrypt_password(&row) {
-                    Ok(password) => timeout(
-                        Duration::from_secs(row.connect_timeout_secs.clamp(1, 60) as u64 + 2),
-                        Probe::connect(&row, password.as_deref(), &self.data_dir),
-                    )
-                    .await
-                    .unwrap_or_else(|_| Err("连接数据库超时".to_string())),
-                    Err(e) => Err(e),
-                };
-                match attempt {
-                    Ok(p) => {
-                        if conn.manual_disconnect.load(Ordering::SeqCst) {
-                            drop(p);
-                            conn.desired.store(false, Ordering::SeqCst);
-                            let want = if row.enabled {
-                                "disconnected"
-                            } else {
-                                "disabled"
-                            };
-                            conn.set_rt(|r| {
-                                r.state = want;
-                                r.connected_at = None;
-                                r.last_keepalive_at = None;
-                                r.last_latency_ms = None;
-                                r.last_error = None;
-                                r.keepalive_failures = 0;
-                                r.reconnect_attempts = 0;
-                            });
-                            continue;
+                if uses_wire_pool {
+                    let password_res = self.decrypt_password(&row);
+                    let attempt = match password_res {
+                        Ok(password) => {
+                            let res = timeout(
+                                Duration::from_secs(
+                                    row.connect_timeout_secs.clamp(1, 60) as u64 + 2,
+                                ),
+                                wire::WireSession::connect(&row, password.as_deref()),
+                            )
+                            .await
+                            .unwrap_or_else(|_| Err("连接数据库超时".to_string()));
+                            match res {
+                                Ok(first_sess) => Ok((first_sess, password)),
+                                Err(e) => Err(e),
+                            }
                         }
-                        let latency = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                        let trigger = if ever_connected { "reconnect" } else { "auto" };
-                        probe = Some(p);
-                        backoff = Duration::from_secs(1);
-                        ever_connected = true;
-                        conn.set_rt(|r| {
-                            r.state = "online";
-                            r.connected_at = Some(Utc::now());
-                            r.last_keepalive_at = Some(Utc::now());
-                            r.last_latency_ms = Some(latency);
-                            r.last_error = None;
-                            r.keepalive_failures = 0;
-                            r.reconnect_attempts = 0;
-                        });
-                        if !manual {
-                            self.audit(
-                                &row,
-                                "connect",
-                                "info",
-                                "success",
-                                "system",
-                                None,
-                                json!({
-                                    "trigger": trigger,
-                                    "latency_ms": latency,
-                                    "endpoint": row.endpoint_label(),
-                                    "db_type": row.db_type,
-                                }),
-                            );
-                        }
-                    }
-                    Err(message) => {
-                        probe = None;
-                        if conn.manual_disconnect.load(Ordering::SeqCst) {
-                            conn.desired.store(false, Ordering::SeqCst);
-                            let want = if row.enabled {
-                                "disconnected"
-                            } else {
-                                "disabled"
-                            };
-                            conn.set_rt(|r| {
-                                r.state = want;
-                                r.connected_at = None;
-                                r.last_keepalive_at = None;
-                                r.last_latency_ms = None;
-                                r.last_error = None;
-                                r.keepalive_failures = 0;
-                                r.reconnect_attempts = 0;
-                            });
-                            continue;
-                        }
-                        let next_state = if row.keepalive_enabled {
-                            "reconnecting"
-                        } else {
-                            "offline"
-                        };
-                        conn.set_rt(|r| {
-                            r.state = next_state;
-                            r.connected_at = None;
-                            r.last_error = Some(message.clone());
-                        });
-                        if !manual {
-                            let attempts = conn.runtime.read().reconnect_attempts;
-                            self.audit(
-                                &row,
-                                "reconnect",
-                                "warn",
-                                "error",
-                                "system",
-                                None,
-                                json!({
-                                    "error": message,
-                                    "attempt": attempts,
-                                    "endpoint": row.endpoint_label(),
-                                    "db_type": row.db_type,
-                                }),
-                            );
-                        }
-                        if !row.keepalive_enabled {
-                            conn.desired.store(false, Ordering::SeqCst);
-                        }
-                        tokio::select! {
-                            _ = sleep(backoff) => {}
-                            _ = conn.notify.notified() => {
-                                backoff = Duration::from_secs(1);
+                        Err(e) => Err(e),
+                    };
+                    match attempt {
+                        Ok((first_sess, password)) => {
+                            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                                drop(first_sess);
+                                conn.desired.store(false, Ordering::SeqCst);
+                                let want = if row.enabled {
+                                    "disconnected"
+                                } else {
+                                    "disabled"
+                                };
+                                conn.set_rt(|r| {
+                                    r.state = want;
+                                    r.connected_at = None;
+                                    r.last_keepalive_at = None;
+                                    r.last_latency_ms = None;
+                                    r.last_error = None;
+                                    r.keepalive_failures = 0;
+                                    r.reconnect_attempts = 0;
+                                });
                                 continue;
                             }
-                            _ = self.shutdown_notify.notified() => {
-                                if self.shutdown.load(Ordering::SeqCst) {
+                            conn.wire_pool.push_fresh(first_sess).await;
+                            // Best-effort pre-warm extra slots when pool_size > 1;
+                            // if upstream uses a strict 1-login credential, keep slot #1 alive.
+                            let target_pool = row.lan_pool_size.clamp(1, 16) as usize;
+                            for _ in 1..target_pool {
+                                if conn.manual_disconnect.load(Ordering::SeqCst)
+                                    || self.shutdown.load(Ordering::SeqCst)
+                                {
                                     break;
                                 }
+                                let extra = timeout(
+                                    Duration::from_secs(
+                                        row.connect_timeout_secs.clamp(1, 60) as u64 + 2,
+                                    ),
+                                    wire::WireSession::connect(&row, password.as_deref()),
+                                )
+                                .await;
+                                match extra {
+                                    Ok(Ok(s)) => conn.wire_pool.push_fresh(s).await,
+                                    _ => break,
+                                }
+                            }
+                            let latency =
+                                started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            let trigger = if ever_connected { "reconnect" } else { "auto" };
+                            backoff = Duration::from_secs(1);
+                            ever_connected = true;
+                            conn.set_rt(|r| {
+                                r.state = "online";
+                                r.connected_at = Some(Utc::now());
+                                r.last_keepalive_at = Some(Utc::now());
+                                r.last_latency_ms = Some(latency);
+                                r.last_error = None;
+                                r.keepalive_failures = 0;
+                                r.reconnect_attempts = 0;
+                            });
+                            if !manual {
+                                self.audit(
+                                    &row,
+                                    "connect",
+                                    "info",
+                                    "success",
+                                    "system",
+                                    None,
+                                    json!({
+                                        "trigger": trigger,
+                                        "latency_ms": latency,
+                                        "endpoint": row.endpoint_label(),
+                                        "db_type": row.db_type,
+                                        "pool_live": conn.wire_pool.live_count(),
+                                    }),
+                                );
                             }
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
-                        continue;
+                        Err(message) => {
+                            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                                conn.desired.store(false, Ordering::SeqCst);
+                                let want = if row.enabled {
+                                    "disconnected"
+                                } else {
+                                    "disabled"
+                                };
+                                conn.set_rt(|r| {
+                                    r.state = want;
+                                    r.connected_at = None;
+                                    r.last_keepalive_at = None;
+                                    r.last_latency_ms = None;
+                                    r.last_error = None;
+                                    r.keepalive_failures = 0;
+                                    r.reconnect_attempts = 0;
+                                });
+                                continue;
+                            }
+                            let next_state = if row.keepalive_enabled {
+                                "reconnecting"
+                            } else {
+                                "offline"
+                            };
+                            conn.set_rt(|r| {
+                                r.state = next_state;
+                                r.connected_at = None;
+                                r.last_error = Some(message.clone());
+                            });
+                            if !manual {
+                                let attempts = conn.runtime.read().reconnect_attempts;
+                                self.audit(
+                                    &row,
+                                    "reconnect",
+                                    "warn",
+                                    "error",
+                                    "system",
+                                    None,
+                                    json!({
+                                        "error": message,
+                                        "attempt": attempts,
+                                        "endpoint": row.endpoint_label(),
+                                        "db_type": row.db_type,
+                                    }),
+                                );
+                            }
+                            if !row.keepalive_enabled {
+                                conn.desired.store(false, Ordering::SeqCst);
+                            }
+                            tokio::select! {
+                                _ = sleep(backoff) => {}
+                                _ = conn.notify.notified() => {
+                                    backoff = Duration::from_secs(1);
+                                    continue;
+                                }
+                                _ = self.shutdown_notify.notified() => {
+                                    if self.shutdown.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                }
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                            continue;
+                        }
+                    }
+                } else {
+                    let attempt = match self.decrypt_password(&row) {
+                        Ok(password) => timeout(
+                            Duration::from_secs(row.connect_timeout_secs.clamp(1, 60) as u64 + 2),
+                            Probe::connect(&row, password.as_deref(), &self.data_dir),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err("连接数据库超时".to_string())),
+                        Err(e) => Err(e),
+                    };
+                    match attempt {
+                        Ok(p) => {
+                            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                                drop(p);
+                                conn.desired.store(false, Ordering::SeqCst);
+                                let want = if row.enabled {
+                                    "disconnected"
+                                } else {
+                                    "disabled"
+                                };
+                                conn.set_rt(|r| {
+                                    r.state = want;
+                                    r.connected_at = None;
+                                    r.last_keepalive_at = None;
+                                    r.last_latency_ms = None;
+                                    r.last_error = None;
+                                    r.keepalive_failures = 0;
+                                    r.reconnect_attempts = 0;
+                                });
+                                continue;
+                            }
+                            let latency =
+                                started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            let trigger = if ever_connected { "reconnect" } else { "auto" };
+                            probe = Some(p);
+                            backoff = Duration::from_secs(1);
+                            ever_connected = true;
+                            conn.set_rt(|r| {
+                                r.state = "online";
+                                r.connected_at = Some(Utc::now());
+                                r.last_keepalive_at = Some(Utc::now());
+                                r.last_latency_ms = Some(latency);
+                                r.last_error = None;
+                                r.keepalive_failures = 0;
+                                r.reconnect_attempts = 0;
+                            });
+                            if !manual {
+                                self.audit(
+                                    &row,
+                                    "connect",
+                                    "info",
+                                    "success",
+                                    "system",
+                                    None,
+                                    json!({
+                                        "trigger": trigger,
+                                        "latency_ms": latency,
+                                        "endpoint": row.endpoint_label(),
+                                        "db_type": row.db_type,
+                                    }),
+                                );
+                            }
+                        }
+                        Err(message) => {
+                            probe = None;
+                            if conn.manual_disconnect.load(Ordering::SeqCst) {
+                                conn.desired.store(false, Ordering::SeqCst);
+                                let want = if row.enabled {
+                                    "disconnected"
+                                } else {
+                                    "disabled"
+                                };
+                                conn.set_rt(|r| {
+                                    r.state = want;
+                                    r.connected_at = None;
+                                    r.last_keepalive_at = None;
+                                    r.last_latency_ms = None;
+                                    r.last_error = None;
+                                    r.keepalive_failures = 0;
+                                    r.reconnect_attempts = 0;
+                                });
+                                continue;
+                            }
+                            let next_state = if row.keepalive_enabled {
+                                "reconnecting"
+                            } else {
+                                "offline"
+                            };
+                            conn.set_rt(|r| {
+                                r.state = next_state;
+                                r.connected_at = None;
+                                r.last_error = Some(message.clone());
+                            });
+                            if !manual {
+                                let attempts = conn.runtime.read().reconnect_attempts;
+                                self.audit(
+                                    &row,
+                                    "reconnect",
+                                    "warn",
+                                    "error",
+                                    "system",
+                                    None,
+                                    json!({
+                                        "error": message,
+                                        "attempt": attempts,
+                                        "endpoint": row.endpoint_label(),
+                                        "db_type": row.db_type,
+                                    }),
+                                );
+                            }
+                            if !row.keepalive_enabled {
+                                conn.desired.store(false, Ordering::SeqCst);
+                            }
+                            tokio::select! {
+                                _ = sleep(backoff) => {}
+                                _ = conn.notify.notified() => {
+                                    backoff = Duration::from_secs(1);
+                                    continue;
+                                }
+                                _ = self.shutdown_notify.notified() => {
+                                    if self.shutdown.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                }
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                            continue;
+                        }
                     }
                 }
             }
@@ -1254,10 +1509,46 @@ impl DbSourceManager {
             if !conn.desired.load(Ordering::SeqCst) {
                 continue;
             }
-            let Some(p) = probe.as_mut() else { continue };
+
             let ping_timeout =
                 Duration::from_secs((row.keepalive_interval_secs as u64).clamp(3, 15));
-            let res = timeout(ping_timeout, p.ping(Duration::from_secs(10))).await;
+            let res: Result<Result<u32, String>, ()> = if uses_wire_pool {
+                if conn.wire_pool.live_count() == 0 {
+                    Ok(Err("持久化连接已断开".to_string()))
+                } else if let Some(mut guard) = conn.wire_pool.try_acquire().await {
+                    let ping_res = timeout(ping_timeout, guard.as_mut().ping(Duration::from_secs(10))).await;
+                    match ping_res {
+                        Ok(Ok(lat)) => {
+                            guard.return_clean().await;
+                            Ok(Ok(lat))
+                        }
+                        Ok(Err(e)) => {
+                            guard.discard();
+                            Ok(Err(e))
+                        }
+                        Err(_) => {
+                            guard.discard();
+                            Err(())
+                        }
+                    }
+                } else {
+                    // All pooled sessions are currently busy serving LAN clients / MCP;
+                    // active traffic keeps the upstream socket alive, so skip this tick.
+                    conn.set_rt(|r| {
+                        r.state = "online";
+                        r.keepalive_failures = 0;
+                        r.last_keepalive_at = Some(Utc::now());
+                        r.last_error = None;
+                    });
+                    continue;
+                }
+            } else {
+                let Some(p) = probe.as_mut() else { continue };
+                timeout(ping_timeout, p.ping(Duration::from_secs(10)))
+                    .await
+                    .map_err(|_| ())
+            };
+
             let ok = match &res {
                 Ok(Ok(latency)) => Some(*latency),
                 _ => None,
@@ -1303,8 +1594,9 @@ impl DbSourceManager {
                         "endpoint": row.endpoint_label(),
                     }),
                 );
-                if failures >= row.keepalive_max_missed {
+                if failures >= row.keepalive_max_missed || (uses_wire_pool && conn.wire_pool.live_count() == 0) {
                     probe = None;
+                    conn.wire_pool.clear().await;
                     backoff = Duration::from_secs(1);
                     conn.set_rt(|r| {
                         r.state = "reconnecting";
@@ -1316,11 +1608,17 @@ impl DbSourceManager {
             }
         }
         drop(probe);
+        conn.wire_pool.clear().await;
         tracing::debug!("datasource supervisor stopped");
     }
 }
 
+mod lan_proxy;
+mod mysql_wire;
+mod pg_wire;
+mod redis_wire;
 mod sql;
+mod wire;
 
 #[cfg(test)]
 mod tests;

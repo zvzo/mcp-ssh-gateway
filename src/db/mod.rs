@@ -410,6 +410,50 @@ CREATE INDEX IF NOT EXISTS idx_datasources_env ON db_datasources(environment_id)
         Self::ensure_column(&conn, "approvals", "policy_fingerprint_at_request", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "target_fingerprint", "TEXT")?;
         Self::ensure_column(&conn, "approvals", "decided_session_id", "TEXT")?;
+        // Database LAN direct-connect gateway columns.
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_enabled",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_port",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_username",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(&conn, "db_datasources", "lan_password_enc", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_pool_size",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_access_mode",
+            "TEXT NOT NULL DEFAULT 'readwrite'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_ip_mode",
+            "TEXT NOT NULL DEFAULT 'inherit'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "db_datasources",
+            "lan_whitelist",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         // P1 object-level authorization: tokens start with no grants (fail-closed).
         conn.execute_batch(
             r#"

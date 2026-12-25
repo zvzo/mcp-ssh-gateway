@@ -1076,7 +1076,7 @@
 
   function revealAdvancedForError(form, message) {
     if (!form || !message) return;
-    if (/密钥|指纹|保活|并发|超时|返回行数|脱敏|允许访问|数据库名/.test(message)) {
+    if (/密钥|指纹|保活|并发|超时|返回行数|脱敏|允许访问|数据库名|局域网|监听端口|白名单|连接池/.test(message)) {
       form.querySelectorAll('details.form-advanced').forEach(function (d) { d.open = true; });
     }
   }
@@ -1408,6 +1408,9 @@
 
   const DB_TYPE_OPTIONS = { postgres: 'PostgreSQL', mysql: 'MySQL / MariaDB', sqlite: 'SQLite', mssql: 'SQL Server', mongodb: 'MongoDB', redis: 'Redis' };
   const DB_DEFAULT_PORTS = { postgres: 5432, mysql: 3306, mssql: 1433, mongodb: 27017, redis: 6379 };
+  const DB_LAN_DEFAULT_PORTS = { postgres: 15432, mysql: 13306, redis: 16379 };
+  const DB_LAN_IP_MODES = { inherit: '继承全局局域网设置', all: '允许所有来源 IP', whitelist: '仅允许自定义白名单', blacklist: '自定义黑名单（其余允许）' };
+  const DB_LAN_ACCESS_MODES = { readonly: '只读（会话级）', readwrite: '读写直通' };
   const DB_MODE_BADGES = { readonly: { label: '只读', cls: 'info', icon: 'lock' }, readwrite: { label: '读写', cls: 'purple', icon: 'edit' } };
   const DB_STATE_FILTERS = { all: '全部状态', online: '在线（含异常）', degraded: '保活异常', offline: '离线 / 重连中', connecting: '连接中', disconnected: '未连接', disabled: '已停用' };
 
@@ -1469,6 +1472,20 @@
     });
   }
 
+  function dsLanCell(d) {
+    if (!d.lan_supported) return '<span class="cell-sub">不支持</span>';
+    const lr = d.lan_runtime || {};
+    if (!d.lan_enabled) return '<span class="badge neutral">未开启</span>';
+    if (lr.active) {
+      const addrs = lr.addresses || [];
+      const first = addrs[0] || ('0.0.0.0:' + d.lan_port);
+      return '<div class="cell-main"><span class="badge success mono-sm">:' + esc(d.lan_port) + '</span>' + dbModeBadge(d.lan_access_mode) + '</div>' +
+        '<span class="cell-sub mono-sm" title="' + esc(addrs.join('\n')) + '">' + esc(shortText(first, 28)) + '</span>';
+    }
+    return '<div class="cell-main"><span class="badge danger">监听异常</span></div>' +
+      '<span class="cell-sub" title="' + esc(lr.error || '') + '">' + esc(shortText(lr.error || '等待监听就绪', 34)) + '</span>';
+  }
+
   function renderDatasourceRow(d) {
     const rt = d.runtime || {};
     const st = rt.state || 'disconnected';
@@ -1491,6 +1508,7 @@
       '<td><div class="ds-type-cell"><span class="db-type-tag">' + esc(dbTypeLabel(d.db_type)) + '</span>' + dbModeBadge(d.mode) + '</div></td>' +
       '<td><div class="cell-main"><span class="mono-sm ds-endpoint" title="' + esc(dsEndpoint(d)) + '">' + esc(shortText(dsEndpoint(d), 36)) + '</span><span class="cell-sub">' + (d.enabled ? (d.keepalive_enabled ? '自动保活' : '手动连接') : '已停用') + '</span></div></td>' +
       '<td><div class="status-cell">' + dbStateBadge(st) + dsStateInfo(d) + '</div></td>' +
+      '<td>' + dsLanCell(d) + '</td>' +
       '<td>' + keepalive + '</td>' +
       '<td><div class="row-actions">' + actions + '</div></td>' +
     '</tr>';
@@ -1510,7 +1528,7 @@
     const online = all.filter(function (d) { const st = (d.runtime || {}).state; return st === 'online' || st === 'degraded'; }).length;
     const bad = all.filter(function (d) { const st = (d.runtime || {}).state; return st === 'degraded' || st === 'offline' || st === 'reconnecting' || st === 'connecting'; }).length;
     return '<div class="audit-summary"><span class="count">共 ' + all.length + ' 个数据源' + (items.length !== all.length ? '，筛选出 ' + items.length + ' 个' : '') + '</span><span class="spacer"></span><span class="hint">在线 ' + online + ' · 异常 ' + bad + ' · 停用 ' + all.filter(function (d) { return !d.enabled; }).length + '</span></div>' +
-      '<div class="table-wrap"><table class="data ds-table"><thead><tr><th>数据源</th><th>类型 / 模式</th><th>连接地址</th><th>状态</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+      '<div class="table-wrap"><table class="data ds-table"><thead><tr><th>数据源</th><th>类型 / 模式</th><th>连接地址</th><th>状态</th><th>局域网网关</th><th>保活</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
       sl.items.map(renderDatasourceRow).join('') + '</tbody></table></div>' +
       pagerHtml({ action: 'ds-page', page: sl.page, pageCount: sl.pageCount, info: '共 ' + items.length + ' 个数据源 · 每页 10 个 · 第 ' + (sl.page + 1) + ' / ' + sl.pageCount + ' 页' });
   }
@@ -1523,7 +1541,7 @@
   function renderDataSources() {
     const envs = state.environments || [];
     const f = state.datasourceFilters || { q: '', env: '', type: '', state: 'all' };
-    const head = pageHead('数据库', '管理数据库数据源、连通性测试与保活；PostgreSQL / MySQL / SQL Server / SQLite 已接入 MCP 查询与受控写入，MongoDB / Redis 目前仅支持测试与保活。',
+    const head = pageHead('数据库', '管理数据源、保活与局域网直连网关；PostgreSQL / MySQL / SQL Server / SQLite 接入 MCP 查询与受控写入，PostgreSQL / MySQL / Redis 可开启独立凭据的局域网直连供开发调试。',
       refreshBtn('refresh-route') +
       '<button class="btn btn-primary" type="button" data-action="open-add-datasource">' + icon('plus', 15) + ' 新增数据源</button>');
     const envOptions = '<option value="">全部环境</option>' + envs.map(function (e) {
@@ -1669,6 +1687,35 @@
     if (input) input.value = '';
   }
 
+  function toggleDsLanFields(root) {
+    if (!root) return;
+    const enabled = !!(root.querySelector('#ds-lan-enabled') && root.querySelector('#ds-lan-enabled').checked);
+    const type = (root.querySelector('#ds-type') || {}).value || 'postgres';
+    const supported = !!DB_LAN_DEFAULT_PORTS[type];
+    const fields = root.querySelector('#ds-lan-fields');
+    if (fields) fields.classList.toggle('hidden', !(enabled && supported));
+    const details = root.querySelector('#ds-lan-details');
+    if (details) details.classList.toggle('hidden', !supported);
+    const lanPort = root.querySelector('#ds-lan-port');
+    if (lanPort && !lanPort.value && DB_LAN_DEFAULT_PORTS[type]) {
+      lanPort.value = String(DB_LAN_DEFAULT_PORTS[type]);
+    }
+    const modeSel = root.querySelector('#ds-lan-mode');
+    if (modeSel) {
+      const isRedis = type === 'redis';
+      const ro = modeSel.querySelector('option[value="readonly"]');
+      if (ro) ro.disabled = isRedis;
+      if (isRedis) modeSel.value = 'readwrite';
+    }
+    const ipMode = root.querySelector('#ds-lan-ip-mode');
+    const wl = root.querySelector('.ds-lan-whitelist-field');
+    if (wl && ipMode) {
+      wl.classList.toggle('hidden', ['whitelist', 'blacklist'].indexOf(ipMode.value) < 0);
+    }
+    const keepalive = root.querySelector('[name="keepalive_enabled"]');
+    if (enabled && keepalive && !keepalive.checked) keepalive.checked = true;
+  }
+
   function toggleDsTypeFields(root) {
     if (!root) return;
     const sel = root.querySelector('#ds-type');
@@ -1684,6 +1731,13 @@
       const isDefault = !port.value || Object.keys(DB_DEFAULT_PORTS).some(function (k) { return String(DB_DEFAULT_PORTS[k]) === String(port.value); });
       if (!isSqlite && def && isDefault) port.value = String(def);
     }
+    const lanPort = root.querySelector('#ds-lan-port');
+    if (lanPort) {
+      const lanDef = DB_LAN_DEFAULT_PORTS[type];
+      const isLanDefault = !lanPort.value || Object.keys(DB_LAN_DEFAULT_PORTS).some(function (k) { return String(DB_LAN_DEFAULT_PORTS[k]) === String(lanPort.value); });
+      if (lanDef && isLanDefault) lanPort.value = String(lanDef);
+    }
+    toggleDsLanFields(root);
   }
 
   function openDataSourceModal(ds, presetEnvId) {
@@ -1741,6 +1795,28 @@
             '<label><input type="radio" name="mode" value="readwrite"' + (d.mode === 'readwrite' ? ' checked' : '') + ' /><span>' + icon('edit', 14) + ' 读写（写操作默认审批）</span></label>' +
           '</div><div class="hint">只读模式拒绝写入；读写模式下危险 SQL 需人工审批。</div></div>' +
         '</div>' +
+        '<details class="form-advanced' + (DB_LAN_DEFAULT_PORTS[dbType] ? '' : ' hidden') + '" id="ds-lan-details"' + (d.lan_enabled ? ' open' : '') + '>' +
+          '<summary><span class="form-advanced-title">局域网直连网关（开发调试）</span><span class="form-advanced-sub">独立凭据 · 不经 SQL 过滤 · 供局域网设备直连数据库</span><span class="form-advanced-chev">' + icon('chevron', 16) + '</span></summary>' +
+          '<div class="form-advanced-body">' +
+            '<div class="check-grid">' +
+              '<label class="check-row"><input type="checkbox" name="lan_enabled" id="ds-lan-enabled"' + (d.lan_enabled ? ' checked' : '') + ' /><span><b>开启局域网直连网关</b><span>开启时自动启用保活，并复用上游持久化连接，避免一次性凭据重复登录</span></span></label>' +
+            '</div>' +
+            '<input type="hidden" name="lan_has_password" value="' + (editing && d.has_lan_password ? '1' : '0') + '" />' +
+            '<div class="ds-lan-fields' + (d.lan_enabled ? '' : ' hidden') + '" id="ds-lan-fields">' +
+              '<div class="form-section-title">独立连接凭据（与 MCP 令牌、上游数据库密码均不同）</div><div class="form-grid">' +
+                '<div class="field"><label>监听端口 <span class="req">*</span></label><input class="input" type="number" name="lan_port" id="ds-lan-port" min="1" max="65535" value="' + esc(editing ? (d.lan_port || '') : (DB_LAN_DEFAULT_PORTS[dbType] || '')) + '" placeholder="例如 15432" /><div class="hint">每个数据源必须使用不同端口。</div></div>' +
+                '<div class="field"><label>局域网用户名</label><input class="input mono" name="lan_username" value="' + esc(editing ? (d.lan_username || '') : '') + '" placeholder="留空则不校验用户名" /></div>' +
+                '<div class="field"><label>局域网连接密码 <span class="req">*</span></label><input class="input" type="password" name="lan_password" autocomplete="new-password" placeholder="' + esc(editing && d.has_lan_password ? '已保存密码，留空保持不变' : '请设置独立的局域网连接密码') + '" /></div>' +
+                '<div class="field"><label>上游连接池大小</label><input class="input" type="number" name="lan_pool_size" min="1" max="16" value="' + esc(editing ? (d.lan_pool_size || 1) : 1) + '" /><div class="hint">一次性凭据场景建议保持 1，避免重复登录上游。</div></div>' +
+              '</div>' +
+              '<div class="form-section-title">权限与来源控制</div><div class="form-grid">' +
+                '<div class="field"><label>直连访问模式</label><select class="input" name="lan_access_mode" id="ds-lan-mode">' + opts(DB_LAN_ACCESS_MODES, editing ? (d.lan_access_mode || 'readwrite') : 'readwrite') + '</select><div class="hint">直连不经 SQL 过滤，仅作会话级只读/读写限制；Redis 仅支持读写直通。</div></div>' +
+                '<div class="field"><label>来源 IP 控制</label><select class="input" name="lan_ip_mode" id="ds-lan-ip-mode">' + opts(DB_LAN_IP_MODES, editing ? (d.lan_ip_mode || 'inherit') : 'inherit') + '</select></div>' +
+                '<div class="field ds-lan-whitelist-field' + (['whitelist', 'blacklist'].indexOf(editing ? (d.lan_ip_mode || 'inherit') : 'inherit') >= 0 ? '' : ' hidden') + '"><label>自定义白名单 / 黑名单</label><textarea class="input mono" name="lan_whitelist" rows="2" spellcheck="false" placeholder="每行一个 IP、CIDR、通配符或范围；自定义白名单模式必填">' + esc((d.lan_whitelist || []).join('\n')) + '</textarea></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</details>' +
         '<details class="form-advanced">' +
           '<summary><span class="form-advanced-title">高级设置</span><span class="form-advanced-sub">查询限制 · 连接与保活 · 启用开关</span><span class="form-advanced-chev">' + icon('chevron', 16) + '</span></summary>' +
           '<div class="form-advanced-body">' +
@@ -1775,6 +1851,13 @@
         '<button class="btn btn-primary" type="submit" form="datasource-form">' + (editing ? '保存修改' : '创建数据源') + '</button>',
       onMount: function (root) {
         toggleDsTypeFields(root);
+        toggleDsLanFields(root);
+        const lanEnabled = root.querySelector('#ds-lan-enabled');
+        if (lanEnabled) lanEnabled.addEventListener('change', function () { toggleDsLanFields(root); });
+        const lanIpMode = root.querySelector('#ds-lan-ip-mode');
+        if (lanIpMode) lanIpMode.addEventListener('change', function () { toggleDsLanFields(root); });
+        const dsType = root.querySelector('#ds-type');
+        if (dsType) dsType.addEventListener('change', function () { toggleDsTypeFields(root); });
         const connInput = root.querySelector('#ds-conn-string');
         if (connInput) {
           connInput.addEventListener('keydown', function (ev) {
@@ -1814,10 +1897,20 @@
       allowed_databases: splitList(fd.get('allowed_databases')),
       masked_columns: splitList(fd.get('masked_columns')),
       enabled: fd.get('enabled') === 'on',
-      description: trimText(fd.get('description'))
+      description: trimText(fd.get('description')),
+      lan_enabled: fd.get('lan_enabled') === 'on',
+      lan_has_password: fd.get('lan_has_password') === '1',
+      lan_port: Number(fd.get('lan_port') || 0),
+      lan_username: trimText(fd.get('lan_username')),
+      lan_pool_size: Number(fd.get('lan_pool_size') || 1),
+      lan_access_mode: trimText(fd.get('lan_access_mode')) || 'readwrite',
+      lan_ip_mode: trimText(fd.get('lan_ip_mode')) || 'inherit',
+      lan_whitelist: splitList(fd.get('lan_whitelist'))
     };
     const pw = trimText(fd.get('password'));
     if (pw) payload.password = pw;
+    const lanPw = trimText(fd.get('lan_password'));
+    if (lanPw) payload.lan_password = lanPw;
     return { id: trimText(fd.get('id')), payload: payload };
   }
 
@@ -1836,6 +1929,15 @@
     if (!(p.connect_timeout_secs >= 1 && p.connect_timeout_secs <= 60)) return '连接超时必须在 1–60 秒之间';
     if (!(p.keepalive_interval_secs >= 5 && p.keepalive_interval_secs <= 600)) return '保活间隔必须在 5–600 秒之间';
     if (!(p.keepalive_max_missed >= 1 && p.keepalive_max_missed <= 10)) return '保活最大连续失败次数必须在 1–10 之间';
+    if (p.lan_enabled) {
+      if (!DB_LAN_DEFAULT_PORTS[p.db_type]) return '当前数据库类型暂不支持局域网直连网关（仅 PostgreSQL / MySQL / Redis）';
+      if (!p.keepalive_enabled) return '开启局域网直连网关时必须同时启用保活与自动重连';
+      if (!(p.lan_port >= 1 && p.lan_port <= 65535)) return '局域网网关监听端口必须在 1–65535 之间';
+      if (!p.lan_password && !p.lan_has_password) return '开启局域网直连网关必须设置独立的局域网连接密码';
+      if (!(p.lan_pool_size >= 1 && p.lan_pool_size <= 16)) return '上游连接池大小必须在 1–16 之间';
+      if (p.db_type === 'redis' && p.lan_access_mode === 'readonly') return 'Redis 局域网直连仅支持读写直通模式';
+      if (p.lan_ip_mode === 'whitelist' && !(p.lan_whitelist || []).length) return '自定义白名单模式下至少需要填写一条允许的 IP、网段或范围';
+    }
     return '';
   }
 

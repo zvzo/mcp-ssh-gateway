@@ -5,6 +5,7 @@
 - **MCP 服务端**：Streamable HTTP（`POST /mcp`），并按能力拆分 `/mcp/ssh`（仅 SSH）与 `/mcp/db`（仅数据库）端点；另提供 `mcp` 子命令把 stdio 桥接到 HTTP，兼容只支持 stdio 的客户端。
 - **连接池与保活**：每台主机独立 supervisor 维护持久 SSH 连接，心跳保活，连续失败判定失效并指数退避自动重连。
 - **数据库数据源与 MCP 工具**：支持 PostgreSQL、MySQL、SQL Server、SQLite 的数据源配置、连接测试、保活，以及 `list_datasources / list_databases / list_tables / describe_table / query_readonly / execute_write` 六个 MCP 工具；MongoDB、Redis 当前支持接入配置、连接测试与保活（MCP 工具暂未开放）。
+- **数据库局域网直连网关**：为 PostgreSQL / MySQL / Redis 数据源按端口暴露原生协议代理，局域网开发机使用原生数据库客户端直连；复用上游持久化保活连接，避免反复消耗一次性上游凭据；使用独立局域网用户名/密码（与 MCP 令牌、上游数据库密码完全隔离），不经 MCP SQL 过滤与审批，仅受独立 LAN 认证、来源 IP 策略、会话读写模式与端口隔离约束。
 - **SQL 护栏与审批**：只读查询受限只读语句与数据源脱敏/行数/超时配置；危险写入（DDL、权限变更、无有效 WHERE 的 UPDATE/DELETE、WHERE 恒真、MERGE/CALL/COPY 等）默认不执行，生成审批单由管理员在审批中心批准后执行。13 条 SQL 审批规则可在「拦截规则 → SQL 规则」查看并单独启停，停用后对应语句不再审批而直接写入（只读/单语句等硬性护栏始终生效）。
 - **危险指令拦截**：14 条内置指令规则 + 13 条可启停 SQL 审批规则 + 自定义关键字 / 正则规则；可要求**人工审批**或直接**阻止**。
 - **审批工作流**：命中审批规则的 SSH 命令与危险 SQL 不执行，生成审批单；管理员在界面批准后由网关执行原命令 / SQL 并回填结果；超时无人处理自动拒绝（不执行）。
@@ -184,6 +185,37 @@
 - **启动行为**：网关启动时自动连接所有启用且开启保活的数据源；禁用（`enabled=false`）的数据源保持 `disabled` 且不参与保活。
 - **MCP 数据库工具**：已开放 `list_datasources / list_databases / list_tables / describe_table / query_readonly / execute_write`，支持 PostgreSQL、MySQL、SQL Server、SQLite；MongoDB、Redis 目前仅支持连接测试与保活，调用数据库工具会返回「暂不支持」类错误。只读查询拒绝写语句与多语句并受 `max_rows`、超时、`allowed_databases`、`masked_columns` 约束；`execute_write` 仅允许 `readwrite` 数据源，危险 SQL 默认生成审批单（`kind=db`）并在审批中心批准后执行；SQL 审批规则可在「拦截规则 → SQL 规则」逐条启停，停用后对应写入直接执行。数据源配置变更或删除会立即作用于 MCP 工具与连接池。
 
+### 8. 数据库局域网直连网关（开发调试）
+
+当上游数据库使用**一次性凭据**、且局域网其他开发/调试设备无法直连上游时，可为数据源开启局域网网关端口：客户端使用原生数据库驱动/CLI 直连网关，网关把协议流复用到已保活的持久化上游会话，避免反复登录消耗凭据。
+
+| 类型 | 默认 LAN 端口 | 监听地址 | 本地认证 |
+| --- | --- | --- | --- |
+| PostgreSQL | 15432 | `0.0.0.0:<lan_port>` | 明文密码认证（`28P01` 拒绝） |
+| MySQL / MariaDB | 13306 | `0.0.0.0:<lan_port>` | `mysql_native_password` scramble |
+| Redis | 16379 | `0.0.0.0:<lan_port>` | RESP `AUTH` / `HELLO AUTH` |
+
+SQL Server、SQLite、MongoDB 不支持 LAN 直连。在 **数据库** 页编辑数据源的「局域网网关」区域配置：
+
+- **启用开关与端口**：开启时必须同时启用数据源保活与自动重连；端口在全部数据源间唯一，冲突时保存失败；创建/编辑/禁用后监听立即热更新，重启网关自动恢复。列表「局域网网关」列展示监听状态、实际绑定地址、本机局域网可访问地址与失败原因。
+- **独立凭据**：`lan_username`（可留空，表示不校验用户名）与 `lan_password` 单独加密存储，与上游数据库密码、MCP 令牌完全隔离；开启时必须设置独立 LAN 密码，编辑时留空表示保留原密码。LAN 客户端只能使用这套凭据认证，MCP 令牌与上游密码均不能用于 LAN 端口。
+- **访问控制**：来源 IP 模式可选 `inherit`（继承全局局域网 IP 策略）、`all`（允许所有，全局黑名单仍生效）、`whitelist`（仅允许数据源自定义白名单，至少一条规则）、`blacklist`（自定义黑名单，其余允许）；全局黑名单优先，本机回环始终放行。会话访问模式 `readonly` / `readwrite`（Redis 仅支持 `readwrite`）；PostgreSQL 客户端数据库名须与上游会话一致，MySQL 受数据源 `allowed_databases` 限制；单数据源最多 64 个并发 LAN 客户端。
+- **直连语义**：LAN 代理**不经过** MCP SQL 过滤、`sqlguard` 审批与结果脱敏，适合应用开发调试；因此应把 LAN 端口视同直连数据库权限，仅对可信开发网段开放，并通过独立密码与 IP 策略收敛风险。
+- **保活复用**：MCP 数据库工具、连接测试与 LAN 直连共享同一上游持久化连接池；上游连接未就绪时代理返回明确协议错误（PG `08006` / MySQL `2013` / Redis `-ERR`），不会用一次性凭据发起新登录。所有 LAN 连接、认证失败与 IP 拒绝均记录审计（`db_gateway.*` / `security / db_gateway.*`）。
+
+客户端连接示例（密码为数据源中配置的独立 LAN 凭据）：
+
+```bash
+# PostgreSQL（端口与库名需与数据源上游绑定库一致）
+PGPASSWORD='<LAN_PASSWORD>' psql -h <GATEWAY_LAN_IP> -p 15432 -U dev -d orders
+
+# MySQL / MariaDB
+mysql -h <GATEWAY_LAN_IP> -P 13306 -u dev -p'<LAN_PASSWORD>' <ALLOWED_DB>
+
+# Redis
+redis-cli -h <GATEWAY_LAN_IP> -p 16379 -a '<LAN_PASSWORD>'
+```
+
 ---
 
 ## 安全要点
@@ -193,6 +225,7 @@
 - 主机密钥策略：`accept_new`（默认，首次信任并固定指纹）、`strict`（必须匹配配置指纹）、`insecure`（不校验，仅测试）。
 - 数据库密码与 SSH 凭据同样使用 XChaCha20-Poly1305 加密存储，任何接口与审计日志都不会回传明文；SQLite 数据源以只读方式打开探测。PostgreSQL / MySQL 优先协商 TLS（`prefer`）；SQLite 路径由管理员显式配置，可指向本机任意可读文件，请仅填写可信路径。SQL Server 当前连接握手会跳过服务器证书校验（`trust_cert`），仅建议在可信内网使用。
 - 数据库访问通过 MCP 工具与令牌 scope 控制：`readonly` 数据源拒绝一切写入，`execute_write` 仅对 `readwrite` 数据源且具备 `db:write` scope 的令牌开放；危险 SQL（DDL、权限变更、无有效 WHERE 的 UPDATE/DELETE 等）默认不执行，须管理员在审批中心批准后由网关执行。SQL 护栏采用保守词法分析（拒绝多语句、注释混淆等），但生产环境仍建议优先使用只读数据源，并将 `db:write` 令牌仅授予确需写入的客户端。
+- 局域网数据库直连端口与 MCP 端点完全分离，监听 `0.0.0.0:<lan_port>`，使用独立加密的 LAN 凭据，不走 SQL 护栏与审批；请仅为可信开发网段开启，`readonly` / `readwrite` 与来源 IP 白名单是主要收敛手段。不要复用 MCP 令牌或上游一次性凭据作为 LAN 密码，并定期轮换 LAN 密码（编辑数据源时填入新密码即生效，不会重置上游保活连接）。
 - 登录失败按来源 IP 限速（10 分钟内 8 次锁定）；数据目录 0700，数据库、主密钥与凭据文件 0600。
 
 ---

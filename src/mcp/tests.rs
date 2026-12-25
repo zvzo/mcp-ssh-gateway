@@ -340,6 +340,14 @@ fn sqlite_ds_row(id: &str, env_id: &str, path: &str, mode: DbAccessMode) -> Data
         description: None,
         created_at: crate::db::now_iso(),
         updated_at: crate::db::now_iso(),
+        lan_enabled: false,
+        lan_port: 0,
+        lan_username: String::new(),
+        lan_password_enc: None,
+        lan_pool_size: 1,
+        lan_access_mode: DbAccessMode::Readwrite.as_str().into(),
+        lan_ip_mode: "inherit".into(),
+        lan_whitelist: vec![],
     }
 }
 

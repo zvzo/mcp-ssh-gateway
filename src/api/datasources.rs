@@ -64,6 +64,7 @@ fn build_datasource_row(
     v: &ValidatedDataSourceInput,
     env: &Environment,
     password_enc: Option<String>,
+    lan_password_enc: Option<String>,
     existing: Option<&DataSourceRow>,
 ) -> DataSourceRow {
     DataSourceRow {
@@ -96,7 +97,91 @@ fn build_datasource_row(
             .map(|e| e.created_at.clone())
             .unwrap_or_else(now_iso),
         updated_at: now_iso(),
+        lan_enabled: v.lan_enabled,
+        lan_port: v.lan_port,
+        lan_username: v.lan_username.clone(),
+        lan_password_enc,
+        lan_pool_size: v.lan_pool_size,
+        lan_access_mode: v.lan_access_mode.as_str().to_string(),
+        lan_ip_mode: v.lan_ip_mode.as_str().to_string(),
+        lan_whitelist: v.lan_whitelist.clone(),
     }
+}
+
+/// LAN gateway password is stored separately from both the upstream database
+/// password and MCP tokens. Editing a datasource without re-entering the LAN
+/// password preserves the stored secret.
+fn encrypt_lan_password(
+    state: &AppState,
+    v: &ValidatedDataSourceInput,
+    existing: Option<&DataSourceRow>,
+    changed_secrets: &mut Vec<&'static str>,
+) -> Result<Option<String>, ApiError> {
+    match v.lan_password.as_deref() {
+        Some(pw) => {
+            let unchanged = existing
+                .and_then(|e| e.lan_password_enc.as_deref())
+                .and_then(|enc| state.crypto().decrypt(enc).ok())
+                .map(|old| old == pw)
+                .unwrap_or(false);
+            if unchanged {
+                Ok(existing.and_then(|e| e.lan_password_enc.clone()))
+            } else {
+                changed_secrets.push("lan_password");
+                state
+                    .crypto()
+                    .encrypt(pw)
+                    .map(Some)
+                    .map_err(|e| ApiError::internal(format!("加密局域网网关密码失败：{e}")))
+            }
+        }
+        None => Ok(existing.and_then(|e| e.lan_password_enc.clone())),
+    }
+}
+
+/// When editing a datasource whose LAN gateway is enabled, an empty LAN
+/// password field means "keep the stored one". Populate it from the existing
+/// secret before validation so the config remains valid on metadata edits.
+fn fill_existing_lan_password(
+    state: &AppState,
+    input: &mut DataSourceInput,
+    existing: Option<&DataSourceRow>,
+) {
+    let blank = input
+        .lan_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if !blank {
+        return;
+    }
+    if let Some(enc) = existing.and_then(|e| e.lan_password_enc.as_deref()) {
+        if let Ok(pw) = state.crypto().decrypt(enc) {
+            input.lan_password = Some(pw);
+        }
+    }
+}
+
+fn check_lan_port_conflict(
+    all: &[DataSourceRow],
+    exclude_id: Option<&str>,
+    candidate: &ValidatedDataSourceInput,
+) -> Result<(), ApiError> {
+    if !candidate.lan_enabled || candidate.lan_port == 0 {
+        return Ok(());
+    }
+    if let Some(dup) = all.iter().find(|d| {
+        exclude_id.map(|id| d.id != id).unwrap_or(true)
+            && d.lan_enabled
+            && d.lan_port == candidate.lan_port
+    }) {
+        return Err(ApiError::conflict(format!(
+            "局域网网关端口 {} 已被数据源「{}/{}」占用，请改用其他端口",
+            candidate.lan_port, dup.environment_name, dup.name
+        )));
+    }
+    Ok(())
 }
 
 pub(super) async fn list_datasources(
@@ -149,8 +234,9 @@ pub(super) async fn create_datasource(
             env.name, v.name
         )));
     }
+    check_lan_port_conflict(&existing, None, &v)?;
 
-    let mut changed_secrets: Vec<&str> = Vec::new();
+    let mut changed_secrets: Vec<&'static str> = Vec::new();
     let password_enc = match v.password.as_deref() {
         Some(pw) => {
             changed_secrets.push("password");
@@ -163,7 +249,9 @@ pub(super) async fn create_datasource(
         }
         None => None,
     };
-    let row = build_datasource_row(&v, &env, password_enc, None);
+    let lan_password_enc =
+        encrypt_lan_password(&state, &v, None, &mut changed_secrets)?;
+    let row = build_datasource_row(&v, &env, password_enc, lan_password_enc, None);
     state
         .db()
         .insert_datasource(&row)
@@ -174,6 +262,9 @@ pub(super) async fn create_datasource(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .unwrap_or(row);
     state.db_sources().on_source_created(&saved).await;
+    if let Err(e) = state.db_sources().reconcile_lan_listener(&saved).await {
+        tracing::warn!(datasource = %saved.name, "failed to start DB LAN listener: {e}");
+    }
     let view = datasource_view(&state, &saved);
     datasource_config_audit(
         &state,
@@ -191,6 +282,10 @@ pub(super) async fn create_datasource(
             "keepalive_enabled": saved.keepalive_enabled,
             "keepalive_interval_secs": saved.keepalive_interval_secs,
             "enabled": saved.enabled,
+            "lan_enabled": saved.lan_enabled,
+            "lan_port": saved.lan_port,
+            "lan_access_mode": saved.lan_access_mode,
+            "lan_ip_mode": saved.lan_ip_mode,
             "secrets_updated": changed_secrets,
             "message": "数据库数据源已创建",
         }),
@@ -209,6 +304,8 @@ pub(super) async fn update_datasource(
         .get_datasource(&id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("数据源不存在"))?;
+    let mut input = input;
+    fill_existing_lan_password(&state, &mut input, Some(&existing));
     let v = input.validate().map_err(ApiError::bad_request)?;
     let env = state
         .db()
@@ -228,8 +325,9 @@ pub(super) async fn update_datasource(
             env.name, v.name
         )));
     }
+    check_lan_port_conflict(&all, Some(&id), &v)?;
 
-    let mut changed_secrets: Vec<&str> = Vec::new();
+    let mut changed_secrets: Vec<&'static str> = Vec::new();
     let password_enc = match v.password.as_deref() {
         Some(pw) => {
             let unchanged = existing
@@ -252,7 +350,15 @@ pub(super) async fn update_datasource(
         }
         None => existing.password_enc.clone(),
     };
-    let row = build_datasource_row(&v, &env, password_enc, Some(&existing));
+    let lan_password_enc =
+        encrypt_lan_password(&state, &v, Some(&existing), &mut changed_secrets)?;
+    let row = build_datasource_row(
+        &v,
+        &env,
+        password_enc,
+        lan_password_enc,
+        Some(&existing),
+    );
     let updated = state
         .db()
         .update_datasource(&row)
@@ -269,6 +375,9 @@ pub(super) async fn update_datasource(
         .db_sources()
         .on_source_updated(&existing, &saved, "admin")
         .await;
+    if let Err(e) = state.db_sources().reconcile_lan_listener(&saved).await {
+        tracing::warn!(datasource = %saved.name, "failed to reconcile DB LAN listener: {e}");
+    }
     let view = datasource_view(&state, &saved);
     let message = if connection_pool_reset {
         "数据源配置已更新，连接已按新配置重置"
@@ -291,6 +400,10 @@ pub(super) async fn update_datasource(
             "keepalive_enabled": saved.keepalive_enabled,
             "keepalive_interval_secs": saved.keepalive_interval_secs,
             "enabled": saved.enabled,
+            "lan_enabled": saved.lan_enabled,
+            "lan_port": saved.lan_port,
+            "lan_access_mode": saved.lan_access_mode,
+            "lan_ip_mode": saved.lan_ip_mode,
             "secrets_updated": changed_secrets,
             "connection_pool_reset": connection_pool_reset,
             "message": message,
@@ -378,14 +491,8 @@ pub(super) async fn test_datasource_draft(
     if let Some(obj) = body.as_object_mut() {
         obj.remove("id");
     }
-    let input: DataSourceInput = serde_json::from_value(body)
+    let mut input: DataSourceInput = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("请求参数格式不正确：{e}")))?;
-    let v = input.validate().map_err(ApiError::bad_request)?;
-    let env = state
-        .db()
-        .get_environment(&v.environment_id)
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::bad_request("所属环境不存在"))?;
     let existing = match &existing_id {
         Some(id) => state
             .db()
@@ -393,6 +500,13 @@ pub(super) async fn test_datasource_draft(
             .map_err(|e| ApiError::internal(e.to_string()))?,
         None => None,
     };
+    fill_existing_lan_password(&state, &mut input, existing.as_ref());
+    let v = input.validate().map_err(ApiError::bad_request)?;
+    let env = state
+        .db()
+        .get_environment(&v.environment_id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::bad_request("所属环境不存在"))?;
     let password_enc = match v.password.as_deref() {
         Some(pw) => Some(
             state
@@ -402,7 +516,16 @@ pub(super) async fn test_datasource_draft(
         ),
         None => existing.as_ref().and_then(|e| e.password_enc.clone()),
     };
-    let row = build_datasource_row(&v, &env, password_enc, existing.as_ref());
+    let mut changed_secrets: Vec<&'static str> = Vec::new();
+    let lan_password_enc =
+        encrypt_lan_password(&state, &v, existing.as_ref(), &mut changed_secrets)?;
+    let row = build_datasource_row(
+        &v,
+        &env,
+        password_enc,
+        lan_password_enc,
+        existing.as_ref(),
+    );
     match state
         .db_sources()
         .test_source(&row, "admin", auth.source_ip.as_deref(), false)

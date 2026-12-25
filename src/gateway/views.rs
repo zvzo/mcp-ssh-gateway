@@ -18,7 +18,8 @@ pub fn host_view(state: &AppState, row: &HostRow) -> crate::models::HostView {
 
 pub fn datasource_view(state: &AppState, row: &DataSourceRow) -> crate::models::DataSourceView {
     let runtime = state.db_sources().runtime(row);
-    row.to_view(runtime)
+    let lan_runtime = state.db_sources().lan_runtime(row);
+    row.to_view(runtime, lan_runtime)
 }
 
 pub fn list_datasource_views(

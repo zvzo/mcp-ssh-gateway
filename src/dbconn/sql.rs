@@ -22,6 +22,7 @@ use tokio::time::timeout;
 use tokio::time::Instant;
 
 use super::{one_line, DbError, DbErrorKind, DbSourceManager, Probe};
+use super::wire::{WireExecData, WireQueryData};
 
 // ---------------------------------------------------------------------------
 // SQL execution layer for the MCP database tools
@@ -33,6 +34,26 @@ fn trim_sql(sql: &str) -> &str {
 
 fn quote_sqlite_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// SQL string literal for metadata queries (only validated identifiers /
+/// database names are passed in). MySQL additionally treats backslashes as
+/// escape characters unless NO_BACKSLASH_ESCAPES is enabled.
+fn sql_str_lit(raw: &str, mysql: bool) -> String {
+    let escaped = if mysql {
+        raw.replace('\\', "\\\\").replace('\'', "''")
+    } else {
+        raw.replace('\'', "''")
+    };
+    format!("'{escaped}'")
+}
+
+fn json_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn validate_table_ident(raw: &str) -> Result<String, DbError> {
@@ -339,6 +360,143 @@ impl DbSourceManager {
         (rows, Duration::from_secs(secs as u64))
     }
 
+    /// Run a query on the kept-alive upstream wire session when one exists.
+    /// Returns `None` when no persistent session is available, letting callers
+    /// fall back to an ephemeral probe; returns `Some(Err)` when a session is
+    /// live but busy so we never spend an extra one-time upstream credential.
+    async fn try_wire_query(
+        &self,
+        row: &DataSourceRow,
+        target_db: Option<&str>,
+        sql: &str,
+        max_rows: usize,
+        limit: Duration,
+    ) -> Option<Result<DbQueryResult, DbError>> {
+        let borrowed = self.try_acquire_wire_for_sql(row, target_db).await?;
+        let mut guard = match borrowed {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let started = Instant::now();
+        let res = match timeout(limit, guard.as_mut().query_simple(sql, max_rows)).await {
+            Ok(Ok(WireQueryData {
+                columns,
+                rows,
+                truncated,
+            })) => Ok(DbQueryResult {
+                row_count: rows.len(),
+                columns,
+                rows,
+                truncated,
+                duration_ms: started.elapsed().as_millis() as u64,
+                statement_kind: "SELECT".into(),
+                masked_columns: Vec::new(),
+            }),
+            Ok(Err(e)) => Err(DbError::new(DbErrorKind::Internal, e)),
+            Err(_) => Err(DbError::new(
+                DbErrorKind::Connection,
+                format!("查询超时（{} 秒）", limit.as_secs()),
+            )),
+        };
+        if guard.as_ref().is_broken() {
+            guard.discard();
+        } else {
+            guard.return_clean().await;
+        }
+        Some(res)
+    }
+
+    async fn try_wire_execute(
+        &self,
+        row: &DataSourceRow,
+        target_db: Option<&str>,
+        sql: &str,
+        limit: Duration,
+    ) -> Option<Result<u64, DbError>> {
+        let borrowed = self.try_acquire_wire_for_sql(row, target_db).await?;
+        let mut guard = match borrowed {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        let res = match timeout(limit, guard.as_mut().execute_simple(sql)).await {
+            Ok(Ok(WireExecData { affected_rows })) => Ok(affected_rows),
+            Ok(Err(e)) => Err(DbError::new(DbErrorKind::Internal, e)),
+            Err(_) => Err(DbError::new(
+                DbErrorKind::Connection,
+                format!("执行超时（{} 秒）", limit.as_secs()),
+            )),
+        };
+        if guard.as_ref().is_broken() {
+            guard.discard();
+        } else {
+            guard.return_clean().await;
+        }
+        Some(res)
+    }
+
+    /// Metadata helper: reuses the kept-alive wire session when possible,
+    /// otherwise runs the same SQL on a short-lived probe.
+    async fn run_sql_rows(
+        &self,
+        row: &DataSourceRow,
+        target_db: Option<&str>,
+        sql: &str,
+        max_rows: usize,
+        limit: Duration,
+    ) -> Result<Vec<Vec<Value>>, DbError> {
+        if let Some(res) = self
+            .try_wire_query(row, target_db, sql, max_rows, limit)
+            .await
+        {
+            return res.map(|r| r.rows);
+        }
+        let probe = self.open_probe(row, target_db).await?;
+        let fut = async {
+            match probe {
+                Probe::Postgres(pool) => {
+                    let mut stream = sqlx::query(sql).fetch(&pool);
+                    let mut rows = Vec::new();
+                    while let Some(r) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| format!("查询失败：{}", one_line(&e.to_string(), 300)))?
+                    {
+                        if rows.len() >= max_rows {
+                            break;
+                        }
+                        rows.push(pg_row_to_values(&r));
+                    }
+                    Ok::<_, String>(rows)
+                }
+                Probe::MySql(pool) => {
+                    let mut stream = sqlx::query(sql).fetch(&pool);
+                    let mut rows = Vec::new();
+                    while let Some(r) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| format!("查询失败：{}", one_line(&e.to_string(), 300)))?
+                    {
+                        if rows.len() >= max_rows {
+                            break;
+                        }
+                        rows.push(mysql_row_to_values(&r));
+                    }
+                    Ok::<_, String>(rows)
+                }
+                _ => Err("不支持的数据库类型".into()),
+            }
+        };
+        timeout(limit, fut)
+            .await
+            .map_err(|_| {
+                DbError::new(
+                    DbErrorKind::Connection,
+                    format!("查询超时（{} 秒）", limit.as_secs()),
+                )
+            })?
+            .map_err(|e| DbError::new(DbErrorKind::Internal, e))
+    }
+
     /// List databases visible to the datasource (filtered by `allowed_databases`).
     pub async fn list_databases(&self, row: &DataSourceRow) -> Result<Vec<String>, DbError> {
         Self::ensure_relational(row)?;
@@ -346,47 +504,27 @@ impl DbSourceManager {
         let mut names: Vec<String> = match row.db_type() {
             DbType::Sqlite => vec!["main".to_string()],
             DbType::Postgres => {
-                let probe = self.open_probe(row, None).await?;
-                let Probe::Postgres(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
-                let fut = sqlx::query_scalar::<_, String>(
-                    "SELECT datname FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname",
-                )
-                .fetch_all(&pool);
-                timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "列出数据库超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("列出数据库失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?
+                let rows = self
+                    .run_sql_rows(
+                        row,
+                        None,
+                        "SELECT datname FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname",
+                        10_000,
+                        limit,
+                    )
+                    .await?;
+                rows.iter()
+                    .filter_map(|r| r.first())
+                    .map(json_str)
+                    .collect()
             }
             DbType::MySql => {
-                let probe = self.open_probe(row, None).await?;
-                let Probe::MySql(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
-                let fut = sqlx::query("SHOW DATABASES").fetch_all(&pool);
-                let rows = timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "列出数据库超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("列出数据库失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?;
+                let rows = self
+                    .run_sql_rows(row, None, "SHOW DATABASES", 10_000, limit)
+                    .await?;
                 rows.iter()
-                    .filter_map(|r| r.try_get::<String, _>(0).ok())
+                    .filter_map(|r| r.first())
+                    .map(json_str)
                     .collect()
             }
             DbType::Mssql => {
@@ -505,45 +643,24 @@ impl DbSourceManager {
                 Ok(res)
             }
             DbType::Postgres => {
-                let probe = self.open_probe(row, effective.as_deref()).await?;
-                let Probe::Postgres(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
+                let sql = match &schema {
+                    Some(s) => format!(
+                        "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_schema = {} ORDER BY table_schema, table_name",
+                        sql_str_lit(s, false)
+                    ),
+                    None => "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name".to_string(),
                 };
-                let fut = async {
-                    match &schema {
-                        Some(s) => {
-                            sqlx::query("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_schema = $1 ORDER BY table_schema, table_name")
-                                .bind(s)
-                                .fetch_all(&pool)
-                                .await
-                        }
-                        None => {
-                            sqlx::query("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name")
-                                .fetch_all(&pool)
-                                .await
-                        }
-                    }
-                };
-                let rows = timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "列出表超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("列出表失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?;
+                let rows = self
+                    .run_sql_rows(row, effective.as_deref(), &sql, 10_000, limit)
+                    .await?;
                 Ok(rows
                     .iter()
                     .map(|r| {
-                        let ttype: String = r.try_get(2).unwrap_or_default();
+                        let ttype = r.get(2).map(json_str).unwrap_or_default();
                         DbTableInfo {
                             database: effective.clone(),
-                            schema: r.try_get::<String, _>(0).ok(),
-                            name: r.try_get::<String, _>(1).unwrap_or_default(),
+                            schema: r.get(0).map(json_str),
+                            name: r.get(1).map(json_str).unwrap_or_default(),
                             kind: if ttype.to_ascii_uppercase().contains("VIEW") {
                                 "view".into()
                             } else {
@@ -560,47 +677,28 @@ impl DbSourceManager {
                         "MySQL 请通过 database 参数指定数据库（或在数据源中设置默认数据库）",
                     ));
                 };
-                let probe = self.open_probe(row, None).await?;
-                let Probe::MySql(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
+                let sql = match &schema {
+                    Some(s) => format!(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} AND TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+                        sql_str_lit(&db, true),
+                        sql_str_lit(s, true)
+                    ),
+                    None => format!(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+                        sql_str_lit(&db, true)
+                    ),
                 };
-                let fut = async {
-                    match &schema {
-                        Some(s) => {
-                            sqlx::query("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_SCHEMA = ? ORDER BY TABLE_NAME")
-                                .bind(&db)
-                                .bind(s)
-                                .fetch_all(&pool)
-                                .await
-                        }
-                        None => {
-                            sqlx::query("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME")
-                                .bind(&db)
-                                .fetch_all(&pool)
-                                .await
-                        }
-                    }
-                };
-                let rows = timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "列出表超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("列出表失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?;
+                let rows = self
+                    .run_sql_rows(row, effective.as_deref(), &sql, 10_000, limit)
+                    .await?;
                 Ok(rows
                     .iter()
                     .map(|r| {
-                        let ttype: String = r.try_get(2).unwrap_or_default();
+                        let ttype = r.get(2).map(json_str).unwrap_or_default();
                         DbTableInfo {
                             database: Some(db.clone()),
                             schema: Some(db.clone()),
-                            name: r.try_get::<String, _>(1).unwrap_or_default(),
+                            name: r.get(1).map(json_str).unwrap_or_default(),
                             kind: if ttype.to_ascii_uppercase().contains("VIEW") {
                                 "view".into()
                             } else {
@@ -786,76 +884,73 @@ impl DbSourceManager {
                 Ok(res)
             }
             DbType::Postgres => {
-                let probe = self.open_probe(row, effective.as_deref()).await?;
-                let Probe::Postgres(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
+                let tbl = sql_str_lit(&table, false);
                 let schema_val = match &schema {
-                    Some(s) => Some(s.clone()),
+                    Some(s) => s.clone(),
                     None => {
-                        let fut = sqlx::query_scalar::<_, String>(
-                            "SELECT table_schema FROM information_schema.tables WHERE table_name = $1 AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY CASE WHEN table_schema = 'public' THEN 0 ELSE 1 END, table_schema LIMIT 1",
-                        )
-                        .bind(&table)
-                        .fetch_optional(&pool);
-                        timeout(limit, fut)
-                            .await
-                            .map_err(|_| DbError::new(DbErrorKind::Connection, "读取表结构超时"))?
-                            .map_err(|e| {
-                                DbError::new(
-                                    DbErrorKind::Internal,
-                                    format!("读取表结构失败：{}", one_line(&e.to_string(), 300)),
-                                )
-                            })?
+                        let rows = self
+                            .run_sql_rows(
+                                row,
+                                effective.as_deref(),
+                                &format!("SELECT table_schema FROM information_schema.tables WHERE table_name = {tbl} AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY CASE WHEN table_schema = 'public' THEN 0 ELSE 1 END, table_schema LIMIT 1"),
+                                1,
+                                limit,
+                            )
+                            .await?;
+                        let Some(found) = rows.first().and_then(|r| r.first()).map(json_str) else {
+                            return Err(DbError::new(
+                                DbErrorKind::NotFound,
+                                format!("表不存在：{table}"),
+                            ));
+                        };
+                        found
                     }
                 };
-                let Some(schema_val) = schema_val else {
-                    return Err(DbError::new(
-                        DbErrorKind::NotFound,
-                        format!("表不存在：{table}"),
-                    ));
-                };
-                let fut = async {
-                    let cols = sqlx::query("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position")
-                        .bind(&schema_val)
-                        .bind(&table)
-                        .fetch_all(&pool)
-                        .await?;
-                    let pks = sqlx::query_scalar::<_, String>(
-                        "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2",
+                let sch = sql_str_lit(&schema_val, false);
+                let col_rows = self
+                    .run_sql_rows(
+                        row,
+                        effective.as_deref(),
+                        &format!("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = {sch} AND table_name = {tbl} ORDER BY ordinal_position"),
+                        10_000,
+                        limit,
                     )
-                    .bind(&schema_val)
-                    .bind(&table)
-                    .fetch_all(&pool)
                     .await?;
-                    let idx = sqlx::query_scalar::<_, String>(
-                        "SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname",
+                let pk_rows = self
+                    .run_sql_rows(
+                        row,
+                        effective.as_deref(),
+                        &format!("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = {sch} AND tc.table_name = {tbl}"),
+                        10_000,
+                        limit,
                     )
-                    .bind(&schema_val)
-                    .bind(&table)
-                    .fetch_all(&pool)
                     .await?;
-                    Ok::<_, sqlx::Error>((cols, pks, idx))
-                };
-                let (col_rows, pks, idx) = timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "读取表结构超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("读取表结构失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?;
+                let idx_rows = self
+                    .run_sql_rows(
+                        row,
+                        effective.as_deref(),
+                        &format!("SELECT indexname FROM pg_indexes WHERE schemaname = {sch} AND tablename = {tbl} ORDER BY indexname"),
+                        10_000,
+                        limit,
+                    )
+                    .await?;
+                let pks: Vec<String> = pk_rows
+                    .iter()
+                    .filter_map(|r| r.first())
+                    .map(json_str)
+                    .collect();
+                let indexes: Vec<String> = idx_rows
+                    .iter()
+                    .filter_map(|r| r.first())
+                    .map(json_str)
+                    .collect();
                 let columns: Vec<DbColumnInfo> = col_rows
                     .iter()
                     .map(|r| {
-                        let name: String = r.try_get(0).unwrap_or_default();
-                        let data_type: String = r.try_get(1).unwrap_or_default();
-                        let is_nullable: String = r.try_get(2).unwrap_or_default();
-                        let default: Option<String> = r.try_get(3).ok().flatten();
+                        let name = r.get(0).map(json_str).unwrap_or_default();
+                        let data_type = r.get(1).map(json_str).unwrap_or_default();
+                        let is_nullable = r.get(2).map(json_str).unwrap_or_default();
+                        let default = r.get(3).filter(|v| !v.is_null()).map(json_str);
                         DbColumnInfo {
                             primary_key: pks.iter().any(|p| p.eq_ignore_ascii_case(&name)),
                             name,
@@ -876,7 +971,7 @@ impl DbSourceManager {
                     schema: Some(schema_val),
                     table,
                     columns,
-                    indexes: idx,
+                    indexes,
                 })
             }
             DbType::MySql => {
@@ -894,45 +989,39 @@ impl DbSourceManager {
                         ));
                     }
                 }
-                let probe = self.open_probe(row, None).await?;
-                let Probe::MySql(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
-                let fut = async {
-                    let cols = sqlx::query("SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")
-                        .bind(&db)
-                        .bind(&table)
-                        .fetch_all(&pool)
-                        .await?;
-                    let idx = sqlx::query_scalar::<_, String>(
-                        "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME",
+                let sch = sql_str_lit(&db, true);
+                let tbl = sql_str_lit(&table, true);
+                let col_rows = self
+                    .run_sql_rows(
+                        row,
+                        effective.as_deref(),
+                        &format!("SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {sch} AND TABLE_NAME = {tbl} ORDER BY ORDINAL_POSITION"),
+                        10_000,
+                        limit,
                     )
-                    .bind(&db)
-                    .bind(&table)
-                    .fetch_all(&pool)
                     .await?;
-                    Ok::<_, sqlx::Error>((cols, idx))
-                };
-                let (col_rows, idx) = timeout(limit, fut)
-                    .await
-                    .map_err(|_| DbError::new(DbErrorKind::Connection, "读取表结构超时"))?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("读取表结构失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?;
+                let idx_rows = self
+                    .run_sql_rows(
+                        row,
+                        effective.as_deref(),
+                        &format!("SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {sch} AND TABLE_NAME = {tbl} ORDER BY INDEX_NAME"),
+                        10_000,
+                        limit,
+                    )
+                    .await?;
+                let indexes: Vec<String> = idx_rows
+                    .iter()
+                    .filter_map(|r| r.first())
+                    .map(json_str)
+                    .collect();
                 let columns: Vec<DbColumnInfo> = col_rows
                     .iter()
                     .map(|r| {
-                        let name: String = r.try_get(0).unwrap_or_default();
-                        let data_type: String = r.try_get(1).unwrap_or_default();
-                        let is_nullable: String = r.try_get(2).unwrap_or_default();
-                        let default: Option<String> = r.try_get(3).ok().flatten();
-                        let key: String = r.try_get(4).unwrap_or_default();
+                        let name = r.get(0).map(json_str).unwrap_or_default();
+                        let data_type = r.get(1).map(json_str).unwrap_or_default();
+                        let is_nullable = r.get(2).map(json_str).unwrap_or_default();
+                        let default = r.get(3).filter(|v| !v.is_null()).map(json_str);
+                        let key = r.get(4).map(json_str).unwrap_or_default();
                         DbColumnInfo {
                             primary_key: key.eq_ignore_ascii_case("PRI"),
                             name,
@@ -953,7 +1042,7 @@ impl DbSourceManager {
                     schema: Some(db),
                     table,
                     columns,
-                    indexes: idx,
+                    indexes,
                 })
             }
             DbType::Mssql => {
@@ -1107,6 +1196,14 @@ impl DbSourceManager {
                 Ok(result)
             }
             DbType::Postgres => {
+                if let Some(res) = self
+                    .try_wire_query(row, effective_db, &trimmed, max_rows, limit)
+                    .await
+                {
+                    let mut result = res?;
+                    apply_masking(&mut result, &row.masked_columns);
+                    return Ok(result);
+                }
                 let probe = self.open_probe(row, effective_db).await?;
                 let Probe::Postgres(pool) = probe else {
                     return Err(DbError::new(
@@ -1172,6 +1269,14 @@ impl DbSourceManager {
                 Ok(result)
             }
             DbType::MySql => {
+                if let Some(res) = self
+                    .try_wire_query(row, effective_db, &trimmed, max_rows, limit)
+                    .await
+                {
+                    let mut result = res?;
+                    apply_masking(&mut result, &row.masked_columns);
+                    return Ok(result);
+                }
                 let probe = self.open_probe(row, effective_db).await?;
                 let Probe::MySql(pool) = probe else {
                     return Err(DbError::new(
@@ -1465,53 +1570,57 @@ impl DbSourceManager {
                 .map_err(|e| DbError::new(DbErrorKind::Internal, format!("执行任务失败：{e}")))?
                 .map_err(|e| DbError::new(DbErrorKind::Internal, e))?
             }
-            DbType::Postgres => {
-                let probe = self.open_probe(row, effective_db).await?;
-                let Probe::Postgres(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
-                timeout(limit, sqlx::query(&trimmed).execute(&pool))
+            DbType::Postgres | DbType::MySql => {
+                if let Some(res) = self
+                    .try_wire_execute(row, effective_db, &trimmed, limit)
                     .await
-                    .map_err(|_| {
-                        DbError::new(
-                            DbErrorKind::Connection,
-                            format!("执行超时（{} 秒）", limit.as_secs()),
-                        )
-                    })?
-                    .map_err(|e| {
-                        DbError::new(
-                            DbErrorKind::Internal,
-                            format!("执行失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?
-                    .rows_affected()
-            }
-            DbType::MySql => {
+                {
+                    return Ok(DbExecResult {
+                        statement_kind: kind_label.to_string(),
+                        affected_rows: res?,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        message: String::new(),
+                    });
+                }
                 let probe = self.open_probe(row, effective_db).await?;
-                let Probe::MySql(pool) = probe else {
-                    return Err(DbError::new(
-                        DbErrorKind::Internal,
-                        "内部错误：连接类型不匹配",
-                    ));
-                };
-                timeout(limit, sqlx::query(&trimmed).execute(&pool))
-                    .await
-                    .map_err(|_| {
-                        DbError::new(
-                            DbErrorKind::Connection,
-                            format!("执行超时（{} 秒）", limit.as_secs()),
-                        )
-                    })?
-                    .map_err(|e| {
-                        DbError::new(
+                match probe {
+                    Probe::Postgres(pool) => timeout(limit, sqlx::query(&trimmed).execute(&pool))
+                        .await
+                        .map_err(|_| {
+                            DbError::new(
+                                DbErrorKind::Connection,
+                                format!("执行超时（{} 秒）", limit.as_secs()),
+                            )
+                        })?
+                        .map_err(|e| {
+                            DbError::new(
+                                DbErrorKind::Internal,
+                                format!("执行失败：{}", one_line(&e.to_string(), 300)),
+                            )
+                        })?
+                        .rows_affected(),
+                    Probe::MySql(pool) => timeout(limit, sqlx::query(&trimmed).execute(&pool))
+                        .await
+                        .map_err(|_| {
+                            DbError::new(
+                                DbErrorKind::Connection,
+                                format!("执行超时（{} 秒）", limit.as_secs()),
+                            )
+                        })?
+                        .map_err(|e| {
+                            DbError::new(
+                                DbErrorKind::Internal,
+                                format!("执行失败：{}", one_line(&e.to_string(), 300)),
+                            )
+                        })?
+                        .rows_affected(),
+                    _ => {
+                        return Err(DbError::new(
                             DbErrorKind::Internal,
-                            format!("执行失败：{}", one_line(&e.to_string(), 300)),
-                        )
-                    })?
-                    .rows_affected()
+                            "内部错误：连接类型不匹配",
+                        ))
+                    }
+                }
             }
             DbType::Mssql => {
                 let mut probe = self.open_probe(row, effective_db).await?;

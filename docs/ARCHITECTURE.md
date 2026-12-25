@@ -25,7 +25,7 @@
 | `src/models/` | 领域模型：`host`、`execution`、`rules`、`approval`、`token`、`datasource`，由 `models/mod.rs` 统一导出 |
 | `src/db/` | SQLite 持久化：`settings`、`tokens`、`hosts`、`datasources`、`audit`、`rules`、`approvals` |
 | `src/gateway/` | 应用服务与共享状态：`mod.rs` 状态定义、`bootstrap`、`tokens`、`session`、`views`、`execution`、`approval`、`updater`（自更新适配层） |
-| `src/dbconn/` | 数据库数据源：`mod.rs` 连接探测与保活，`sql.rs` SQL 工具执行层 |
+| `src/dbconn/` | 数据库数据源：`mod.rs` 连接探测与保活，`sql.rs` MCP SQL 工具执行层，`wire.rs` 持久化线协议会话与 `WirePool`/`PooledWire`，`lan_proxy.rs` 每数据源 LAN 监听与 IP/审计分发，`pg_wire.rs` / `mysql_wire.rs` / `redis_wire.rs` 上游线协议客户端与 LAN 协议代理 |
 | `src/api/` | 管理端 REST 处理器，按资源拆分，`api/mod.rs` 提供 `router()` |
 | `src/mcp/` | MCP：`protocol`（与传输无关的 JSON-RPC 分发）、`tools/`（工具注册、schema、SSH/DB/共享工具处理器）、`audit`、`http`、`stdio` |
 | `src/http.rs` | 共享 HTTP 设施：`ClientIp` 提取器、`/healthz`、安全响应头 |
@@ -34,6 +34,28 @@
 | `src/cli.rs` | 命令行参数与 `serve` / `mcp` 子命令（仅二进制，不进入库） |
 | `crates/app-updater/` | 通用自更新 crate（GitHub Releases 查询、下载校验、替换与重启编排），可供其他 Rust 应用复用 |
 | 其余领域文件 | `src/audit.rs`（审计事件与查询）、`src/policy.rs`（危险命令规则）、`src/sqlguard.rs`（SQL 规则与分类）、`src/crypto.rs`（密钥与口令加密）、`src/netaccess.rs`（局域网来源判定）、`src/ssh.rs`（SSH 连接池）、`src/ui.rs`（内嵌静态资源） |
+
+## 数据库局域网直连网关
+
+```
+LAN 客户端 (psql / mysql / redis-cli / 应用驱动)
+    │ 原生数据库协议 + 独立 LAN 凭据 + 来源 IP 校验
+    ▼
+dbconn::lan_proxy (每数据源独立 TCP 端口, 0.0.0.0:<lan_port>)
+    │ 按 DbType 分发；单数据源最多 64 并发客户端
+    ▼
+pg_wire / mysql_wire / redis_wire 的 serve_*_client
+    │ 本地认证 → 借用上游 PooledWire → 转发协议帧
+    ▼
+wire::WirePool (持久化上游线协议会话, 保活/自动重连共享)
+    ▼
+上游数据库（一次性凭据仅在保活建连时使用）
+```
+
+- **生命周期**：`gateway::bootstrap` 启动时调用 `reconcile_all_lan_listeners()`；`/api/datasources` 的创建、编辑、删除调用 `reconcile_lan_listener()` 热更新；禁用或删除时先 `abort()` 并 `await` 监听任务，确保端口及时释放。
+- **凭据隔离**：`lan_username` / `lan_password_enc` 与上游 `username` / `password_enc` 和 MCP 令牌完全独立，分别加密；开启 LAN 必须同时开启 `keepalive_enabled` 并设置独立 LAN 密码；编辑时空白 LAN 密码保留旧凭据。
+- **绕过 MCP 护栏**：LAN 路径不进入 `sqlguard`、审批流与 `masked_columns` 脱敏，只保留 LAN 认证、`netaccess` IP 策略、会话读写模式、端口冲突检查与并发上限；连接与拒绝事件记入 `db_gateway.*` / `security / db_gateway.*` 审计。
+- **保活复用边界**：`PooledWire` 在协议回到 idle 边界时 `return_clean()`，损坏则 `discard()`；`WirePool::clear()` 提升 generation 并丢弃借出中的旧会话。上游未就绪时不发起新登录，直接向 LAN 客户端返回对应协议的 FATAL/ERR 响应。
 
 ## 扩展 MCP 能力
 

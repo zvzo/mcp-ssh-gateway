@@ -160,6 +160,7 @@ impl Gateway {
 
         manager.init().await;
         db_sources.init().await;
+        db_sources.reconcile_all_lan_listeners().await;
         spawn_background_workers(&state);
 
         let report = BootstrapReport {

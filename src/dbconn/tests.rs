@@ -5,7 +5,9 @@ use crate::models::DataSourceRuntime;
 use crate::models::DbAccessMode;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
 
 use super::{source_connection_changed, DbErrorKind, DbSourceManager};
 use tempfile::TempDir;
@@ -37,6 +39,14 @@ fn sqlite_row(id: &str, env_id: &str, path: &str) -> DataSourceRow {
         description: None,
         created_at: "2026-01-01T00:00:00.000Z".into(),
         updated_at: "2026-01-01T00:00:00.000Z".into(),
+        lan_enabled: false,
+        lan_port: 0,
+        lan_username: String::new(),
+        lan_password_enc: None,
+        lan_pool_size: 1,
+        lan_access_mode: DbAccessMode::Readwrite.as_str().into(),
+        lan_ip_mode: "inherit".into(),
+        lan_whitelist: vec![],
     }
 }
 
@@ -137,6 +147,15 @@ fn connection_fingerprint_ignores_metadata_fields() {
     new.masked_columns = vec!["users.phone".into()];
     new.description = Some("updated".into());
     new.updated_at = "2026-01-02T00:00:00.000Z".into();
+    // LAN gateway settings are independent of the upstream connection.
+    new.lan_enabled = true;
+    new.lan_port = 15432;
+    new.lan_username = "dev".into();
+    new.lan_password_enc = Some("enc-lan".into());
+    new.lan_pool_size = 4;
+    new.lan_access_mode = "readonly".into();
+    new.lan_ip_mode = "whitelist".into();
+    new.lan_whitelist = vec!["192.168.1.0/24".into()];
     assert!(!source_connection_changed(&old, &new));
 
     for mutate in [
@@ -229,4 +248,231 @@ async fn test_source_succeeds_for_existing_sqlite_file() {
         .unwrap();
     assert!(res.ok);
     assert_eq!(res.message, "连接成功");
+}
+
+#[tokio::test]
+async fn wire_pool_reuses_persistent_session_and_clear_bumps_generation() {
+    use super::wire::{WirePool, WireSession};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    if text.contains("PING") {
+                        let _ = sock.write_all(b"+PONG\r\n").await;
+                    } else {
+                        let _ = sock.write_all(b"+OK\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let (_crypto, _) = Crypto::load_or_create(dir.path()).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let env = db.create_environment("dev", None).unwrap();
+    let mut row = sqlite_row("ds-redis", &env.id, "");
+    row.db_type = "redis".into();
+    row.host = "127.0.0.1".into();
+    row.port = port;
+    row.username = String::new();
+
+    let session = timeout(
+        Duration::from_secs(3),
+        WireSession::connect(&row, Some("upstream-pw")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(session.connected_database(), None);
+    assert!(!session.is_broken());
+
+    let pool = WirePool::new();
+    assert_eq!(pool.live_count(), 0);
+    let gen = pool.generation();
+    pool.push_fresh(session).await;
+    assert_eq!(pool.live_count(), 1);
+
+    let mut guard = pool.acquire(Duration::from_millis(200)).await.unwrap();
+    timeout(Duration::from_secs(2), guard.as_mut().ping(Duration::from_secs(2)))
+        .await
+        .unwrap()
+        .unwrap();
+    guard.return_clean().await;
+    assert_eq!(pool.live_count(), 1);
+
+    // Clearing drops idle sessions and invalidates in-flight borrowers.
+    pool.clear().await;
+    assert_eq!(pool.live_count(), 0);
+    assert_eq!(pool.generation(), gen + 1);
+    let err = match pool.acquire(Duration::from_millis(50)).await {
+        Ok(_) => panic!("cleared pool must not hand out a session"),
+        Err(e) => e,
+    };
+    assert!(err.contains("未建立持久化连接"));
+    server.abort();
+}
+
+fn pg_test_row(env_id: &str, port: u16, lan_password_enc: Option<String>) -> DataSourceRow {
+    DataSourceRow {
+        id: "ds-pg-lan".into(),
+        environment_id: env_id.into(),
+        environment_name: "dev".into(),
+        name: "orders".into(),
+        db_type: "postgres".into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        database_name: "orders".into(),
+        username: "svc".into(),
+        password_enc: None,
+        sqlite_path: String::new(),
+        extra_options: "{}".into(),
+        mode: DbAccessMode::Readonly.as_str().into(),
+        max_rows: 100,
+        timeout_seconds: 15,
+        connect_timeout_secs: 1,
+        keepalive_enabled: true,
+        keepalive_interval_secs: 30,
+        keepalive_max_missed: 3,
+        allowed_databases: vec![],
+        masked_columns: vec![],
+        enabled: true,
+        description: None,
+        created_at: "2026-01-01T00:00:00.000Z".into(),
+        updated_at: "2026-01-01T00:00:00.000Z".into(),
+        lan_enabled: true,
+        lan_port: port,
+        lan_username: "dev".into(),
+        lan_password_enc,
+        lan_pool_size: 1,
+        lan_access_mode: "readwrite".into(),
+        lan_ip_mode: "all".into(),
+        lan_whitelist: vec![],
+    }
+}
+
+async fn read_pg_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 5];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut hdr))
+        .await
+        .unwrap()
+        .unwrap();
+    let len = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    assert!(len >= 4);
+    let mut body = vec![0u8; len - 4];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    (hdr[0], body)
+}
+
+async fn write_pg_frame(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+    let len = (body.len() + 4) as i32;
+    let mut frame = Vec::with_capacity(len as usize + 1);
+    frame.push(tag);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(body);
+    stream.write_all(&frame).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn pg_startup(stream: &mut TcpStream, user: &str, db: &str) {
+    // Decline SSLRequest.
+    stream.write_all(&8u32.to_be_bytes()).await.unwrap();
+    stream.write_all(&80877103u32.to_be_bytes()).await.unwrap();
+    let mut resp = [0u8; 1];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp[0], b'N');
+
+    let mut params = Vec::new();
+    params.extend_from_slice(b"user\0");
+    params.extend_from_slice(user.as_bytes());
+    params.push(0);
+    params.extend_from_slice(b"database\0");
+    params.extend_from_slice(db.as_bytes());
+    params.push(0);
+    params.push(0);
+    let len = (8 + params.len()) as u32;
+    stream.write_all(&len.to_be_bytes()).await.unwrap();
+    stream.write_all(&196608u32.to_be_bytes()).await.unwrap();
+    stream.write_all(&params).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_gateway_listener_authenticates_with_independent_credentials() {
+    let port = {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("gateway");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (crypto, _) = Crypto::load_or_create(&data_dir).unwrap();
+    let db = Db::open(&data_dir.join("gateway.db")).unwrap();
+    let env = db.create_environment("dev", None).unwrap();
+    let row = pg_test_row(
+        &env.id,
+        port,
+        Some(crypto.encrypt("lan-only-secret").unwrap()),
+    );
+    db.insert_datasource(&row).unwrap();
+    let manager = DbSourceManager::new(db.clone(), crypto, data_dir);
+
+    let rt = manager.reconcile_lan_listener(&row).await.unwrap();
+    assert!(rt.active);
+    assert_eq!(rt.bind.as_deref(), Some(format!("0.0.0.0:{port}").as_str()));
+
+    // Wrong LAN password is rejected before any upstream connection is touched.
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pg_startup(&mut client, "dev", "orders").await;
+    let (tag, body) = read_pg_frame(&mut client).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(body, 3i32.to_be_bytes());
+    write_pg_frame(&mut client, b'p', b"wrong-password\0").await;
+    let (tag, body) = read_pg_frame(&mut client).await;
+    assert_eq!(tag, b'E');
+    assert!(String::from_utf8_lossy(&body).contains("28P01"));
+    drop(client);
+
+    // Correct LAN password passes local auth and reaches the upstream pool gate.
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    pg_startup(&mut client, "dev", "orders").await;
+    let (tag, _) = read_pg_frame(&mut client).await;
+    assert_eq!(tag, b'R');
+    write_pg_frame(&mut client, b'p', b"lan-only-secret\0").await;
+    let (tag, body) = read_pg_frame(&mut client).await;
+    assert_eq!(tag, b'E');
+    assert!(String::from_utf8_lossy(&body).contains("08006"));
+    drop(client);
+
+    let audits = db
+        .query_audit(&crate::audit::AuditFilter::default())
+        .unwrap();
+    assert!(audits
+        .items
+        .iter()
+        .any(|a| a.action == "db_gateway.client_auth_failed"));
+    assert!(audits
+        .items
+        .iter()
+        .any(|a| a.action == "db_gateway.ip_blocked" || a.action == "db_gateway.client_connected"));
+
+    // Disabling the gateway stops the listener.
+    let mut disabled = row.clone();
+    disabled.lan_enabled = false;
+    db.update_datasource(&disabled).unwrap();
+    manager.reconcile_lan_listener(&disabled).await.unwrap();
+    assert!(!manager.lan_runtime(&disabled).active);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    manager.shutdown().await;
 }
