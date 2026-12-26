@@ -835,3 +835,575 @@ async fn lan_gateway_applies_readonly_mode_immediately() {
     drop(client);
     manager.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Real MySQL / Doris integration tests.
+//
+// These are ignored by default because they need live servers. Run them with:
+//
+//   SMG_IT_MYSQL_PORT=13306 SMG_IT_DORIS_PORT=9030 \
+//     cargo test --offline dbconn::tests::it_ -- --ignored --nocapture
+//
+// MySQL: user `svc` / password `svcpass` / database `appdb` with table
+//   users(id, name, balance, created_at, updated_at, active, payload, raw)
+// Doris: root without password, database `appdb` with the compatible
+//   users(id, name, balance, created_at, updated_at, active, payload) table.
+// ---------------------------------------------------------------------------
+
+fn it_mysql_row(name: &str, port: u16, username: &str, database: &str) -> DataSourceRow {
+    let mut row = sqlite_row("it-ds", "env-it", "");
+    row.name = name.into();
+    row.db_type = "mysql".into();
+    row.host = "127.0.0.1".into();
+    row.port = port;
+    row.database_name = database.into();
+    row.username = username.into();
+    row.mode = DbAccessMode::Readwrite.as_str().into();
+    row.connect_timeout_secs = 8;
+    row.timeout_seconds = 30;
+    row
+}
+
+fn it_env_port(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[tokio::test]
+#[ignore = "requires a live MySQL on SMG_IT_MYSQL_PORT (default 13306)"]
+async fn it_mysql_probe_text_protocol_and_readonly_transaction() {
+    let port = it_env_port("SMG_IT_MYSQL_PORT", 13306);
+    let user = std::env::var("SMG_IT_MYSQL_USER").unwrap_or_else(|_| "svc".into());
+    let pass = std::env::var("SMG_IT_MYSQL_PASSWORD").unwrap_or_else(|_| "svcpass".into());
+    let row = it_mysql_row("mysql-it", port, &user, "appdb");
+    let dir = TempDir::new().unwrap();
+
+    // Probe::connect_to runs the MySQL probe over the text protocol; a server
+    // error here would abort before we get to the assertions.
+    let probe = super::Probe::connect_to(&row, Some(&pass), dir.path(), None)
+        .await
+        .expect("MySQL probe connection must succeed");
+    let super::Probe::MySql(pool) = probe else {
+        panic!("expected a MySQL probe");
+    };
+    let mut conn = pool.acquire().await.unwrap();
+
+    // The upstream read-only transaction must actually be active: before the
+    // fix, `SET TRANSACTION READ ONLY` ran inside the transaction, MySQL
+    // answered ERROR 1568 and the INSERT below succeeded.
+    let err = super::sql::mysql_collect_readonly(
+        &mut conn,
+        "INSERT INTO users(id, name) VALUES (999999, 'ro-tx-test')",
+        10,
+    )
+    .await
+    .expect_err("read-only transaction must reject writes");
+    assert!(
+        err.contains("READ ONLY") || err.contains("1792"),
+        "unexpected error: {err}"
+    );
+    let (_, rows, _) = super::sql::mysql_collect_raw(
+        &mut conn,
+        "SELECT COUNT(*) FROM users WHERE id = 999999",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows[0][0],
+        serde_json::json!(0),
+        "read-only transaction must not persist the write"
+    );
+
+    // Text-protocol decoding across the interesting column types.
+    let (columns, rows, truncated) = super::sql::mysql_collect_readonly(
+        &mut conn,
+        "SELECT id, name, balance, created_at, updated_at, active, payload, raw \
+         FROM users ORDER BY id LIMIT 2",
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(!truncated);
+    assert_eq!(
+        columns,
+        vec!["id", "name", "balance", "created_at", "updated_at", "active", "payload", "raw"]
+    );
+    assert_eq!(rows[0][0], serde_json::json!(1));
+    assert_eq!(rows[0][1], serde_json::json!("alice"));
+    assert_eq!(rows[0][2], serde_json::json!("100.50"));
+    assert_eq!(rows[0][3], serde_json::json!("2026-12-26T10:00:00"));
+    // MySQL TIMESTAMP text falls back to the raw server string.
+    assert_eq!(rows[0][4], serde_json::json!("2026-12-26 10:00:00"));
+    assert_eq!(rows[0][6], serde_json::json!({"k": "v"}));
+    assert_eq!(rows[0][7], serde_json::json!("0xdeadbeef"));
+    assert_eq!(rows[1][4], serde_json::Value::Null);
+
+    // Text-protocol write path (execute_write uses raw_sql on MySQL).
+    let res = sqlx::Executor::execute(
+        &mut *conn,
+        sqlx::raw_sql("UPDATE users SET name = name WHERE id = 999999"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.rows_affected(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires a live MySQL on SMG_IT_MYSQL_PORT (default 13306)"]
+async fn it_mysql_wire_session_readonly_enforced_upstream() {
+    let port = it_env_port("SMG_IT_MYSQL_PORT", 13306);
+    let user = std::env::var("SMG_IT_MYSQL_USER").unwrap_or_else(|_| "svc".into());
+    let pass = std::env::var("SMG_IT_MYSQL_PASSWORD").unwrap_or_else(|_| "svcpass".into());
+    let row = it_mysql_row("mysql-wire-it", port, &user, "appdb");
+    let mut sess = super::mysql_wire::MySqlWireSession::connect_to(&row, Some(&pass), None)
+        .await
+        .expect("MySQL wire handshake must succeed");
+
+    sess.set_session_read_only(true)
+        .await
+        .expect("SET SESSION TRANSACTION READ ONLY must succeed on real MySQL");
+    assert!(sess.is_session_read_only());
+    let err = sess
+        .execute_simple("INSERT INTO users(id, name) VALUES (9999, 'ro-test')")
+        .await
+        .expect_err("upstream read-only session must reject writes");
+    assert!(
+        err.contains("READ ONLY") || err.contains("1792"),
+        "unexpected error: {err}"
+    );
+
+    // Switching back to read/write must lift the restriction.
+    sess.set_session_read_only(false)
+        .await
+        .expect("SET SESSION TRANSACTION READ WRITE must succeed");
+    assert!(!sess.is_session_read_only());
+    let res = sess
+        .execute_simple("INSERT INTO users(id, name) VALUES (9999, 'rw-test')")
+        .await
+        .expect("read/write session must accept writes");
+    assert_eq!(res.affected_rows, 1);
+    sess.execute_simple("DELETE FROM users WHERE id = 9999")
+        .await
+        .unwrap();
+    sess.execute_simple("SET SESSION TRANSACTION READ ONLY")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a live Doris on SMG_IT_DORIS_PORT (default 9030)"]
+async fn it_doris_probe_and_readonly_fallback() {
+    let port = it_env_port("SMG_IT_DORIS_PORT", 9030);
+    let row = it_mysql_row("doris-it", port, "root", "appdb");
+    let dir = TempDir::new().unwrap();
+
+    // Connection init must not send sqlx's default SET sql_mode / SET NAMES,
+    // and the probe must use COM_QUERY instead of a prepared statement.
+    let probe = super::Probe::connect_to(&row, None, dir.path(), None)
+        .await
+        .expect("Doris probe connection must succeed");
+    let super::Probe::MySql(pool) = probe else {
+        panic!("expected a MySQL-compatible probe");
+    };
+    let mut conn = pool.acquire().await.unwrap();
+
+    // Doris rejects `START TRANSACTION READ ONLY`; the helper must degrade to
+    // a direct text-protocol query and still return rows.
+    let (columns, rows, _) = super::sql::mysql_collect_readonly(
+        &mut conn,
+        "SELECT id, name, balance, created_at, payload FROM users WHERE id = 1",
+        10,
+    )
+    .await
+    .expect("Doris read-only fallback must still return rows");
+    assert_eq!(columns, vec!["id", "name", "balance", "created_at", "payload"]);
+    assert_eq!(rows[0][0], serde_json::json!(1));
+    assert_eq!(rows[0][1], serde_json::json!("alice"));
+    assert_eq!(rows[0][2], serde_json::json!("100.50"));
+    assert_eq!(rows[0][3], serde_json::json!("2026-12-26T10:00:00"));
+    assert_eq!(rows[0][4], serde_json::json!({"k": "v"}));
+
+    // Text-protocol write path on Doris.
+    sqlx::Executor::execute(
+        &mut *conn,
+        sqlx::raw_sql("INSERT INTO users(id, name) VALUES (9001, 'it-doris-probe')"),
+    )
+    .await
+    .expect("Doris text-protocol INSERT must succeed");
+    let (_, rows, _) = super::sql::mysql_collect_raw(
+        &mut conn,
+        "SELECT name FROM users WHERE id = 9001",
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0][0], serde_json::json!("it-doris-probe"));
+    sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("DELETE FROM users WHERE id = 9001"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a live Doris on SMG_IT_DORIS_PORT (default 9030)"]
+async fn it_doris_wire_session_readonly_and_text_protocol() {
+    let port = it_env_port("SMG_IT_DORIS_PORT", 9030);
+    let row = it_mysql_row("doris-wire-it", port, "root", "appdb");
+    let mut sess = super::mysql_wire::MySqlWireSession::connect_to(&row, None, None)
+        .await
+        .expect("Doris wire handshake must succeed");
+
+    // Doris accepts the statement (without enforcing it), so it must not put
+    // the session into a broken/unsupported state.
+    sess.set_session_read_only(true)
+        .await
+        .expect("Doris tolerates SET SESSION TRANSACTION READ ONLY");
+    assert!(sess.is_session_read_only());
+    let data = sess
+        .query_simple(
+            "SELECT id, name, balance, created_at FROM users WHERE id = 1",
+            10,
+        )
+        .await
+        .expect("Doris wire query must succeed");
+    assert_eq!(data.columns, vec!["id", "name", "balance", "created_at"]);
+    assert_eq!(data.rows[0][1], serde_json::json!("alice"));
+    assert_eq!(data.rows[0][2], serde_json::json!("100.50"));
+
+    // Doris has no explicit transaction for writes; the wire write path must
+    // work directly over COM_QUERY.
+    sess.execute_simple("INSERT INTO users(id, name) VALUES (9002, 'it-doris-wire')")
+        .await
+        .expect("Doris wire INSERT must succeed");
+    let data = sess
+        .query_simple("SELECT name FROM users WHERE id = 9002", 10)
+        .await
+        .unwrap();
+    assert_eq!(data.rows[0][0], serde_json::json!("it-doris-wire"));
+    sess.execute_simple("DELETE FROM users WHERE id = 9002")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a running gateway with a Doris LAN listener on SMG_IT_DORIS_LAN_PORT (default 13308)"]
+async fn it_doris_lan_prepared_statement_roundtrip() {
+    use sqlx::Connection;
+    let port = it_env_port("SMG_IT_DORIS_LAN_PORT", 13308);
+    let user = std::env::var("SMG_IT_LAN_USER").unwrap_or_else(|_| "lanuser".into());
+    let pass = std::env::var("SMG_IT_LAN_PASSWORD").unwrap_or_else(|_| "LanPass#1234".into());
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(port)
+        .username(&user)
+        .password(&pass)
+        .database("appdb")
+        .ssl_mode(sqlx::mysql::MySqlSslMode::Disabled);
+    let mut conn = sqlx::MySqlConnection::connect_with(&opts)
+        .await
+        .expect("connect to gateway LAN MySQL listener");
+    let row: (i32, String) = sqlx::query_as("SELECT id, name FROM users WHERE id = ?")
+        .bind(1)
+        .fetch_one(&mut conn)
+        .await
+        .expect("prepared statement through LAN proxy must work against Doris");
+    assert_eq!(row, (1, "alice".to_string()));
+    let _ = conn.close().await;
+}
+
+async fn it_lan_sqlx_connect(port: u16, user: &str, pass: &str) -> sqlx::MySqlConnection {
+    use sqlx::Connection;
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(port)
+        .username(user)
+        .password(pass)
+        .database("appdb")
+        .ssl_mode(sqlx::mysql::MySqlSslMode::Disabled);
+    sqlx::MySqlConnection::connect_with(&opts)
+        .await
+        .expect("connect to gateway LAN MySQL listener")
+}
+
+#[tokio::test]
+#[ignore = "requires a running gateway with a writable MySQL LAN listener on SMG_IT_MYSQL_LAN_PORT (default 13307)"]
+async fn it_mysql_lan_prepared_and_transaction_roundtrip() {
+    use sqlx::Connection;
+    let port = it_env_port("SMG_IT_MYSQL_LAN_PORT", 13307);
+    let user = std::env::var("SMG_IT_LAN_USER").unwrap_or_else(|_| "lanuser".into());
+    let pass = std::env::var("SMG_IT_LAN_PASSWORD").unwrap_or_else(|_| "LanPass#1234".into());
+    let mut conn = it_lan_sqlx_connect(port, &user, &pass).await;
+
+    // Repeated prepared execution on a pooled upstream session: the statement
+    // stays cached (sqlx keeps it until COM_QUIT), so every EXECUTE must hit
+    // the same upstream session that answered PREPARE.
+    for _ in 0..3 {
+        let row: (i32, String) = sqlx::query_as("SELECT id, name FROM users WHERE id = ?")
+            .bind(1)
+            .fetch_one(&mut conn)
+            .await
+            .expect("prepared SELECT through LAN proxy must succeed");
+        assert_eq!(row, (1, "alice".to_string()));
+    }
+
+    // Prepared statements inside an explicit transaction: COM_STMT_CLOSE (or
+    // the sqlx statement cache) must not release the pinned transaction
+    // session early, otherwise the INSERT would auto-commit on another session.
+    let mut tx = conn.begin().await.expect("begin transaction via LAN");
+    let row: (i32, String) = sqlx::query_as("SELECT id, name FROM users WHERE id = ?")
+        .bind(2)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("prepared SELECT inside transaction");
+    assert_eq!(row, (2, "bob".to_string()));
+    sqlx::query("INSERT INTO users(id, name) VALUES (?, ?)")
+        .bind(9100)
+        .bind("lan-tx-rollback")
+        .execute(&mut *tx)
+        .await
+        .expect("prepared INSERT inside transaction");
+    tx.rollback().await.expect("rollback via LAN");
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM users WHERE id = ?")
+            .bind(9100)
+            .fetch_one(&mut conn)
+            .await
+            .expect("prepared count after rollback");
+    assert_eq!(count, 0, "rolled-back INSERT must not be persisted");
+    let _ = conn.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running gateway on SMG_IT_GATEWAY_ADDR with a MySQL datasource named mysql-e2e"]
+async fn it_lan_prepared_pins_pool_and_mcp_falls_back_to_probe() {
+    use sqlx::Connection;
+    // Two LAN clients keep prepared statements open on a pool of size 2, so
+    // every pooled upstream session is pinned. MCP SQL must not hang/fail on
+    // the busy pool: it falls back to an ephemeral probe connection.
+    let lan_port = it_env_port("SMG_IT_MYSQL_LAN_PORT", 13307);
+    let user = std::env::var("SMG_IT_LAN_USER").unwrap_or_else(|_| "lanuser".into());
+    let pass = std::env::var("SMG_IT_LAN_PASSWORD").unwrap_or_else(|_| "LanPass#1234".into());
+    let mut c1 = it_lan_sqlx_connect(lan_port, &user, &pass).await;
+    let mut c2 = it_lan_sqlx_connect(lan_port, &user, &pass).await;
+    let (v1,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&mut c1).await.unwrap();
+    let (v2,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&mut c2).await.unwrap();
+    assert_eq!((v1, v2), (1, 1));
+
+    let addr = std::env::var("SMG_IT_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:18787".into());
+    let token = std::env::var("SMG_IT_MCP_TOKEN").unwrap_or_else(|_| "e2e-token-12345".into());
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "query_readonly",
+            "arguments": {"datasource": "mysql-e2e", "sql": "SELECT COUNT(*) AS n FROM users"}
+        }
+    })
+    .to_string();
+    let started = std::time::Instant::now();
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let req = format!(
+        "POST /mcp/db HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp);
+    assert!(
+        text.contains("\"status\":\"ok\"") || text.contains("\"status\": \"ok\""),
+        "MCP query should succeed via ephemeral probe while pool is pinned: {text}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "MCP fallback took too long: {:?}",
+        started.elapsed()
+    );
+    let _ = c1.close().await;
+    let _ = c2.close().await;
+}
+
+#[test]
+fn mongodb_uri_auth_source_defaults_and_explicit_override() {
+    let mut row = sqlite_row("ds-mongo", "env", "");
+    row.db_type = "mongodb".into();
+    row.host = "127.0.0.1".into();
+    row.port = 27017;
+    row.username = "root".into();
+    row.database_name = "appdb".into();
+
+    // With a database path the driver defaults authSource to that database;
+    // no explicit authSource is appended so database-local users keep working.
+    let uri = super::mongodb_uri(&row, Some("p@ss"), "appdb", 10, None);
+    assert!(uri.starts_with("mongodb://root:p%40ss@127.0.0.1:27017/appdb?"));
+    assert!(!uri.contains("authSource"));
+
+    // Admin fallback.
+    let uri = super::mongodb_uri(&row, Some("p@ss"), "appdb", 10, Some("admin"));
+    assert!(uri.ends_with("&authSource=admin"));
+
+    // No database path defaults to authSource=admin.
+    let uri = super::mongodb_uri(&row, Some("p@ss"), "", 10, None);
+    assert!(uri.contains("/?connectTimeoutMS="));
+    assert!(uri.ends_with("&authSource=admin"));
+
+    // No username -> no authSource.
+    let mut anon = row.clone();
+    anon.username.clear();
+    let uri = super::mongodb_uri(&anon, None, "", 10, None);
+    assert!(!uri.contains("authSource"));
+    assert!(!uri.contains('@'));
+
+    assert!(super::is_mongodb_auth_error(
+        "MongoDB 探测失败：Kind: SCRAM failure: Authentication failed."
+    ));
+    assert!(super::is_mongodb_auth_error(
+        "MongoDB 探测失败：code_name: \"AuthenticationFailed\""
+    ));
+    assert!(!super::is_mongodb_auth_error("连接 MongoDB 超时（10 秒）"));
+}
+
+// ---------------------------------------------------------------------------
+// Real SQL Server / MongoDB / Redis LAN integration tests.
+//
+// SQL Server: user `sa` / password `SqlPass#2026`, database `appdb`.
+// MongoDB: admin user `root` / password `MongoPass#2026`.
+// Redis LAN: gateway listener with the datasource's independent LAN credentials.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires a live SQL Server on SMG_IT_MSSQL_PORT (default 11433)"]
+async fn it_mssql_probe_formats_temporal_types() {
+    let port = it_env_port("SMG_IT_MSSQL_PORT", 11433);
+    let user = std::env::var("SMG_IT_MSSQL_USER").unwrap_or_else(|_| "sa".into());
+    let pass = std::env::var("SMG_IT_MSSQL_PASSWORD").unwrap_or_else(|_| "SqlPass#2026".into());
+    let mut row = sqlite_row("it-mssql", "env-it", "");
+    row.db_type = "mssql".into();
+    row.host = "127.0.0.1".into();
+    row.port = port;
+    row.database_name = "appdb".into();
+    row.username = user;
+    row.mode = DbAccessMode::Readwrite.as_str().into();
+    let dir = TempDir::new().unwrap();
+
+    let probe = super::Probe::connect_to(&row, Some(&pass), dir.path(), None)
+        .await
+        .expect("SQL Server probe connection must succeed");
+    let super::Probe::Mssql(mut client) = probe else {
+        panic!("expected an SQL Server probe");
+    };
+    let stream = client
+        .simple_query(
+            "SELECT CAST('2026-12-26' AS date) AS d, \
+             CAST('12:34:56.789' AS time(3)) AS t, \
+             CAST('2026-12-26 12:34:56.000' AS datetime) AS dt, \
+             CAST('2026-12-26 12:35:00' AS smalldatetime) AS sdt, \
+             CAST('2026-12-26 12:34:56.789' AS datetime2(3)) AS dt2, \
+             CAST('2026-12-26 12:34:56.78 +08:00' AS datetimeoffset(2)) AS dto",
+        )
+        .await
+        .expect("SQL Server temporal query");
+    let rows = stream.into_first_result().await.expect("read result rows");
+    let (cols, vals) = super::sql::mssql_rows_to_values(rows);
+    assert_eq!(cols, vec!["d", "t", "dt", "sdt", "dt2", "dto"]);
+    assert_eq!(
+        vals[0],
+        vec![
+            serde_json::json!("2026-12-26"),
+            serde_json::json!("12:34:56.789"),
+            serde_json::json!("2026-12-26 12:34:56.000"),
+            serde_json::json!("2026-12-26 12:35:00"),
+            serde_json::json!("2026-12-26 12:34:56.789"),
+            serde_json::json!("2026-12-26 12:34:56.78 +08:00"),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MongoDB on SMG_IT_MONGO_PORT (default 27018) with root/MongoPass#2026"]
+async fn it_mongodb_auth_source_falls_back_to_admin() {
+    let port = it_env_port("SMG_IT_MONGO_PORT", 27018);
+    let user = std::env::var("SMG_IT_MONGO_USER").unwrap_or_else(|_| "root".into());
+    let pass = std::env::var("SMG_IT_MONGO_PASSWORD").unwrap_or_else(|_| "MongoPass#2026".into());
+    let mut row = sqlite_row("it-mongo", "env-it", "");
+    row.db_type = "mongodb".into();
+    row.host = "127.0.0.1".into();
+    row.port = port;
+    row.database_name = "appdb".into();
+    row.username = user;
+    let dir = TempDir::new().unwrap();
+
+    // The user lives in `admin` while the datasource sets a default database:
+    // the probe must fall back to authSource=admin instead of failing SCRAM.
+    let probe = super::Probe::connect_to(&row, Some(&pass), dir.path(), None)
+        .await
+        .expect("MongoDB probe with default database must authenticate via admin");
+    assert!(matches!(probe, super::Probe::Mongo(_)));
+
+    let err = super::Probe::connect_to(&row, Some("definitely-wrong"), dir.path(), None)
+        .await
+        .err()
+        .expect("wrong MongoDB password must fail");
+    assert!(err.contains("MongoDB"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+#[ignore = "requires a gateway Redis LAN listener on SMG_IT_REDIS_LAN_PORT (default 16379)"]
+async fn it_redis_lan_roundtrip() {
+    let port = it_env_port("SMG_IT_REDIS_LAN_PORT", 16379);
+    let user = std::env::var("SMG_IT_LAN_USER").unwrap_or_else(|_| "lanuser".into());
+    let pass = std::env::var("SMG_IT_LAN_PASSWORD").unwrap_or_else(|_| "LanPass#1234".into());
+    let uri = format!(
+        "redis://{}:{}@127.0.0.1:{}/",
+        super::percent_encode(&user),
+        super::percent_encode(&pass),
+        port
+    );
+    let client = redis::Client::open(uri).expect("redis LAN URI");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to gateway Redis LAN listener");
+
+    let pong: String = redis::cmd("PING")
+        .query_async(&mut conn)
+        .await
+        .expect("PING through LAN proxy");
+    assert_eq!(pong, "PONG");
+    let _: () = redis::cmd("SET")
+        .arg("it:lan:key")
+        .arg("值")
+        .query_async(&mut conn)
+        .await
+        .expect("SET through LAN proxy");
+    let got: String = redis::cmd("GET")
+        .arg("it:lan:key")
+        .query_async(&mut conn)
+        .await
+        .expect("GET through LAN proxy");
+    assert_eq!(got, "值");
+    let _: () = redis::cmd("SELECT")
+        .arg(1)
+        .query_async(&mut conn)
+        .await
+        .expect("SELECT through LAN proxy");
+    let other: Option<String> = redis::cmd("GET")
+        .arg("it:lan:key")
+        .query_async(&mut conn)
+        .await
+        .expect("GET on db 1");
+    assert_eq!(other, None, "database 1 must be isolated from db 0");
+    let _: () = redis::cmd("SELECT")
+        .arg(0)
+        .query_async(&mut conn)
+        .await
+        .expect("SELECT back to db 0");
+    let _: i64 = redis::cmd("DEL")
+        .arg("it:lan:key")
+        .query_async(&mut conn)
+        .await
+        .expect("DEL cleanup");
+}

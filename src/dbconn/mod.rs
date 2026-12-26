@@ -101,6 +101,79 @@ fn percent_encode(raw: &str) -> String {
     out
 }
 
+fn mongodb_uri(
+    row: &DataSourceRow,
+    password: Option<&str>,
+    database: &str,
+    connect_secs: u64,
+    auth_source: Option<&str>,
+) -> String {
+    let mut uri = String::from("mongodb://");
+    if !row.username.is_empty() || password.is_some() {
+        uri.push_str(&percent_encode(&row.username));
+        uri.push(':');
+        uri.push_str(&percent_encode(password.unwrap_or("")));
+        uri.push('@');
+    }
+    uri.push_str(&format!("{}:{}", row.host, row.port));
+    uri.push('/');
+    if !database.is_empty() {
+        uri.push_str(&percent_encode(database));
+    }
+    uri.push_str(&format!(
+        "?connectTimeoutMS={}&serverSelectionTimeoutMS={}&appName=ssh-mcp-gateway",
+        connect_secs * 1000,
+        connect_secs * 1000
+    ));
+    let effective_auth_source = auth_source.or(if !row.username.is_empty() && database.is_empty() {
+        Some("admin")
+    } else {
+        None
+    });
+    if let Some(src) = effective_auth_source {
+        uri.push_str("&authSource=");
+        uri.push_str(&percent_encode(src));
+    }
+    uri
+}
+
+fn is_mongodb_auth_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("authentication failed")
+        || lower.contains("authenticationfailed")
+        || lower.contains("scram failure")
+}
+
+async fn mongodb_connect(
+    row: &DataSourceRow,
+    password: Option<&str>,
+    database: &str,
+    connect_secs: u64,
+    auth_source: Option<&str>,
+) -> Result<mongodb::Client, String> {
+    let t = Duration::from_secs(connect_secs);
+    let uri = mongodb_uri(row, password, database, connect_secs, auth_source);
+    let client = timeout(t, mongodb::Client::with_uri_str(&uri))
+        .await
+        .map_err(|_| format!("连接 MongoDB 超时（{connect_secs} 秒）"))?
+        .map_err(|e| format!("连接 MongoDB 失败：{}", one_line(&e.to_string(), 300)))?;
+    let db_name = if database.is_empty() {
+        "admin"
+    } else {
+        database
+    };
+    timeout(
+        t,
+        client
+            .database(db_name)
+            .run_command(mongodb::bson::doc! { "ping": 1 }),
+    )
+    .await
+    .map_err(|_| "MongoDB 探测超时".to_string())?
+    .map_err(|e| format!("MongoDB 探测失败：{}", one_line(&e.to_string(), 300)))?;
+    Ok(client)
+}
+
 /// Live probe connection for a datasource. Phase 1 only uses these for
 /// connectivity tests and keepalive pings; query execution reuses them later.
 enum Probe {
@@ -271,49 +344,40 @@ impl Probe {
                 Ok(Probe::Mssql(Box::new(client)))
             }
             DbType::Mongodb => {
-                let mut uri = String::from("mongodb://");
-                if !row.username.is_empty() || password.is_some() {
-                    uri.push_str(&percent_encode(&row.username));
-                    uri.push(':');
-                    uri.push_str(&percent_encode(password.unwrap_or("")));
-                    uri.push('@');
-                }
-                uri.push_str(&format!("{}:{}", row.host, row.port));
-                uri.push('/');
                 let database = override_db.unwrap_or(if row.database_name.is_empty() {
                     ""
                 } else {
                     row.database_name.as_str()
                 });
-                if !database.is_empty() {
-                    uri.push_str(&percent_encode(database));
-                }
-                uri.push_str(&format!(
-                    "?connectTimeoutMS={}&serverSelectionTimeoutMS={}&appName=ssh-mcp-gateway",
-                    connect_secs * 1000,
-                    connect_secs * 1000
-                ));
-                if !row.username.is_empty() && database.is_empty() {
-                    uri.push_str("&authSource=admin");
-                }
-                let client = timeout(t, mongodb::Client::with_uri_str(&uri))
-                    .await
-                    .map_err(|_| format!("连接 MongoDB 超时（{connect_secs} 秒）"))?
-                    .map_err(|e| format!("连接 MongoDB 失败：{}", one_line(&e.to_string(), 300)))?;
-                let db_name = if database.is_empty() {
-                    "admin"
-                } else {
-                    database
+                // A username stored outside the default database (for example
+                // `root` created in `admin`) fails SCRAM when the URI carries a
+                // database path, because the driver then defaults authSource to
+                // that database. Try the implicit auth source first (keeps
+                // database-local users working) and fall back to `admin` on an
+                // authentication failure.
+                let client = match mongodb_connect(row, password, database, connect_secs, None).await
+                {
+                    Ok(c) => c,
+                    Err(err)
+                        if !row.username.is_empty()
+                            && !database.is_empty()
+                            && is_mongodb_auth_error(&err) =>
+                    {
+                        match mongodb_connect(
+                            row,
+                            password,
+                            database,
+                            connect_secs,
+                            Some("admin"),
+                        )
+                        .await
+                        {
+                            Ok(c) => c,
+                            Err(_) => return Err(err),
+                        }
+                    }
+                    Err(err) => return Err(err),
                 };
-                timeout(
-                    t,
-                    client
-                        .database(db_name)
-                        .run_command(mongodb::bson::doc! { "ping": 1 }),
-                )
-                .await
-                .map_err(|_| "MongoDB 探测超时".to_string())?
-                .map_err(|e| format!("MongoDB 探测失败：{}", one_line(&e.to_string(), 300)))?;
                 Ok(Probe::Mongo(client))
             }
             DbType::Redis => {
@@ -868,12 +932,18 @@ impl DbSourceManager {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        let wait = Duration::from_secs(row.timeout_seconds.clamp(5, 60) as u64);
-        Some(
-            pool.acquire(wait)
-                .await
-                .map_err(|e| DbError::new(DbErrorKind::Connection, e)),
-        )
+        // A LAN client that keeps prepared statements open pins one upstream
+        // session for the lifetime of its connection. Do not block MCP SQL for
+        // the full query timeout (or fail) when every pooled session is pinned:
+        // wait briefly, then fall back to the ephemeral probe path, which opens
+        // its own connection.
+        let wait = Duration::from_secs(row.timeout_seconds.clamp(5, 60) as u64)
+            .min(Duration::from_millis(800));
+        match pool.acquire(wait).await {
+            Ok(g) => Some(Ok(g)),
+            Err(e) if e.contains("连接池正忙") => None,
+            Err(e) => Some(Err(DbError::new(DbErrorKind::Connection, e))),
+        }
     }
 
     // ------------------------------------------------------------------

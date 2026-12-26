@@ -179,8 +179,8 @@
 | MongoDB | 27017 | `mongodb` 驱动（rustls） |
 | Redis | 6379 | `redis` 驱动 |
 
-- **MySQL 兼容引擎**：MySQL 类型数据源也兼容 Apache Doris、StarRocks 等 MySQL 协议数据库。连接初始化不执行任何 `SET`（sqlx 默认的 `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` 会被 Doris 以 `Set statement does't support non-constant expr` 拒绝，`SET NAMES ... COLLATE ...` 也不一定被接受），字符集改为通过握手协商 `utf8mb4_general_ci`，会话时区沿用服务端默认值（与局域网直连客户端及其他工具一致，不影响 `NOW()` 等写语句的时区语义）。MCP 侧的探测、查询、写入均走 MySQL 文本协议（`COM_QUERY`），不发送预编译语句，以兼容 Doris 返回的 10 字节 `PrepareOk`（缺少 `warning_count`，sqlx 会报 `PrepareOk expected 12 bytes but got 10 bytes`）；这些引擎不支持会话事务只读语法（甚至显式事务）时自动降级为直接执行，只读拦截仍由网关层 `lan_guard` / `sqlguard` 保证。
-
+- **MySQL 兼容引擎**：MySQL 类型数据源也兼容 Apache Doris、StarRocks 等 MySQL 协议数据库。连接初始化不执行任何 `SET`（sqlx 默认的 `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` 会被 Doris 以 `Set statement does't support non-constant expr` 拒绝，`SET NAMES ... COLLATE ...` 也不一定被接受），字符集改为通过握手协商 `utf8mb4_general_ci`，会话时区沿用服务端默认值（与局域网直连客户端及其他工具一致，不影响 `NOW()` 等写语句的时区语义）。MCP 侧的探测、查询、写入均走 MySQL 文本协议（`COM_QUERY`），不发送预编译语句，以兼容 Doris 返回的 10 字节 `PrepareOk`（缺少 `warning_count`，sqlx 会报 `PrepareOk expected 12 bytes but got 10 bytes`）；这些引擎不支持会话事务只读语法（甚至显式事务）时自动降级为直接执行（降级时记录告警日志并记住该会话能力，不重复重试），只读拦截仍由网关层 `lan_guard` / `sqlguard` 保证。MySQL 的只读事务使用单条 `START TRANSACTION READ ONLY` 开启（在事务开启后再执行 `SET TRANSACTION READ ONLY` 会被 MySQL 以 `ERROR 1568` 拒绝）；文本协议下 `DECIMAL` 等 sqlx 未做类型映射的列按字符串解码，避免返回 `<unsupported:...>` 占位值。
+- **SQL Server / MongoDB 细节**：SQL Server 的时间类型按标准字符串返回（`date` → `YYYY-MM-DD`，`time` → `HH:MM:SS[.fff…]`，`datetime` / `smalldatetime` 按 1900 纪元换算，`datetime2` 保留精度，`datetimeoffset` 按偏移把 UTC 线值还原为本地时间并保留 `±HH:MM` 后缀）。MongoDB 若同时配置了默认数据库且账号创建在 `admin` 库（如 `root`），驱动默认会把 `authSource` 设为该默认库而触发 SCRAM 认证失败；网关在认证失败时会自动改用 `authSource=admin` 重试，建在默认库内的本地账号仍按默认库认证。
 - **访问模式**：`readonly`（默认）或 `readwrite`；可配置允许的库/集合（`allowed_databases`）、脱敏列（`masked_columns`）、最大返回行数（默认 100）、查询超时（默认 15 秒）。
 - **连接与保活**：每个数据源由独立 supervisor 维护连接，状态包括 `disabled`、`disconnected`、`connecting`、`online`、`degraded`、`reconnecting`、`offline`。保活间隔默认 30 秒（5–600 秒可调），连续失败达到「最大失败次数」（默认 3，1–10 可调）后判定失效并丢弃连接、按 1s→2s→…→60s 指数退避重连；失败期间状态为 `degraded` 并写入 `db / keepalive` 审计。关闭保活时仅在手动操作或配置更新时建立/断开连接，不发送周期探测。
 - **操作**：列表使用统一单行筛选栏（搜索 + 环境 + 更多筛选中的类型 / 状态）；主机与数据源列表统一使用同一种图标操作按钮（测试连接、连接 / 断开、重连、编辑、删除，主机额外提供快速执行）。主机「测试连接」会在现有 SSH 连接上执行一条无害测试命令（`echo ok`）并按退出码判定，不新建临时连接也不重置连接池；主机未连接时直接提示失败。弹窗内可勾选「保存前测试连接」先验证草稿配置（复用已存密码，不落审计）；新增 / 编辑主机与数据源弹窗将非关键或较少修改的参数（主机密钥校验、连接池与保活、查询限制、启用开关等）折叠在「高级设置」中，默认只展开关键连接参数；保存修改时仅当连接相关字段（数据库类型、主机、端口、库名、用户名、密码、SQLite 路径等）变化，或启停用 / 保活开关变化时才会重置并重连，仅修改名称、描述、读写模式、行数/超时上限、脱敏列、允许库等基本信息时现有连接保持不变（恢复为占位提示且内容未变的密码 / 私钥同样不视为修改）。主机保存同理：仅修改别名、环境、描述、保活参数、最大会话数或自动连接等非连接字段时不会断开已有 SSH 连接，也不会重新触发一次性凭据验证；审计 `connection_pool_reset` 与前端提示会如实区分是否重置。
@@ -203,6 +203,7 @@ SQL Server、SQLite、MongoDB 不支持 LAN 直连。在 **数据库** 页编辑
 - **独立凭据**：`lan_username`（可留空，表示不校验用户名）与 `lan_password` 单独加密存储，与上游数据库密码、MCP 令牌完全隔离；开启时必须设置独立 LAN 密码，编辑时留空表示保留原密码。LAN 客户端只能使用这套凭据认证，MCP 令牌与上游密码均不能用于 LAN 端口。
 - **访问控制**：来源 IP 模式可选 `inherit`（继承全局局域网 IP 策略）、`all`（允许所有，全局黑名单仍生效）、`whitelist`（仅允许数据源自定义白名单，至少一条规则）、`blacklist`（自定义黑名单，其余允许）；全局黑名单优先，本机回环始终放行。会话访问模式 `readonly` / `readwrite`（Redis 仅支持 `readwrite`，且开启 LAN 时数据源访问模式不能为 `readonly`）；目标库须通过数据源 `allowed_databases` 校验（未配置则允许全部）；单数据源最多 64 个并发 LAN 客户端。
 - **只读模式实时生效**：有效只读 = 数据源访问模式 `readonly` 或 LAN 会话模式 `readonly`，**每条语句执行前**都重新读取已持久化的数据源配置，因此修改模式后已建立的连接无需重连、下一条语句立即按新模式执行；数据源或 LAN 被停用时连接立即被拒绝。只读由三处共同保证：上游会话同步设置只读事务状态；网关层在转发前逐条校验 SQL（PG 简单协议与扩展协议 `Parse/Bind/Execute`、MySQL `COM_QUERY` / `COM_STMT_PREPARE` / `COM_STMT_EXECUTE`、Redis 只读命令白名单），仅放行只读查询与非写入的事务/会话控制语句；拒绝会切换只读的事务属性（如 `SET default_transaction_read_only = off`、`READ WRITE`）与多语句；被拒语句返回协议错误（PG `25006` / MySQL `1792` / Redis `-ERR`）且不会到达上游数据库。
+- **预编译语句会话绑定**：MySQL 协议代理转发 `COM_STMT_PREPARE` 后会绑定（pin）该上游会话，直到客户端关闭所有预编译语句或会话结束（结束时网关先回滚未结束事务、逐个发送 `COM_STMT_CLOSE` 再归还连接池），避免同一连接的后续 `COM_STMT_EXECUTE` 落到池中另一条上游会话而报 `Unknown prepared statement handler`；预编译未结束时不支持 `COM_INIT_DB` 切库。池中会话全被占用时，MCP 查询会回退到短命探测连接而不是一直等待。
 - **多库切换与复用**：上游会话按 `(数据源, database)` 分池保活。PostgreSQL 客户端可在 StartupMessage 中指定任意已授权库（DBeaver 可直接切换/选择数据库），MySQL 通过 `COM_INIT_DB`、Redis 通过 `SELECT` 切库；每个库首次访问登录一次，之后 LAN 直连与 MCP 工具均复用对应持久化会话，不会因切库反复消耗一次性上游凭据。配置变更、重连或停用会统一清空全部分池。
 - **直连语义**：LAN 代理**不经过** MCP SQL 过滤、`sqlguard` 审批与结果脱敏，适合应用开发调试；只读模式下由网关层的协议级只读守卫兜底，读写模式则等同直连数据库权限，因此应仅对可信开发网段开放，并通过独立密码、IP 策略与按需切换只读收敛风险。
 - **保活复用**：MCP 数据库工具、连接测试与 LAN 直连共享按库分组的上游持久化连接池；上游连接未就绪时代理返回明确协议错误（PG `08006` / MySQL `2013` / Redis `-ERR`），不会用一次性凭据在每次请求时发起新登录。所有 LAN 连接、认证失败与 IP 拒绝均记录审计（`db_gateway.*` / `security / db_gateway.*`）。
@@ -216,8 +217,8 @@ PGPASSWORD='<LAN_PASSWORD>' psql -h <GATEWAY_LAN_IP> -p 15432 -U dev -d orders
 # MySQL / MariaDB
 mysql -h <GATEWAY_LAN_IP> -P 13306 -u dev -p'<LAN_PASSWORD>' <ALLOWED_DB>
 
-# Redis
-redis-cli -h <GATEWAY_LAN_IP> -p 16379 -a '<LAN_PASSWORD>'
+# Redis（数据源配置了 LAN 用户名时需带上 --user；留空用户名可省略）
+redis-cli -h <GATEWAY_LAN_IP> -p 16379 --user <LAN_USERNAME> -a '<LAN_PASSWORD>'
 ```
 
 ---

@@ -41,9 +41,23 @@ pub struct MySqlWireSession {
     stream: MaybeTlsStream,
     database: Option<String>,
     session_read_only: bool,
+    /// Upstream engine rejected `SET SESSION TRANSACTION READ ONLY/WRITE` as
+    /// unsupported (e.g. Doris / StarRocks). Once observed, further attempts
+    /// are skipped so each statement does not pay an extra failed round trip.
+    session_read_only_unsupported: bool,
     /// Prepared statement id -> whether its SQL was classified as read-only.
     prepared_stmts: HashMap<u32, bool>,
     broken: bool,
+}
+
+/// Outcome of forwarding one client command to the upstream session.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ForwardOutcome {
+    /// Whether the upstream session is inside an explicit transaction after
+    /// the command.
+    pub in_trans: bool,
+    /// Statement id when a `COM_STMT_PREPARE` received a valid `PrepareOk`.
+    pub prepared_stmt_id: Option<u32>,
 }
 
 impl MySqlWireSession {
@@ -230,6 +244,7 @@ impl MySqlWireSession {
             stream,
             database,
             session_read_only: false,
+            session_read_only_unsupported: false,
             prepared_stmts: HashMap::new(),
             broken: false,
         };
@@ -258,8 +273,22 @@ impl MySqlWireSession {
         Ok(())
     }
 
+    /// Close a prepared statement on the upstream session. `COM_STMT_CLOSE`
+    /// has no response packet, so success only means the command was written.
+    pub(super) async fn close_prepared_statement(&mut self, stmt_id: u32) -> Result<(), String> {
+        self.prepared_stmts.remove(&stmt_id);
+        let mut cmd = Vec::with_capacity(5);
+        cmd.push(0x19);
+        cmd.extend_from_slice(&stmt_id.to_le_bytes());
+        if let Err(e) = write_mysql_packet(&mut self.stream, 0, &cmd).await {
+            self.broken = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub async fn set_session_read_only(&mut self, read_only: bool) -> Result<(), String> {
-        if self.session_read_only == read_only {
+        if self.session_read_only == read_only || self.session_read_only_unsupported {
             return Ok(());
         }
         let sql = if read_only {
@@ -277,12 +306,20 @@ impl MySqlWireSession {
             // MySQL-compatible engines such as Apache Doris / StarRocks do
             // not support `SET SESSION TRANSACTION READ ONLY/WRITE`. The
             // gateway's own `lan_guard` already blocks writes on read-only LAN
-            // connections, so treat this as an unsupported hint and keep the
-            // session usable instead of failing every statement.
-            Err(_) => {
+            // connections, so treat only an explicit "unsupported statement"
+            // error as a hint and keep the session usable. Anything else
+            // (permission denied, killed session, ...) is a real failure and
+            // must not be swallowed into running without upstream protection.
+            Err(e) if is_unsupported_session_tx_error(&e) => {
                 self.session_read_only = read_only;
+                self.session_read_only_unsupported = true;
+                tracing::warn!(
+                    error = %e,
+                    "upstream MySQL-compatible engine does not support SET SESSION TRANSACTION READ ONLY/WRITE; relying on gateway-side read-only guard"
+                );
                 Ok(())
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -454,7 +491,7 @@ impl MySqlWireSession {
         &mut self,
         cmd_payload: &[u8],
         client: &mut TcpStream,
-    ) -> Result<bool, String> {
+    ) -> Result<ForwardOutcome, String> {
         let cmd_byte = cmd_payload.first().copied().unwrap_or(0);
         if cmd_byte == 0x19 && cmd_payload.len() >= 5 {
             let stmt_id = u32::from_le_bytes(cmd_payload[1..5].try_into().unwrap());
@@ -472,10 +509,14 @@ impl MySqlWireSession {
         }
         if cmd_byte == 0x19 {
             // COM_STMT_CLOSE has no response packet in MySQL protocol.
-            return Ok(false);
+            return Ok(ForwardOutcome {
+                in_trans: false,
+                prepared_stmt_id: None,
+            });
         }
 
         let mut in_trans = false;
+        let mut prepared_stmt_id: Option<u32> = None;
         loop {
             let (seq, first) = match read_mysql_packet(&mut self.stream).await {
                 Ok(p) => p,
@@ -491,17 +532,17 @@ impl MySqlWireSession {
             let mut more_results = false;
             match first.first().copied() {
                 Some(0x00) => {
-                    if cmd_byte == 0x16 && first.len() >= 9 {
+                    let parsed = if cmd_byte == 0x16 {
+                        parse_prepare_ok(&first)
+                    } else {
+                        None
+                    };
+                    if let Some((stmt_id, num_cols, num_params)) = parsed {
                         // COM_STMT_PREPARE_OK: statement_id at [1..5],
                         // num_columns(2) at [5..7], num_params(2) at [7..9].
-                        // Standard MySQL sends 12 bytes (with warning_count),
-                        // while engines such as Apache Doris send 10 bytes
-                        // (omitting warning_count), so only require the fields
-                        // actually parsed here.
-                        let stmt_id = u32::from_le_bytes(first[1..5].try_into().unwrap());
+                        // Length/filler validation lives in `parse_prepare_ok`.
                         self.prepared_stmts.insert(stmt_id, prepared_ro_ok);
-                        let num_cols = u16::from_le_bytes([first[5], first[6]]);
-                        let num_params = u16::from_le_bytes([first[7], first[8]]);
+                        prepared_stmt_id = Some(stmt_id);
                         if num_params > 0 {
                             for _ in 0..num_params {
                                 let (s, p) = read_mysql_packet(&mut self.stream).await.map_err(|e| {
@@ -600,7 +641,10 @@ impl MySqlWireSession {
                 break;
             }
         }
-        Ok(in_trans)
+        Ok(ForwardOutcome {
+            in_trans,
+            prepared_stmt_id,
+        })
     }
 }
 
@@ -709,6 +753,12 @@ pub async fn serve_mysql_client(
     // 3. Command multiplexing loop.
     let mut pinned: Option<PooledWire> = None;
     let mut in_trans = false;
+    // Prepared statement ids are local to one upstream session, so the session
+    // that answered COM_STMT_PREPARE must stay pinned until every statement
+    // prepared by this client is closed (otherwise COM_STMT_EXECUTE lands on
+    // another pooled session and fails with "Unknown prepared statement
+    // handler").
+    let mut open_stmts: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     loop {
         let (cseq, cmd_pkt) = match read_mysql_packet(&mut client).await {
@@ -755,7 +805,7 @@ pub async fn serve_mysql_client(
                 Some(target_db.as_str())
             };
             let err_msg = if pinned.is_some() || in_trans {
-                Some("事务中不支持切换数据库".to_string())
+                Some("事务或预编译语句未结束时不支持切换数据库".to_string())
             } else {
                 cfg.row.resolve_database(requested).err()
             };
@@ -890,15 +940,33 @@ pub async fn serve_mysql_client(
             if !in_trans_snapshot && ms.is_session_read_only() != read_only {
                 ms.set_session_read_only(read_only).await?;
             }
-            let now_in_trans = ms.forward_command(&cmd_pkt, &mut client).await?;
-            Ok::<bool, String>(now_in_trans)
+            let outcome = ms.forward_command(&cmd_pkt, &mut client).await?;
+            Ok::<ForwardOutcome, String>(outcome)
         }
         .await;
 
         match res {
-            Ok(now_in_trans) => {
-                in_trans = now_in_trans;
-                if in_trans {
+            Ok(outcome) => {
+                // COM_STMT_CLOSE carries no response, so it has no status flags
+                // to report; keep the previous transaction state instead of
+                // clearing `in_trans` (which would unpin an active transaction
+                // whenever a client closes a statement inside it).
+                if cmd != 0x19 {
+                    in_trans = outcome.in_trans;
+                }
+                if let Some(id) = outcome.prepared_stmt_id {
+                    open_stmts.insert(id);
+                }
+                match cmd {
+                    0x19 if cmd_pkt.len() >= 5 => {
+                        let id = u32::from_le_bytes(cmd_pkt[1..5].try_into().unwrap());
+                        open_stmts.remove(&id);
+                    }
+                    // COM_RESET_CONNECTION drops every prepared statement.
+                    0x1f => open_stmts.clear(),
+                    _ => {}
+                }
+                if in_trans || !open_stmts.is_empty() {
                     pinned = Some(guard);
                 } else {
                     guard.return_clean().await;
@@ -906,7 +974,7 @@ pub async fn serve_mysql_client(
             }
             Err(e) => {
                 let broken = matches!(guard.as_ref(), WireSession::MySql(ms) if ms.is_broken());
-                if broken {
+                if broken || !open_stmts.is_empty() {
                     guard.discard();
                 } else {
                     guard.return_clean().await;
@@ -923,16 +991,25 @@ pub async fn serve_mysql_client(
     }
 
     if let Some(mut guard) = pinned.take() {
-        let ok = match guard.as_mut() {
-            WireSession::MySql(ms) => {
-                if in_trans {
-                    ms.execute_simple("ROLLBACK").await.is_ok()
-                } else {
-                    true
-                }
+        let mut ok = true;
+        if let WireSession::MySql(ms) = guard.as_mut() {
+            if in_trans && ms.execute_simple("ROLLBACK").await.is_err() {
+                ok = false;
             }
-            _ => true,
-        };
+            // Close statements this client left open so the session can go
+            // back to the pool without leaking server-side statement handles
+            // or growing `prepared_stmts` across clients.
+            while ok {
+                let Some(id) = open_stmts.iter().next().copied() else {
+                    break;
+                };
+                if ms.close_prepared_statement(id).await.is_err() {
+                    ok = false;
+                    break;
+                }
+                open_stmts.remove(&id);
+            }
+        }
         if ok {
             guard.return_clean().await;
         } else {
@@ -1228,6 +1305,42 @@ fn build_err_packet(code: u16, sql_state: &str, message: &str) -> Vec<u8> {
     out
 }
 
+/// Parse a `COM_STMT_PREPARE_OK` packet body.
+///
+/// Standard MySQL sends 12 bytes (status + statement_id(4) + num_columns(2) +
+/// num_params(2) + filler(1) + warning_count(2)); engines such as Apache
+/// Doris send 10 bytes (omitting warning_count). Only status through filler
+/// are needed here; requiring the filler byte to be 0x00 keeps a plain OK
+/// packet from being misread as a PREPARE_OK response.
+fn parse_prepare_ok(first: &[u8]) -> Option<(u32, u16, u16)> {
+    if first.len() < 10 || first[0] != 0x00 || first[9] != 0x00 {
+        return None;
+    }
+    let stmt_id = u32::from_le_bytes(first[1..5].try_into().ok()?);
+    let num_cols = u16::from_le_bytes([first[5], first[6]]);
+    let num_params = u16::from_le_bytes([first[7], first[8]]);
+    Some((stmt_id, num_cols, num_params))
+}
+
+/// Whether an error returned for `SET SESSION TRANSACTION READ ONLY/WRITE`
+/// means the upstream engine does not understand the statement at all.
+/// Doris / StarRocks answer with a syntax error, unknown system variable,
+/// or a generic ERROR 1105 carrying "not supported" in the message.
+fn is_unsupported_session_tx_error(err: &str) -> bool {
+    let code = err
+        .strip_prefix("ERROR ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|c| c.trim().parse::<u16>().ok());
+    if matches!(code, Some(1064 | 1193 | 1235 | 1295)) {
+        return true;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not support")
+        || lower.contains("unsupported")
+        || lower.contains("does't support")
+        || lower.contains("doesn't support")
+}
+
 fn parse_err_packet(pkt: &[u8]) -> String {
     if pkt.len() < 3 {
         return "MySQL 返回错误".into();
@@ -1356,4 +1469,54 @@ fn parse_text_row(pkt: &[u8], col_types: &[u8]) -> Vec<Value> {
         out.push(val);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_ok_accepts_mysql_and_doris_lengths_but_rejects_short_packets() {
+        let mut mysql = vec![0u8; 12];
+        mysql[1..5].copy_from_slice(&7u32.to_le_bytes());
+        mysql[5..7].copy_from_slice(&2u16.to_le_bytes());
+        mysql[7..9].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse_prepare_ok(&mysql), Some((7, 2, 1)));
+        // Doris omits warning_count: 10 bytes total.
+        assert_eq!(parse_prepare_ok(&mysql[..10]), Some((7, 2, 1)));
+        // 9 bytes lacks the filler byte and must not be parsed.
+        assert_eq!(parse_prepare_ok(&mysql[..9]), None);
+        // Non-zero filler is not a PREPARE_OK.
+        let mut bad = mysql.clone();
+        bad[9] = 0x01;
+        assert_eq!(parse_prepare_ok(&bad), None);
+        // A plain OK packet (7 bytes) is never treated as PREPARE_OK.
+        assert_eq!(parse_prepare_ok(&[0x00, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn session_tx_error_classification_is_narrow() {
+        assert!(is_unsupported_session_tx_error(
+            "ERROR 1064: You have an error in your SQL syntax"
+        ));
+        assert!(is_unsupported_session_tx_error(
+            "ERROR 1193: Unknown system variable 'transaction_read_only'"
+        ));
+        assert!(is_unsupported_session_tx_error(
+            "ERROR 1105: errCode = 2, detailMessage = SET TRANSACTION is not supported"
+        ));
+        assert!(is_unsupported_session_tx_error(
+            "ERROR 1105: Set statement does't support non-constant expr"
+        ));
+        // Real failures must surface instead of silently degrading.
+        assert!(!is_unsupported_session_tx_error(
+            "ERROR 1044: Access denied for user 'svc'@'%' to database 'appdb'"
+        ));
+        assert!(!is_unsupported_session_tx_error(
+            "ERROR 1227: Access denied; you need (at least one of) the SUPER privilege(s)"
+        ));
+        assert!(!is_unsupported_session_tx_error(
+            "ERROR 1317: Query execution was interrupted"
+        ));
+    }
 }

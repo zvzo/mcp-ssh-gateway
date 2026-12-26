@@ -95,6 +95,78 @@ fn json_f64(f: f64) -> Value {
     }
 }
 
+/// SQL Server `date` / `datetime2` day offsets count from 0001-01-01, while
+/// legacy `datetime` / `smalldatetime` count from 1900-01-01.
+fn mssql_date_from_days(days: i64, start_year: i32) -> String {
+    let base = chrono::NaiveDate::from_ymd_opt(start_year, 1, 1).expect("valid base date");
+    base.checked_add_signed(chrono::Duration::days(days))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| format!("<invalid-date:{days}>"))
+}
+
+/// Format a SQL Server `time`/`datetime2` time part. `increments` counts
+/// 10^-scale seconds since midnight.
+fn mssql_time_from_increments(increments: u64, scale: u8) -> String {
+    let scale = scale.min(9) as u32;
+    let nanos = increments.saturating_mul(10u64.pow(9 - scale));
+    mssql_time_from_nanos(nanos, scale)
+}
+
+fn mssql_time_from_nanos(nanos: u64, scale: u32) -> String {
+    let secs = (nanos / 1_000_000_000) % 86_400;
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if scale == 0 {
+        return format!("{h:02}:{m:02}:{s:02}");
+    }
+    let frac = format!("{:09}", nanos % 1_000_000_000);
+    format!("{h:02}:{m:02}:{s:02}.{}", &frac[..scale as usize])
+}
+
+/// Format legacy `datetime` (1/300 second ticks since midnight) as a string.
+fn mssql_datetime_time_from_fragments(fragments: u32) -> String {
+    let secs = (fragments / 300) % 86_400;
+    let millis = ((fragments % 300) as u64 * 1000 + 150) / 300;
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+}
+
+fn mssql_datetime2_string(date_days: u32, increments: u64, scale: u8) -> String {
+    format!(
+        "{} {}",
+        mssql_date_from_days(date_days as i64, 1),
+        mssql_time_from_increments(increments, scale)
+    )
+}
+
+fn mssql_offset_string(offset_minutes: i16) -> String {
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let total = offset_minutes.unsigned_abs();
+    format!("{sign}{:02}:{:02}", total / 60, total % 60)
+}
+
+/// TDS transmits `datetimeoffset` as UTC wall time plus the offset; shift the
+/// UTC value by the offset before formatting the local date/time part.
+fn mssql_datetimeoffset_string(
+    utc_date_days: u32,
+    increments: u64,
+    scale: u8,
+    offset_minutes: i16,
+) -> String {
+    let scale = scale.min(9) as u32;
+    let utc_nanos = increments.saturating_mul(10u64.pow(9 - scale));
+    let total_nanos =
+        utc_nanos as i128 + offset_minutes as i128 * 60_000_000_000i128;
+    let day_nanos = 86_400_000_000_000i128;
+    let day_shift = total_nanos.div_euclid(day_nanos);
+    let time_nanos = total_nanos.rem_euclid(day_nanos) as u64;
+    format!(
+        "{} {} {}",
+        mssql_date_from_days(utc_date_days as i64 + day_shift as i64, 1),
+        mssql_time_from_nanos(time_nanos, scale),
+        mssql_offset_string(offset_minutes)
+    )
+}
+
 /// Best-effort JSON conversion of a tiberius cell.
 fn tiberius_value(v: tiberius::ColumnData<'static>) -> Value {
     use tiberius::ColumnData as C;
@@ -122,27 +194,56 @@ fn tiberius_value(v: tiberius::ColumnData<'static>) -> Value {
             .map(|x| Value::String(x.into_owned().into_string()))
             .unwrap_or(Value::Null),
         C::DateTime(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| {
+                Value::String(format!(
+                    "{} {}",
+                    mssql_date_from_days(v.days() as i64, 1900),
+                    mssql_datetime_time_from_fragments(v.seconds_fragments())
+                ))
+            })
             .unwrap_or(Value::Null),
         C::SmallDateTime(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| {
+                let secs = (v.seconds_fragments() as u32 * 60).min(86_399);
+                Value::String(format!(
+                    "{} {:02}:{:02}:{:02}",
+                    mssql_date_from_days(v.days() as i64, 1900),
+                    secs / 3600,
+                    (secs % 3600) / 60,
+                    secs % 60
+                ))
+            })
             .unwrap_or(Value::Null),
         C::Date(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| Value::String(mssql_date_from_days(v.days() as i64, 1)))
             .unwrap_or(Value::Null),
         C::Time(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| Value::String(mssql_time_from_increments(v.increments(), v.scale())))
             .unwrap_or(Value::Null),
         C::DateTime2(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| {
+                Value::String(mssql_datetime2_string(
+                    v.date().days(),
+                    v.time().increments(),
+                    v.time().scale(),
+                ))
+            })
             .unwrap_or(Value::Null),
         C::DateTimeOffset(x) => x
-            .map(|v| Value::String(format!("{v:?}")))
+            .map(|v| {
+                let dt2 = v.datetime2();
+                Value::String(mssql_datetimeoffset_string(
+                    dt2.date().days(),
+                    dt2.time().increments(),
+                    dt2.time().scale(),
+                    v.offset(),
+                ))
+            })
             .unwrap_or(Value::Null),
     }
 }
 
-fn mssql_rows_to_values(rows: Vec<tiberius::Row>) -> (Vec<String>, Vec<Vec<Value>>) {
+pub(super) fn mssql_rows_to_values(rows: Vec<tiberius::Row>) -> (Vec<String>, Vec<Vec<Value>>) {
     let columns: Vec<String> = rows
         .first()
         .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
@@ -229,6 +330,17 @@ fn mysql_value(row: &sqlx::mysql::MySqlRow, i: usize) -> Value {
         };
     }
     try_as!(Value);
+    // sqlx's compat check rejects decoding DECIMAL (and engine-specific types
+    // such as Doris LARGEINT) as String even though the MySQL text protocol
+    // delivers them as plain UTF-8 digits (`DECIMAL(10,2)` -> "100.50").
+    // Bypass the compat check so these columns keep their value instead of
+    // rendering as `<unsupported:...>`.
+    if let Ok(v) = row.try_get_unchecked::<Option<String>, _>(i) {
+        return match v {
+            Some(s) => Value::String(s),
+            None => Value::Null,
+        };
+    }
     let type_name = row
         .columns()
         .get(i)
@@ -248,7 +360,7 @@ fn mysql_row_to_values(row: &sqlx::mysql::MySqlRow) -> Vec<Value> {
 /// purpose: engines such as Apache Doris / StarRocks reply with a 10-byte
 /// `PrepareOk` packet (missing `warning_count`), which sqlx rejects with
 /// `PrepareOk expected 12 bytes but got 10 bytes`.
-async fn mysql_collect_raw(
+pub(super) async fn mysql_collect_raw(
     conn: &mut sqlx::MySqlConnection,
     sql: &str,
     max_rows: usize,
@@ -272,6 +384,34 @@ async fn mysql_collect_raw(
         rows.push(mysql_row_to_values(&r));
     }
     Ok((columns, rows, truncated))
+}
+
+/// Run a read-only query over the text protocol, wrapped in a best-effort
+/// `START TRANSACTION READ ONLY`.
+///
+/// The upstream read-only transaction is only a defence-in-depth layer: the
+/// gateway-side `sqlguard` already validates read-only SQL. MySQL requires
+/// `SET TRANSACTION READ ONLY` to run before the transaction starts, so use
+/// the single-statement form (MySQL 8.0 supports it; issuing
+/// `SET TRANSACTION ...` after `START TRANSACTION` fails with ERROR 1568).
+/// MySQL-compatible engines that reject it (e.g. Doris: `mismatched input
+/// 'READ'`) fall back to executing the statement directly on the connection.
+pub(super) async fn mysql_collect_readonly(
+    conn: &mut sqlx::MySqlConnection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<(Vec<String>, Vec<Vec<Value>>, bool), String> {
+    let tx_started = sqlx::Executor::execute(
+        &mut *conn,
+        sqlx::raw_sql("START TRANSACTION READ ONLY"),
+    )
+    .await
+    .is_ok();
+    let res = mysql_collect_raw(&mut *conn, sql, max_rows).await;
+    if tx_started {
+        let _ = sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("ROLLBACK")).await;
+    }
+    res
 }
 
 fn apply_masking(result: &mut DbQueryResult, masked: &[String]) {
@@ -1314,29 +1454,7 @@ impl DbSourceManager {
                         .acquire()
                         .await
                         .map_err(|e| format!("获取连接失败：{}", one_line(&e.to_string(), 300)))?;
-                    // 只读查询已由 sqlguard 在网关层严格校验；上游侧的只读事务仅是
-                    // 额外保护。Doris / StarRocks 等 MySQL 兼容引擎不支持
-                    // `SET TRANSACTION READ ONLY`，甚至可能不支持显式事务，因此
-                    // 这里尽力开启事务，失败则直接在连接上以文本协议执行。
-                    let tx_started = sqlx::Executor::execute(
-                        &mut *conn,
-                        sqlx::raw_sql("START TRANSACTION"),
-                    )
-                    .await
-                    .is_ok();
-                    if tx_started {
-                        let _ = sqlx::Executor::execute(
-                            &mut *conn,
-                            sqlx::raw_sql("SET TRANSACTION READ ONLY"),
-                        )
-                        .await;
-                    }
-                    let res = mysql_collect_raw(&mut *conn, &trimmed, max_rows).await;
-                    if tx_started {
-                        let _ = sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("ROLLBACK"))
-                            .await;
-                    }
-                    res
+                    mysql_collect_readonly(&mut conn, &trimmed, max_rows).await
                 };
                 let (columns, rows, truncated) = timeout(limit, fut)
                     .await
@@ -1818,5 +1936,50 @@ impl DbSourceManager {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mssql_temporal_values_are_formatted_as_strings() {
+        // date / datetime2 day offsets start at 0001-01-01.
+        assert_eq!(mssql_date_from_days(0, 1), "0001-01-01");
+        assert_eq!(mssql_date_from_days(739_975, 1), "2026-12-26");
+        // datetime / smalldatetime day offsets start at 1900-01-01.
+        assert_eq!(mssql_date_from_days(46_380, 1900), "2026-12-26");
+
+        assert_eq!(
+            mssql_time_from_increments(45_296_789, 3),
+            "12:34:56.789"
+        );
+        assert_eq!(mssql_time_from_increments(0, 0), "00:00:00");
+        assert_eq!(
+            mssql_time_from_increments(450_000_000_000, 7),
+            "12:30:00.0000000"
+        );
+        assert_eq!(
+            mssql_datetime_time_from_fragments(13_588_800),
+            "12:34:56.000"
+        );
+        assert_eq!(
+            mssql_datetime2_string(739_975, 450_000_000_000, 7),
+            "2026-12-26 12:30:00.0000000"
+        );
+        assert_eq!(mssql_offset_string(480), "+08:00");
+        assert_eq!(mssql_offset_string(-330), "-05:30");
+        assert_eq!(mssql_offset_string(0), "+00:00");
+        // datetimeoffset carries UTC wall time on the wire: +08:00 shifts it.
+        assert_eq!(
+            mssql_datetimeoffset_string(739_975, 1_649_678, 2, 480),
+            "2026-12-26 12:34:56.78 +08:00"
+        );
+        // Negative offsets can move the local date to the previous day.
+        assert_eq!(
+            mssql_datetimeoffset_string(739_975, 3_600, 0, -120),
+            "2026-12-25 23:00:00 -02:00"
+        );
     }
 }
