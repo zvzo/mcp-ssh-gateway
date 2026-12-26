@@ -31,6 +31,7 @@
 - **并发语义**：检查与安装共用同一把互斥锁；已有检查或安装进行时，新的检查/安装调用立即返回 `BadRequest`（“已有更新操作正在进行中”），不会排队等待长时间下载；后台检查跳过该轮并在下一个 worker tick 重试。
 - **事件可观测**：`on_event` 会收到 `update.checked / update.available / update.check_failed / update.installed / update.install_failed / update.restart_deferred / update.restart_scheduled / update.settings_updated`，可写入审计日志、发通知或打点。
 - **发布约定**：资产命名 `{asset_prefix}-{target}.tar.gz|.zip` 及同名 `.sha256`；存在 SHA-256 才允许一键安装。可选预览通道读取固定 tag 的滚动预发布版本及清单文件（含 `version / commit / built_at / notes`），提交与运行版本相同的预览构建会被忽略。
+- **网络代理**：所有 GitHub 请求（检查更新、API、网页回退、文件下载）默认自动使用系统代理——Windows 读取当前用户 `Internet Settings` 的 `ProxyEnable` / `ProxyServer` / `ProxyOverride`，macOS 读取系统代理配置；同时支持标准环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`（环境变量优先，支持 `http://`、`socks5://`、`socks5h://` 等）。适用于设备无法直连 GitHub、但浏览器经代理可访问的场景。若仅使用 PAC 自动配置脚本，请将代理地址显式写入 `HTTPS_PROXY` 环境变量。
 
 ## 快速接入
 

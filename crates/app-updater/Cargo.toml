@@ -13,7 +13,10 @@ flate2 = "1"
 futures-util = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# system-proxy: honour OS proxy settings (Windows Internet Settings registry,
+# macOS system proxy) in addition to HTTP(S)_PROXY/ALL_PROXY/NO_PROXY env vars.
+# socks: allow socks4/4a/5/5h proxies used by many local proxy clients.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy", "socks"] }
 semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

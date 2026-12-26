@@ -319,7 +319,11 @@ mod tests {
             builder
                 .append_data(
                     &mut header,
-                    "ssh-mcp-gateway-x86_64-unknown-linux-gnu/ssh-mcp-gateway",
+                    if cfg!(windows) {
+                        "ssh-mcp-gateway-x86_64-pc-windows-msvc/ssh-mcp-gateway.exe"
+                    } else {
+                        "ssh-mcp-gateway-x86_64-unknown-linux-gnu/ssh-mcp-gateway"
+                    },
                     &payload[..],
                 )
                 .unwrap();
