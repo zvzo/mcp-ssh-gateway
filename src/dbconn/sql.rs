@@ -243,6 +243,37 @@ fn mysql_row_to_values(row: &sqlx::mysql::MySqlRow) -> Vec<Value> {
         .collect()
 }
 
+/// Run a SQL statement over the MySQL text protocol (`sqlx::raw_sql` ->
+/// `COM_QUERY`) and collect the rows. Prepared statements are avoided on
+/// purpose: engines such as Apache Doris / StarRocks reply with a 10-byte
+/// `PrepareOk` packet (missing `warning_count`), which sqlx rejects with
+/// `PrepareOk expected 12 bytes but got 10 bytes`.
+async fn mysql_collect_raw(
+    conn: &mut sqlx::MySqlConnection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<(Vec<String>, Vec<Vec<Value>>, bool), String> {
+    let mut stream = sqlx::Executor::fetch(conn, sqlx::raw_sql(sql));
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut truncated = false;
+    while let Some(r) = stream
+        .try_next()
+        .await
+        .map_err(|e| format!("查询失败：{}", one_line(&e.to_string(), 300)))?
+    {
+        if rows.len() >= max_rows {
+            truncated = true;
+            break;
+        }
+        if columns.is_empty() {
+            columns = r.columns().iter().map(|c| c.name().to_string()).collect();
+        }
+        rows.push(mysql_row_to_values(&r));
+    }
+    Ok((columns, rows, truncated))
+}
+
 fn apply_masking(result: &mut DbQueryResult, masked: &[String]) {
     let rules: Vec<String> = masked
         .iter()
@@ -469,19 +500,13 @@ impl DbSourceManager {
                     Ok::<_, String>(rows)
                 }
                 Probe::MySql(pool) => {
-                    let mut stream = sqlx::query(sql).fetch(&pool);
-                    let mut rows = Vec::new();
-                    while let Some(r) = stream
-                        .try_next()
+                    let mut conn = pool
+                        .acquire()
                         .await
-                        .map_err(|e| format!("查询失败：{}", one_line(&e.to_string(), 300)))?
-                    {
-                        if rows.len() >= max_rows {
-                            break;
-                        }
-                        rows.push(mysql_row_to_values(&r));
-                    }
-                    Ok::<_, String>(rows)
+                        .map_err(|e| format!("获取连接失败：{}", one_line(&e.to_string(), 300)))?;
+                    mysql_collect_raw(&mut conn, sql, max_rows)
+                        .await
+                        .map(|(_, rows, _)| rows)
                 }
                 _ => Err("不支持的数据库类型".into()),
             }
@@ -1289,37 +1314,29 @@ impl DbSourceManager {
                         .acquire()
                         .await
                         .map_err(|e| format!("获取连接失败：{}", one_line(&e.to_string(), 300)))?;
-                    // Doris / StarRocks 等 MySQL 兼容引擎不支持
-                    // `SET TRANSACTION READ ONLY`；只读查询已由 sqlguard 在网关层
-                    // 严格校验，这里仅作为上游侧的额外保护，失败不应阻断查询。
-                    let _ = sqlx::query("SET TRANSACTION READ ONLY")
-                        .execute(&mut *conn)
+                    // 只读查询已由 sqlguard 在网关层严格校验；上游侧的只读事务仅是
+                    // 额外保护。Doris / StarRocks 等 MySQL 兼容引擎不支持
+                    // `SET TRANSACTION READ ONLY`，甚至可能不支持显式事务，因此
+                    // 这里尽力开启事务，失败则直接在连接上以文本协议执行。
+                    let tx_started = sqlx::Executor::execute(
+                        &mut *conn,
+                        sqlx::raw_sql("START TRANSACTION"),
+                    )
+                    .await
+                    .is_ok();
+                    if tx_started {
+                        let _ = sqlx::Executor::execute(
+                            &mut *conn,
+                            sqlx::raw_sql("SET TRANSACTION READ ONLY"),
+                        )
                         .await;
-                    let mut tx = conn
-                        .begin()
-                        .await
-                        .map_err(|e| format!("开启事务失败：{}", one_line(&e.to_string(), 300)))?;
-                    let mut stream = sqlx::query(&trimmed).fetch(&mut *tx);
-                    let mut columns: Vec<String> = Vec::new();
-                    let mut rows: Vec<Vec<Value>> = Vec::new();
-                    let mut truncated = false;
-                    while let Some(r) = stream
-                        .try_next()
-                        .await
-                        .map_err(|e| format!("查询失败：{}", one_line(&e.to_string(), 300)))?
-                    {
-                        if rows.len() >= max_rows {
-                            truncated = true;
-                            break;
-                        }
-                        if columns.is_empty() {
-                            columns = r.columns().iter().map(|c| c.name().to_string()).collect();
-                        }
-                        rows.push(mysql_row_to_values(&r));
                     }
-                    drop(stream);
-                    let _ = tx.rollback().await;
-                    Ok::<(Vec<String>, Vec<Vec<Value>>, bool), String>((columns, rows, truncated))
+                    let res = mysql_collect_raw(&mut *conn, &trimmed, max_rows).await;
+                    if tx_started {
+                        let _ = sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("ROLLBACK"))
+                            .await;
+                    }
+                    res
                 };
                 let (columns, rows, truncated) = timeout(limit, fut)
                     .await
@@ -1599,7 +1616,10 @@ impl DbSourceManager {
                             )
                         })?
                         .rows_affected(),
-                    Probe::MySql(pool) => timeout(limit, sqlx::query(&trimmed).execute(&pool))
+                    Probe::MySql(pool) => timeout(
+                        limit,
+                        sqlx::Executor::execute(&pool, sqlx::raw_sql(&trimmed)),
+                    )
                         .await
                         .map_err(|_| {
                             DbError::new(

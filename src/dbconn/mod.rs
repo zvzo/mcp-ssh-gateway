@@ -211,7 +211,11 @@ impl Probe {
                 .await
                 .map_err(|_| format!("连接 MySQL 超时（{connect_secs} 秒）"))?
                 .map_err(|e| format!("连接 MySQL 失败：{}", one_line(&e.to_string(), 300)))?;
-                timeout(t, sqlx::query("SELECT 1").execute(&pool))
+                // Use the text protocol (`raw_sql` -> COM_QUERY) instead of
+                // prepared statements: MySQL-compatible engines such as
+                // Apache Doris return a shorter PrepareOk packet that sqlx
+                // rejects (`PrepareOk expected 12 bytes but got 10 bytes`).
+                timeout(t, sqlx::raw_sql("SELECT 1").execute(&pool))
                     .await
                     .map_err(|_| "MySQL 探测超时".to_string())?
                     .map_err(|e| format!("MySQL 探测失败：{}", one_line(&e.to_string(), 300)))?;
@@ -349,7 +353,7 @@ impl Probe {
                     })?;
             }
             Probe::MySql(pool) => {
-                timeout(limit, sqlx::query("SELECT 1").execute(&*pool))
+                timeout(limit, sqlx::raw_sql("SELECT 1").execute(&*pool))
                     .await
                     .map_err(|_| "MySQL 探测超时".to_string())?
                     .map_err(|e| format!("MySQL 探测失败：{}", one_line(&e.to_string(), 300)))?;

@@ -491,9 +491,13 @@ impl MySqlWireSession {
             let mut more_results = false;
             match first.first().copied() {
                 Some(0x00) => {
-                    if cmd_byte == 0x16 && first.len() >= 12 {
+                    if cmd_byte == 0x16 && first.len() >= 9 {
                         // COM_STMT_PREPARE_OK: statement_id at [1..5],
                         // num_columns(2) at [5..7], num_params(2) at [7..9].
+                        // Standard MySQL sends 12 bytes (with warning_count),
+                        // while engines such as Apache Doris send 10 bytes
+                        // (omitting warning_count), so only require the fields
+                        // actually parsed here.
                         let stmt_id = u32::from_le_bytes(first[1..5].try_into().unwrap());
                         self.prepared_stmts.insert(stmt_id, prepared_ro_ok);
                         let num_cols = u16::from_le_bytes([first[5], first[6]]);
