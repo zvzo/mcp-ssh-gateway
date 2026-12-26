@@ -180,19 +180,20 @@ impl Probe {
                     .username(&row.username)
                     .ssl_mode(sqlx::mysql::MySqlSslMode::Preferred)
                     // MySQL-compatible engines such as Apache Doris / StarRocks
-                    // reject sqlx's default init statement
-                    // `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` with
-                    // `Set statement does't support non-constant expr`, and do
-                    // not always accept `SET NAMES ... COLLATE ...`. Disable
-                    // those sql_mode additions, negotiate utf8mb4 via the
-                    // handshake collation, and only keep the constant
-                    // `SET time_zone='+00:00'`.
+                    // reject sqlx's default init statements:
+                    // `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))`
+                    // (`Set statement does't support non-constant expr`) and
+                    // `SET NAMES ... COLLATE ...` is not always accepted.
+                    // Disable all connection-init SETs so the session keeps
+                    // the server's default time zone (consistent with LAN
+                    // clients and other tools) and utf8mb4 is negotiated via
+                    // the handshake collation instead.
                     .pipes_as_concat(false)
                     .no_engine_substitution(false)
                     .charset("utf8mb4")
                     .collation("utf8mb4_general_ci")
                     .set_names(false)
-                    .timezone("+00:00".to_string());
+                    .timezone(None);
                 if !database.is_empty() {
                     opts = opts.database(database);
                 }

@@ -179,7 +179,7 @@
 | MongoDB | 27017 | `mongodb` 驱动（rustls） |
 | Redis | 6379 | `redis` 驱动 |
 
-- **MySQL 兼容引擎**：MySQL 类型数据源也兼容 Apache Doris、StarRocks 等 MySQL 协议数据库。连接初始化不再执行 sqlx 默认的 `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` 与 `SET NAMES ... COLLATE ...`（Doris 会以 `Set statement does't support non-constant expr` 拒绝），改用握手字符集 `utf8mb4_general_ci`，仅保留常量 `SET time_zone='+00:00'`；这些引擎不支持会话事务只读语法时，网关层只读拦截（`lan_guard` / `sqlguard`）仍然生效。
+- **MySQL 兼容引擎**：MySQL 类型数据源也兼容 Apache Doris、StarRocks 等 MySQL 协议数据库。连接初始化不执行任何 `SET`（sqlx 默认的 `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` 会被 Doris 以 `Set statement does't support non-constant expr` 拒绝，`SET NAMES ... COLLATE ...` 也不一定被接受），字符集改为通过握手协商 `utf8mb4_general_ci`，会话时区沿用服务端默认值（与局域网直连客户端及其他工具一致，不影响 `NOW()` 等写语句的时区语义）；这些引擎不支持会话事务只读语法时，网关层只读拦截（`lan_guard` / `sqlguard`）仍然生效。
 
 - **访问模式**：`readonly`（默认）或 `readwrite`；可配置允许的库/集合（`allowed_databases`）、脱敏列（`masked_columns`）、最大返回行数（默认 100）、查询超时（默认 15 秒）。
 - **连接与保活**：每个数据源由独立 supervisor 维护连接，状态包括 `disabled`、`disconnected`、`connecting`、`online`、`degraded`、`reconnecting`、`offline`。保活间隔默认 30 秒（5–600 秒可调），连续失败达到「最大失败次数」（默认 3，1–10 可调）后判定失效并丢弃连接、按 1s→2s→…→60s 指数退避重连；失败期间状态为 `degraded` 并写入 `db / keepalive` 审计。关闭保活时仅在手动操作或配置更新时建立/断开连接，不发送周期探测。
