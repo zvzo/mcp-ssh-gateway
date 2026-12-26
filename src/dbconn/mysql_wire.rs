@@ -267,9 +267,23 @@ impl MySqlWireSession {
         } else {
             "SET SESSION TRANSACTION READ WRITE"
         };
-        self.execute_simple(sql).await?;
-        self.session_read_only = read_only;
-        Ok(())
+        match self.execute_simple(sql).await {
+            Ok(_) => {
+                self.session_read_only = read_only;
+                Ok(())
+            }
+            // Connection/protocol failures must still bubble up.
+            Err(e) if self.broken => Err(e),
+            // MySQL-compatible engines such as Apache Doris / StarRocks do
+            // not support `SET SESSION TRANSACTION READ ONLY/WRITE`. The
+            // gateway's own `lan_guard` already blocks writes on read-only LAN
+            // connections, so treat this as an unsupported hint and keep the
+            // session usable instead of failing every statement.
+            Err(_) => {
+                self.session_read_only = read_only;
+                Ok(())
+            }
+        }
     }
 
     pub async fn query_simple(

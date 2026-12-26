@@ -178,7 +178,21 @@ impl Probe {
                     .host(&row.host)
                     .port(row.port)
                     .username(&row.username)
-                    .ssl_mode(sqlx::mysql::MySqlSslMode::Preferred);
+                    .ssl_mode(sqlx::mysql::MySqlSslMode::Preferred)
+                    // MySQL-compatible engines such as Apache Doris / StarRocks
+                    // reject sqlx's default init statement
+                    // `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...))` with
+                    // `Set statement does't support non-constant expr`, and do
+                    // not always accept `SET NAMES ... COLLATE ...`. Disable
+                    // those sql_mode additions, negotiate utf8mb4 via the
+                    // handshake collation, and only keep the constant
+                    // `SET time_zone='+00:00'`.
+                    .pipes_as_concat(false)
+                    .no_engine_substitution(false)
+                    .charset("utf8mb4")
+                    .collation("utf8mb4_general_ci")
+                    .set_names(false)
+                    .timezone("+00:00".to_string());
                 if !database.is_empty() {
                     opts = opts.database(database);
                 }

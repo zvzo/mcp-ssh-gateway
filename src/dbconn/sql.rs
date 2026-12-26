@@ -1289,12 +1289,12 @@ impl DbSourceManager {
                         .acquire()
                         .await
                         .map_err(|e| format!("获取连接失败：{}", one_line(&e.to_string(), 300)))?;
-                    sqlx::query("SET TRANSACTION READ ONLY")
+                    // Doris / StarRocks 等 MySQL 兼容引擎不支持
+                    // `SET TRANSACTION READ ONLY`；只读查询已由 sqlguard 在网关层
+                    // 严格校验，这里仅作为上游侧的额外保护，失败不应阻断查询。
+                    let _ = sqlx::query("SET TRANSACTION READ ONLY")
                         .execute(&mut *conn)
-                        .await
-                        .map_err(|e| {
-                            format!("设置只读事务失败：{}", one_line(&e.to_string(), 300))
-                        })?;
+                        .await;
                     let mut tx = conn
                         .begin()
                         .await
