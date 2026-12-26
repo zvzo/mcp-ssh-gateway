@@ -67,6 +67,10 @@
 
   /* 动效曲线 */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* 文本选中（普通浅色表面） */
+  --selection-bg: rgba(15, 118, 110, 0.2);
+  --selection-fg: #063c37;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -94,7 +98,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .muted { color: var(--text-3); }
 .hidden { display: none !important; }
 .ico { flex: none; display: inline-block; vertical-align: middle; }
-::selection { background: rgba(15, 118, 110, 0.16); color: #063c37; }
+::selection { background: var(--selection-bg); color: var(--selection-fg); }
 
 /* 细腻滚动条 */
 * { scrollbar-width: thin; scrollbar-color: rgba(100, 116, 139, 0.28) transparent; }
@@ -1415,8 +1419,11 @@ textarea.input { height: auto; min-height: 84px; padding: 9px 11px; line-height:
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.34), 0 12px 28px -18px rgba(0, 0, 0, 0.72);
   --shadow-hover: 0 6px 16px -6px rgba(0, 0, 0, 0.45), 0 18px 34px -20px rgba(0, 0, 0, 0.8);
   --shadow-lg: 0 28px 68px -18px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(255, 255, 255, 0.04);
+
+  --selection-bg: rgba(45, 212, 191, 0.3);
+  --selection-fg: #eafffb;
 }
-:root[data-theme="dark"] ::selection { background: rgba(45, 212, 191, 0.28); color: #eafffb; }
+:root[data-theme="dark"] ::selection { background: var(--selection-bg); color: var(--selection-fg); }
 :root[data-theme="dark"] * { scrollbar-color: rgba(148, 163, 184, 0.22) transparent; }
 :root[data-theme="dark"] *::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); background-clip: padding-box; }
 :root[data-theme="dark"] *::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.38); background-clip: padding-box; }
@@ -1498,3 +1505,47 @@ textarea.input { height: auto; min-height: 84px; padding: 9px 11px; line-height:
 :root[data-theme="dark"] .db-outcome { color: #86efac; }
 :root[data-theme="dark"] .justification { color: #bfdbfe; }
 :root[data-theme="dark"] .justification b { color: #93c5fd; }
+
+/* ============================== Selection contrast ============================== */
+/* 深色表面（代码块 / 终端 / 深色复制条 / 提示条）上的选中：始终用亮色文字 + 明亮高亮，
+   避免沿用浅色主题的深色选中文字而在深底上看不清。 */
+:root .code-sample::selection,
+:root .code-sample *::selection,
+:root .pattern-code::selection,
+:root .pattern-code *::selection,
+:root .cmd-block::selection,
+:root .cmd-block *::selection,
+:root .json-block::selection,
+:root .json-block *::selection,
+:root .copy-row:not(.light)::selection,
+:root .copy-row:not(.light) *::selection,
+:root .terminal::selection,
+:root .terminal *::selection,
+:root .toast::selection,
+:root .toast *::selection {
+  background: rgba(94, 234, 212, 0.34);
+  color: #f8fafc;
+}
+
+/* 亮色主题下深底按钮上的选中保持白字。 */
+:root:not([data-theme="dark"]) .btn-dark::selection,
+:root:not([data-theme="dark"]) .btn-primary::selection,
+:root:not([data-theme="dark"]) .btn-approve::selection,
+:root:not([data-theme="dark"]) .btn-danger-solid::selection,
+:root:not([data-theme="dark"]) .filter-more-badge::selection {
+  background: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+/* 暗色主题下浅底 / 亮底元素（btn-dark、主按钮、数量徽章）上的选中：改用深色文字。 */
+:root[data-theme="dark"] .btn-dark::selection,
+:root[data-theme="dark"] .btn-primary::selection,
+:root[data-theme="dark"] .btn-approve::selection,
+:root[data-theme="dark"] .btn-danger-solid::selection,
+:root[data-theme="dark"] .filter-more-badge::selection {
+  background: rgba(4, 33, 29, 0.28);
+  color: #04211d;
+}
+
+/* 暗色主题主色为亮青，实心主色徽章改深色文字保证对比度。 */
+:root[data-theme="dark"] .filter-more-badge { color: #04211d; }
